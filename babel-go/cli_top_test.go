@@ -806,3 +806,331 @@ func TestCLITopEscapeSequenceFilteringAndPolish(t *testing.T) {
 		}
 	})
 }
+
+func TestCLITopSessionWatermarkStripPolling404AndSanitization(t *testing.T) {
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+
+	const authToken = "top-sessions-token"
+	t.Setenv("BABEL_AUTH_TOKEN", authToken)
+	t.Setenv("COLUMNS", "100")
+	t.Setenv("LINES", "30")
+
+	var (
+		srvAddr      string
+		sessionsMode atomic.Int32 // 0 = 200 with 4 sessions, 1 = 404 older server
+	)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Babel-Service", "babel-compiler")
+		if ch := strings.TrimSpace(r.Header.Get("X-Babel-Instance-Challenge")); ch != "" {
+			if proof, ok := signInstanceChallenge(srvAddr, ch); ok {
+				w.Header().Set("X-Babel-Instance-Proof", proof)
+			}
+		}
+		_, _ = w.Write([]byte(`{"status":"ok","version":"4.2.0","proxy_mode":"active","effective_preset":"balanced","active_sessions":3,"session_watermark_alerts":2}`))
+	})
+	mux.HandleFunc("/api/ledger", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"range":"24h","summary":{"pricing_configured":false},"proxy_actual":{"requests":10,"adopted_requests":8,"total_orig_tokens":50000,"saved_tokens":15000}}`))
+	})
+	mux.HandleFunc("/api/xray", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"range":"24h","requests_analyzed":10,"mcp_servers":[]}`))
+	})
+	mux.HandleFunc("/api/logs", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"logs":[]}`))
+	})
+	mux.HandleFunc("/api/guardrails", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"hourly_spend_usd":0.10,"daily_spend_usd":0.50,"alerts_total":0,"recent_alerts":[]}`))
+	})
+	mux.HandleFunc("/api/sessions", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Babel-Auth-Token") != authToken {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if sessionsMode.Load() == 1 {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(telemetry.SessionReport{
+			Range:           r.URL.Query().Get("range"),
+			SessionsTotal:   4,
+			ActiveSessions:  3,
+			WatermarkAlerts: 2,
+			UpdatedAt:       "2026-12-25T15:00:00Z",
+			Sessions: []telemetry.SessionSummary{
+				{
+					SessionID:               "111111111111",
+					ClientName:              "Gemini CLI",
+					Model:                   "gemini-2.5-pro",
+					ContextWindowTokens:     1048576,
+					LastSeenAt:              "2026-12-25T14:59:50Z",
+					LatestContextTokens:     80000,
+					WindowUtilizationPct:    7.63,
+					EstimatedTurnsRemaining: -1,
+					WatermarkLevel:          telemetry.WatermarkOK,
+				},
+				{
+					SessionID:               "222222222222",
+					ClientName:              "Codex",
+					Model:                   "gpt-5",
+					ContextWindowTokens:     272000,
+					LastSeenAt:              "2026-12-25T14:58:00Z",
+					LatestContextTokens:     198560,
+					WindowUtilizationPct:    73.0,
+					EstimatedTurnsRemaining: 4,
+					WatermarkLevel:          telemetry.WatermarkWarn,
+				},
+				{
+					SessionID:               "333333333333",
+					ClientName:              "Claude Code",
+					Model:                   "claude-sonnet-4-5",
+					ContextWindowTokens:     200000,
+					LastSeenAt:              "2026-12-25T14:57:00Z",
+					LatestContextTokens:     178000,
+					WindowUtilizationPct:    89.0,
+					EstimatedTurnsRemaining: 1,
+					WatermarkLevel:          telemetry.WatermarkCritical,
+				},
+				{
+					SessionID:               "444444444444",
+					ClientName:              "FourthHiddenClient",
+					Model:                   "deepseek-chat",
+					ContextWindowTokens:     128000,
+					LastSeenAt:              "2026-12-25T14:00:00Z",
+					LatestContextTokens:     12000,
+					WindowUtilizationPct:    9.4,
+					EstimatedTurnsRemaining: 12,
+					WatermarkLevel:          telemetry.WatermarkOK,
+				},
+			},
+		})
+	})
+
+	srv := httptest.NewServer(mux)
+	srvAddr = srv.Listener.Addr().String()
+	cleanupProof := registerTestInstanceProof(t, srvAddr)
+	defer func() {
+		cleanupProof()
+		srv.Close()
+	}()
+
+	// 1. Live /api/sessions -> renders ACTIVE SESSIONS & CONTEXT WATERMARK with top 3 prioritized (CRIT/WARN/OK).
+	var stdout, stderr bytes.Buffer
+	code := runCLITop([]string{"--serve", srvAddr, "--range", "24h", "--once", "--no-color"}, nil, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("babel top --once sessions exit=%d stderr=%q", code, stderr.String())
+	}
+	out := stdout.String()
+	for _, want := range []string{
+		"ACTIVE SESSIONS & CONTEXT WATERMARK",
+		"Active: 3",
+		"Alerts: 2",
+		"[CRIT]",
+		"Claude Code",
+		"89.0%",
+		"~1t left",
+		"[WARN]",
+		"Codex",
+		"73.0%",
+		"~4t left",
+		"[OK]",
+		"Gemini CLI",
+		"-- left",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("babel top output missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "FourthHiddenClient") {
+		t.Fatalf("expected top 3 session cap to hide 4th session:\n%s", out)
+	}
+
+	// 2. Older server returning 404 on /api/sessions -> tolerated cleanly without AuthRequired.
+	sessionsMode.Store(1)
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLITop([]string{"--serve", srvAddr, "--range", "24h", "--once", "--no-color"}, nil, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("babel top --once 404 sessions exit=%d stderr=%q", code, stderr.String())
+	}
+	if strings.Contains(stdout.String(), "HTTP 401") {
+		t.Fatalf("404 on /api/sessions should not trigger auth warning:\n%s", stdout.String())
+	}
+
+	// 3. Narrow terminal clamping, ANSI/OSC injection sanitization, and ASCIIOnly safety for sessions strip.
+	malSnap := topSnapshot{
+		FetchedAt:         time.Date(2026, 12, 25, 15, 0, 0, 0, time.UTC),
+		Addr:              "127.0.0.1:8080",
+		Range:             "24h",
+		Online:            true,
+		Version:           "4.2.0",
+		ProxyMode:         "active",
+		Preset:            "balanced",
+		SessionsAvailable: true,
+		SessionsTotal:     2,
+		ActiveSessions:    2,
+		WatermarkAlerts:   1,
+		TopSessions: []telemetry.SessionSummary{
+			{
+				SessionID:               "deadbeef1234",
+				ClientName:              "Evil\x1b]0;OWNED_TITLE\x07Client-SuperLongNameForClamping",
+				Model:                   "claude-sonnet-4-5\x1b[31mINJECTED_SGR\x1b[0m-verbose-snapshot",
+				ContextWindowTokens:     200000,
+				LatestContextTokens:     180000,
+				WindowUtilizationPct:    90.0,
+				EstimatedTurnsRemaining: 12,
+				WatermarkLevel:          telemetry.WatermarkCritical,
+			},
+			{
+				SessionID:               "cafebabe5678",
+				ClientName:              "中文客户端名称超长测试",
+				Model:                   "gpt-5.2-codex",
+				ContextWindowTokens:     272000,
+				LatestContextTokens:     100000,
+				WindowUtilizationPct:    36.8,
+				EstimatedTurnsRemaining: 150,
+				WatermarkLevel:          telemetry.WatermarkOK,
+			},
+		},
+	}
+
+	for _, width := range []int{48, 60, 72, 80, 100} {
+		for _, color := range []bool{false, true} {
+			for _, ascii := range []bool{false, true} {
+				frame := renderTopFrame(malSnap, topRenderOpts{
+					Width:     width,
+					Height:    30,
+					Color:     color,
+					ASCIIOnly: ascii,
+					Once:      true,
+				})
+				if strings.Contains(frame, "OWNED_TITLE") {
+					t.Fatalf("OSC title injection leaked in sessions strip (w=%d color=%v ascii=%v):\n%q", width, color, ascii, frame)
+				}
+				if !color && strings.Contains(frame, "\x1b") {
+					t.Fatalf("non-color sessions strip leaked ESC byte (w=%d ascii=%v):\n%q", width, ascii, frame)
+				}
+				if ascii && (strings.Contains(frame, "…") || strings.Contains(frame, "█") || strings.Contains(frame, "░")) {
+					t.Fatalf("ASCIIOnly sessions strip emitted non-ASCII bar/ellipsis (w=%d color=%v):\n%s", width, color, frame)
+				}
+				for idx, line := range strings.Split(strings.TrimSuffix(frame, "\n"), "\n") {
+					if w := displayWidth(line); w > width {
+						t.Fatalf("sessions strip line %d exceeded width=%d (got %d, color=%v, ascii=%v): %q", idx+1, width, w, color, ascii, line)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestCLITopSessionsLargePayloadOver512KiB(t *testing.T) {
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+	t.Setenv("BABEL_AUTH_TOKEN", "")
+	t.Setenv("COLUMNS", "100")
+	t.Setenv("LINES", "30")
+
+	// Build a realistic /api/sessions payload exceeding 512 KiB (~750 KiB, within 2 MiB cap).
+	pts := make([]telemetry.SessionTurnPoint, 64)
+	for i := range pts {
+		pts[i] = telemetry.SessionTurnPoint{
+			Turn:         i + 1,
+			Timestamp:    "2026-12-25T14:55:00Z",
+			OrigTokens:   100000 + int64(i*1000),
+			SentTokens:   90000 + int64(i*1000),
+			SavedTokens:  10000,
+			CachedTokens: 60000,
+			Outcome:      "adopted",
+		}
+	}
+	sessions := make([]telemetry.SessionSummary, 80)
+	for i := range sessions {
+		sessions[i] = telemetry.SessionSummary{
+			SessionID:               "deadbeef0000",
+			ClientName:              "LargePayloadClient",
+			Protocol:                "anthropic",
+			Model:                   "claude-sonnet-4-5",
+			ContextWindowTokens:     200000,
+			StartedAt:               "2026-12-25T14:00:00Z",
+			LastSeenAt:              "2026-12-25T14:59:00Z",
+			Turns:                   64,
+			LatestContextTokens:     176000,
+			PeakContextTokens:       176000,
+			WindowUtilizationPct:    88.0,
+			EstimatedTurnsRemaining: 2,
+			WatermarkLevel:          telemetry.WatermarkCritical,
+			Points:                  pts,
+		}
+	}
+	largeBody, err := json.Marshal(telemetry.SessionReport{
+		Range:           "24h",
+		SessionsTotal:   len(sessions),
+		ActiveSessions:  len(sessions),
+		WatermarkAlerts: len(sessions),
+		Sessions:        sessions,
+		UpdatedAt:       "2026-12-25T15:00:00Z",
+	})
+	if err != nil {
+		t.Fatalf("marshal large sessions report: %v", err)
+	}
+	if len(largeBody) <= 512*1024 {
+		t.Fatalf("test fixture must exceed 512 KiB, got %d bytes", len(largeBody))
+	}
+
+	var srvAddr string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Babel-Service", "babel-compiler")
+		if ch := strings.TrimSpace(r.Header.Get("X-Babel-Instance-Challenge")); ch != "" {
+			if proof, ok := signInstanceChallenge(srvAddr, ch); ok {
+				w.Header().Set("X-Babel-Instance-Proof", proof)
+			}
+		}
+		_, _ = w.Write([]byte(`{"status":"ok","version":"4.2.0","proxy_mode":"active","effective_preset":"balanced","circuit":{"state":"closed"},"metrics":{"requests_total":10}}`))
+	})
+	mux.HandleFunc("/api/ledger", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"range":"24h","summary":{"pricing_configured":false},"proxy_actual":{"requests":10}}`))
+	})
+	mux.HandleFunc("/api/xray", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"range":"24h","mcp_servers":[]}`))
+	})
+	mux.HandleFunc("/api/logs", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"logs":[]}`))
+	})
+	mux.HandleFunc("/api/guardrails", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"alerts_total":0}`))
+	})
+	mux.HandleFunc("/api/sessions", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(largeBody)
+	})
+
+	srv := httptest.NewServer(mux)
+	srvAddr = srv.Listener.Addr().String()
+	cleanupProof := registerTestInstanceProof(t, srvAddr)
+	defer func() {
+		cleanupProof()
+		srv.Close()
+	}()
+
+	var stdout, stderr bytes.Buffer
+	code := runCLITop([]string{"--serve", srvAddr, "--range", "24h", "--once", "--no-color"}, nil, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("babel top --once large sessions exit=%d stderr=%q", code, stderr.String())
+	}
+	out := stdout.String()
+	if !strings.Contains(out, "ACTIVE SESSIONS & CONTEXT WATERMARK") || !strings.Contains(out, "LargePayloadClient") {
+		t.Fatalf("babel top silently dropped >512KiB /api/sessions payload:\n%s", out)
+	}
+}

@@ -1527,6 +1527,78 @@ export interface XRayReport {
   updated_at: string;
 }
 
+export type SessionWatermarkLevel = 'ok' | 'warn' | 'critical';
+
+export interface SessionTurnPoint {
+  turn: number;
+  timestamp: string;
+  orig_tokens: number;
+  sent_tokens: number;
+  saved_tokens: number;
+  cached_tokens: number;
+  fast_tier: boolean;
+  guard_alert: boolean;
+  outcome: string;
+}
+
+export interface SessionSummary {
+  session_id: string;
+  client_name: string;
+  protocol: string;
+  model: string;
+  context_window_tokens: number;
+  started_at: string;
+  last_seen_at: string;
+  turns: number;
+  latest_context_tokens: number;
+  peak_context_tokens: number;
+  window_utilization_pct: number;
+  avg_tokens_per_turn: number;
+  estimated_turns_remaining: number;
+  watermark_level: SessionWatermarkLevel;
+  cache_hit_turns: number;
+  cache_hit_rate_pct: number;
+  fast_tier_turns: number;
+  fast_tier_rate_pct: number;
+  guard_alert_turns: number;
+  total_original_tokens: number;
+  total_saved_tokens: number;
+  savings_rate_pct: number;
+  net_saved_usd: number;
+  points: SessionTurnPoint[];
+}
+
+export interface SessionReport {
+  range: SavingsRange | string;
+  sessions_total: number;
+  active_sessions: number;
+  watermark_alerts: number;
+  sessions: SessionSummary[];
+  updated_at: string;
+}
+
+export type ProjectRuleAction = 'preserve' | 'skip_distill' | 'skeleton' | 'aggressive';
+
+export interface ProjectRule {
+  name: string;
+  match_path?: string;
+  match_tool?: string;
+  match_role?: string;
+  action: ProjectRuleAction;
+}
+
+export interface ProjectRulesStatus {
+  workspace_dir: string;
+  rules_file?: string;
+  rules_loaded: boolean;
+  ignore_file?: string;
+  ignore_loaded: boolean;
+  preserve_paths: string[];
+  ignore_patterns: string[];
+  rules: ProjectRule[];
+  error?: string;
+}
+
 export interface LedgerResponse {
   range: SavingsRange | string;
   summary: NetSavingsLedgerSummary;
@@ -1602,6 +1674,8 @@ export interface HealthResponse {
   };
   listen?: ListenContext;
   update_check?: UpdateCheckStatus;
+  active_sessions?: number;
+  session_watermark_alerts?: number;
 }
 
 export interface ShutdownResponse {

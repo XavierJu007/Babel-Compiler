@@ -1238,4 +1238,140 @@ describe('api/client', () => {
       'openai',
     );
   });
+
+  it('calls v4.2 GET /api/sessions, GET /api/rules, and GET /api/report?format=md with auth headers and 401 handling', async () => {
+    setBabelAuthToken('tok-v42-auth');
+
+    const sessionsPayload = {
+      range: '24h',
+      sessions_total: 2,
+      active_sessions: 1,
+      watermark_alerts: 1,
+      sessions: [
+        {
+          session_id: 'a1b2c3d4e5f6',
+          client_name: 'Claude Code',
+          protocol: 'anthropic',
+          model: 'claude-sonnet-4',
+          context_window_tokens: 200000,
+          started_at: '2026-12-25T10:00:00Z',
+          last_seen_at: '2026-12-25T10:12:00Z',
+          turns: 8,
+          latest_context_tokens: 152000,
+          peak_context_tokens: 152000,
+          window_utilization_pct: 76,
+          avg_tokens_per_turn: 19000,
+          estimated_turns_remaining: 3,
+          watermark_level: 'warn',
+          cache_hit_turns: 6,
+          cache_hit_rate_pct: 75,
+          fast_tier_turns: 2,
+          fast_tier_rate_pct: 25,
+          guard_alert_turns: 0,
+          total_original_tokens: 210000,
+          total_saved_tokens: 58000,
+          savings_rate_pct: 27.6,
+          net_saved_usd: 0.174,
+          points: [
+            {
+              turn: 1,
+              timestamp: '2026-12-25T10:00:00Z',
+              orig_tokens: 24000,
+              sent_tokens: 18000,
+              saved_tokens: 6000,
+              cached_tokens: 0,
+              fast_tier: false,
+              guard_alert: false,
+              outcome: 'adopted',
+            },
+          ],
+        },
+      ],
+      updated_at: '2026-12-25T10:12:00Z',
+    };
+
+    const rulesPayload = {
+      workspace_dir: '/workspace/demo',
+      rules_file: '.babelrules.json',
+      rules_loaded: true,
+      ignore_file: '.babelignore',
+      ignore_loaded: true,
+      preserve_paths: ['docs/legal/**'],
+      ignore_patterns: ['*.lock'],
+      rules: [
+        {
+          name: 'preserve-specs',
+          match_path: 'specs/**',
+          action: 'preserve',
+        },
+      ],
+    };
+
+    const mdPayload = '# Babel Savings Report (7d)\n\n- Net Saved: $4.20\n';
+
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(sessionsPayload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(rulesPayload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(mdPayload, {
+          status: 200,
+          headers: { 'Content-Type': 'text/markdown; charset=utf-8' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ detail: '管理令牌无效' }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+
+    const controller = new AbortController();
+    const sessions = await apiClient.getSessions('24h', controller.signal);
+    expect(sessions).toEqual(sessionsPayload);
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/sessions?range=24h');
+    expect(fetchMock.mock.calls[0]?.[1]?.signal).toBe(controller.signal);
+    expect(fetchMock.mock.calls[0]?.[1]?.cache).toBe('no-store');
+    expect((fetchMock.mock.calls[0]?.[1]?.headers as Record<string, string>)['X-Babel-Auth-Token']).toBe(
+      'tok-v42-auth',
+    );
+
+    const rules = await apiClient.getRules(controller.signal);
+    expect(rules).toEqual(rulesPayload);
+    expect(fetchMock.mock.calls[1]?.[0]).toBe('/api/rules');
+    expect(fetchMock.mock.calls[1]?.[1]?.signal).toBe(controller.signal);
+    expect((fetchMock.mock.calls[1]?.[1]?.headers as Record<string, string>)['X-Babel-Auth-Token']).toBe(
+      'tok-v42-auth',
+    );
+
+    const reportMd = await apiClient.getReportMarkdown('7d', controller.signal);
+    expect(reportMd).toBe(mdPayload);
+    expect(fetchMock.mock.calls[2]?.[0]).toBe('/api/report?range=7d&format=md');
+    expect(fetchMock.mock.calls[2]?.[1]?.signal).toBe(controller.signal);
+    expect(fetchMock.mock.calls[2]?.[1]?.cache).toBe('no-store');
+    expect((fetchMock.mock.calls[2]?.[1]?.headers as Record<string, string>)['X-Babel-Auth-Token']).toBe(
+      'tok-v42-auth',
+    );
+
+    const authEvents: Array<{ status: number; url: string }> = [];
+    const unsubscribe = subscribeAuthRequired((ev) => authEvents.push({ status: ev.status, url: ev.url }));
+    await expect(apiClient.getReportMarkdown('1h')).rejects.toMatchObject({
+      name: 'BabelApiError',
+      status: 401,
+      authRequired: true,
+      message: '管理令牌无效',
+    });
+    expect(authEvents).toEqual([{ status: 401, url: '/api/report?range=1h&format=md' }]);
+    unsubscribe();
+  });
 });

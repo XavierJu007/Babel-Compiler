@@ -34,6 +34,7 @@ const (
 	minTopWidth        = 40
 	minTopHeight       = 12
 	topProbeTimeout    = 2 * time.Second
+	topMaxSessionRows  = 3
 	topMaxZombieRows   = 4
 	topMaxRequestRows  = 8
 )
@@ -109,11 +110,13 @@ type topHealthzResponse struct {
 		NetSavedUSD               float64 `json:"net_saved_usd"`
 		PricingConfigured         bool    `json:"pricing_configured"`
 	} `json:"ledger_roi"`
-	GuardrailAlertsTotal int64              `json:"guardrail_alerts_total"`
-	LatestGuardrailAlert *topGuardrailAlert `json:"latest_guardrail_alert"`
-	HourlySpendUSD       float64            `json:"hourly_spend_usd"`
-	DailySpendUSD        float64            `json:"daily_spend_usd"`
-	TierRoutingEnabled   bool               `json:"tier_routing_enabled"`
+	GuardrailAlertsTotal   int64              `json:"guardrail_alerts_total"`
+	LatestGuardrailAlert   *topGuardrailAlert `json:"latest_guardrail_alert"`
+	HourlySpendUSD         float64            `json:"hourly_spend_usd"`
+	DailySpendUSD          float64            `json:"daily_spend_usd"`
+	TierRoutingEnabled     bool               `json:"tier_routing_enabled"`
+	ActiveSessions         int                `json:"active_sessions"`
+	SessionWatermarkAlerts int                `json:"session_watermark_alerts"`
 }
 
 type topLogEntry struct {
@@ -180,6 +183,13 @@ type topSnapshot struct {
 	GuardrailsAvailable bool
 	GuardrailAlerts     int64
 	LatestAlert         *topGuardrailAlert
+
+	// Active Sessions & Context Watermark (top 3)
+	SessionsAvailable bool
+	SessionsTotal     int
+	ActiveSessions    int
+	WatermarkAlerts   int
+	TopSessions       []telemetry.SessionSummary
 
 	// Zombie MCP Servers (top 4)
 	XRayAvailable bool
@@ -966,6 +976,10 @@ func fetchTopSnapshot(listenAddr, rng string) topSnapshot {
 		snap.DailySpendUSD = hz.DailySpendUSD
 		snap.HasGuardSpend = true
 	}
+	if hz.ActiveSessions > 0 || hz.SessionWatermarkAlerts > 0 {
+		snap.ActiveSessions = hz.ActiveSessions
+		snap.WatermarkAlerts = hz.SessionWatermarkAlerts
+	}
 
 	// Fan out authenticated management fetches concurrently AFTER HMAC proof succeeded.
 	var (
@@ -984,10 +998,14 @@ func fetchTopSnapshot(listenAddr, rng string) topSnapshot {
 		guardBytes []byte
 		guardCode  int
 		guardErr   error
+
+		sessionsBytes []byte
+		sessionsCode  int
+		sessionsErr   error
 	)
 
 	var wg sync.WaitGroup
-	wg.Add(4)
+	wg.Add(5)
 	go func() {
 		defer wg.Done()
 		ledgerBytes, ledgerCode, ledgerErr = fetchVerifiedProxyLedgerRaw(verifiedAddr, rng, 20)
@@ -1004,9 +1022,13 @@ func fetchTopSnapshot(listenAddr, rng string) topSnapshot {
 		defer wg.Done()
 		guardBytes, guardCode, guardErr = fetchVerifiedTopJSON(verifiedAddr, "/api/guardrails", 256*1024)
 	}()
+	go func() {
+		defer wg.Done()
+		sessionsBytes, sessionsCode, sessionsErr = fetchVerifiedTopJSON(verifiedAddr, fmt.Sprintf("/api/sessions?range=%s", rng), 2<<20)
+	}()
 	wg.Wait()
 
-	if ledgerCode == http.StatusUnauthorized || xrayCode == http.StatusUnauthorized || logsCode == http.StatusUnauthorized || guardCode == http.StatusUnauthorized {
+	if ledgerCode == http.StatusUnauthorized || xrayCode == http.StatusUnauthorized || logsCode == http.StatusUnauthorized || guardCode == http.StatusUnauthorized || sessionsCode == http.StatusUnauthorized {
 		snap.AuthRequired = true
 	}
 
@@ -1070,6 +1092,19 @@ func fetchTopSnapshot(listenAddr, rng string) topSnapshot {
 					snap.GuardrailAlerts = int64(len(gresp.RecentAlerts))
 				}
 			}
+		}
+	}
+
+	// /api/sessions is optional on older servers (404 tolerated cleanly); merge if HTTP 200.
+	if sessionsErr == nil && sessionsCode == http.StatusOK {
+		var srep telemetry.SessionReport
+		if json.Unmarshal(sessionsBytes, &srep) == nil {
+			normalizeCLISessionReport(&srep, rng)
+			snap.SessionsAvailable = true
+			snap.SessionsTotal = srep.SessionsTotal
+			snap.ActiveSessions = srep.ActiveSessions
+			snap.WatermarkAlerts = srep.WatermarkAlerts
+			snap.TopSessions = extractTopSessions(srep.Sessions, topMaxSessionRows)
 		}
 	}
 
@@ -1212,6 +1247,45 @@ func extractTopZombieMCPs(servers []telemetry.XRayMCPServer, limit int) []teleme
 	return zombies
 }
 
+func sessionWatermarkRank(level string) int {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case telemetry.WatermarkCritical:
+		return 2
+	case telemetry.WatermarkWarn:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func extractTopSessions(sessions []telemetry.SessionSummary, limit int) []telemetry.SessionSummary {
+	if len(sessions) == 0 {
+		return nil
+	}
+	ranked := make([]telemetry.SessionSummary, len(sessions))
+	copy(ranked, sessions)
+	sort.Slice(ranked, func(i, j int) bool {
+		ri := sessionWatermarkRank(ranked[i].WatermarkLevel)
+		rj := sessionWatermarkRank(ranked[j].WatermarkLevel)
+		if ri != rj {
+			return ri > rj
+		}
+		ti, okI := parseGuardrailAlertTime(ranked[i].LastSeenAt)
+		tj, okJ := parseGuardrailAlertTime(ranked[j].LastSeenAt)
+		if okI && okJ && !ti.Equal(tj) {
+			return ti.After(tj)
+		}
+		if ranked[i].WindowUtilizationPct != ranked[j].WindowUtilizationPct {
+			return ranked[i].WindowUtilizationPct > ranked[j].WindowUtilizationPct
+		}
+		return ranked[i].SessionID < ranked[j].SessionID
+	})
+	if limit > 0 && len(ranked) > limit {
+		ranked = ranked[:limit]
+	}
+	return ranked
+}
+
 // ==================== ANSI Dashboard Rendering & Width Clamping ====================
 
 type topRenderOpts struct {
@@ -1323,7 +1397,13 @@ func renderTopFrame(snap topSnapshot, opts topRenderOpts) string {
 	}
 	addLine(divider)
 
-	// 4. Top Zombie MCP Servers (Top 4)
+	// 4. Active Sessions & Context Watermark Strip (Top 3)
+	for _, sLine := range formatTopSessionsStrip(snap, width, opts.ASCIIOnly, st) {
+		addLine(sLine)
+	}
+	addLine(divider)
+
+	// 5. Top Zombie MCP Servers (Top 4)
 	addLine(st.bold(fmt.Sprintf("TOP ZOMBIE MCP SERVERS (Top %d · %s)", topMaxZombieRows, firstNonEmpty(snap.Range, "24h"))))
 	if len(snap.ZombieMCPs) == 0 {
 		if !snap.Online && !snap.XRayAvailable {
@@ -1599,6 +1679,144 @@ func formatTopGuardrailStrip(snap topSnapshot, st topStyle, okGlyph, warnGlyph s
 		return st.boldAmber(msg)
 	}
 	return st.green(okGlyph + " 护栏正常 · 无死循环/超预算告警")
+}
+
+func formatTopSessionsStrip(snap topSnapshot, width int, asciiOnly bool, st topStyle) []string {
+	title := st.bold("ACTIVE SESSIONS & CONTEXT WATERMARK")
+	if len(snap.TopSessions) == 0 {
+		if !snap.Online {
+			return []string{title + " · " + st.dim("离线模式 · 暂无实时会话")}
+		}
+		if !snap.SessionsAvailable && snap.ActiveSessions > 0 {
+			alertStr := fmt.Sprintf("Alerts: %d", snap.WatermarkAlerts)
+			if snap.WatermarkAlerts > 0 {
+				alertStr = st.boldAmber(alertStr)
+			}
+			return []string{fmt.Sprintf("%s · Active: %s · %s", title, st.bold(strconv.Itoa(snap.ActiveSessions)), alertStr)}
+		}
+		if !snap.SessionsAvailable {
+			return []string{title + " · " + st.dim("暂无会话水位数据")}
+		}
+		return []string{title + " · " + st.dim("暂无活跃会话 ("+firstNonEmpty(snap.Range, "24h")+")")}
+	}
+
+	alertsLabel := fmt.Sprintf("Alerts: %d", snap.WatermarkAlerts)
+	if snap.WatermarkAlerts > 0 {
+		hasCrit := false
+		for _, s := range snap.TopSessions {
+			if strings.EqualFold(strings.TrimSpace(s.WatermarkLevel), telemetry.WatermarkCritical) {
+				hasCrit = true
+				break
+			}
+		}
+		if hasCrit {
+			alertsLabel = st.boldRed(alertsLabel)
+		} else {
+			alertsLabel = st.boldAmber(alertsLabel)
+		}
+	} else {
+		alertsLabel = st.dim(alertsLabel)
+	}
+
+	header := fmt.Sprintf("%s (Active: %s · %s · Top %d)",
+		title,
+		st.bold(strconv.Itoa(snap.ActiveSessions)),
+		alertsLabel,
+		topMaxSessionRows,
+	)
+
+	shown := snap.TopSessions
+	if len(shown) > topMaxSessionRows {
+		shown = shown[:topMaxSessionRows]
+	}
+
+	out := make([]string, 0, 1+len(shown))
+	out = append(out, header)
+	for _, s := range shown {
+		lvl := strings.ToLower(strings.TrimSpace(s.WatermarkLevel))
+		var badge string
+		switch lvl {
+		case telemetry.WatermarkCritical:
+			badge = st.boldRed("[CRIT]")
+		case telemetry.WatermarkWarn:
+			badge = st.boldAmber("[WARN]")
+		default:
+			badge = st.green("[OK]  ")
+		}
+
+		client := sanitizeTopCell(firstNonEmpty(s.ClientName, s.Protocol, "session"))
+		model := sanitizeTopCell(firstNonEmpty(s.Model, "-"))
+		sid := sanitizeTopCell(s.SessionID)
+		labelRaw := client + " · " + model
+		if client == "" || client == "-" {
+			labelRaw = firstNonEmpty(sid, model, "session")
+		}
+
+		utilRaw := fmt.Sprintf("%5.1f%%", s.WindowUtilizationPct)
+		var utilStyled string
+		switch lvl {
+		case telemetry.WatermarkCritical:
+			utilStyled = st.boldRed(utilRaw)
+		case telemetry.WatermarkWarn:
+			utilStyled = st.boldAmber(utilRaw)
+		default:
+			utilStyled = st.green(utilRaw)
+		}
+
+		remRaw := "-- left"
+		if s.EstimatedTurnsRemaining > 99 {
+			remRaw = ">99t left"
+		} else if s.EstimatedTurnsRemaining >= 0 {
+			remRaw = fmt.Sprintf("~%dt left", s.EstimatedTurnsRemaining)
+		}
+		remStyled := st.dim(padLeftVisible(remRaw, 9))
+		if s.EstimatedTurnsRemaining >= 0 && s.EstimatedTurnsRemaining <= 2 {
+			remStyled = st.boldRed(padLeftVisible(remRaw, 9))
+		} else if s.EstimatedTurnsRemaining >= 0 && s.EstimatedTurnsRemaining <= 5 {
+			remStyled = st.boldAmber(padLeftVisible(remRaw, 9))
+		}
+
+		switch {
+		case width >= 84:
+			ctxStr := formatCompactTokensShort(s.LatestContextTokens) + "/" + formatCompactTokensShort(s.ContextWindowTokens)
+			bar := renderContextUtilBar(s.WindowUtilizationPct, 8, asciiOnly)
+			// Fixed cols: "  " (2) + badge (6) + " " (1) + "  " (2) + bar (10) + " " (1) + util (6) + " " (1) + ctx (14) + "  " (2) + rem (9) = 54
+			labelW := clampInt(width-54, 14, 34)
+			labelCell := padRightVisible(truncateDisplayWidth(labelRaw, labelW, asciiOnly), labelW)
+			out = append(out, fmt.Sprintf("  %s %s  %s %s %s  %s",
+				badge,
+				labelCell,
+				st.dim(bar),
+				utilStyled,
+				st.dim(padLeftVisible(ctxStr, 14)),
+				remStyled,
+			))
+		case width >= 64:
+			bar := renderContextUtilBar(s.WindowUtilizationPct, 6, asciiOnly)
+			// Fixed cols: "  " (2) + badge (6) + " " (1) + "  " (2) + bar (8) + " " (1) + util (6) + "  " (2) + rem (9) = 37
+			labelW := clampInt(width-37, 12, 28)
+			labelCell := padRightVisible(truncateDisplayWidth(labelRaw, labelW, asciiOnly), labelW)
+			out = append(out, fmt.Sprintf("  %s %s  %s %s  %s",
+				badge,
+				labelCell,
+				st.dim(bar),
+				utilStyled,
+				remStyled,
+			))
+		default:
+			// Narrow terminal (<64 cols): badge + label + util% + turns left.
+			// Fixed cols: "  " (2) + badge (6) + " " (1) + " " (1) + util (6) + " " (1) + rem (9) = 26
+			labelW := clampInt(width-26, 8, 24)
+			labelCell := padRightVisible(truncateDisplayWidth(labelRaw, labelW, asciiOnly), labelW)
+			out = append(out, fmt.Sprintf("  %s %s %s %s",
+				badge,
+				labelCell,
+				utilStyled,
+				remStyled,
+			))
+		}
+	}
+	return out
 }
 
 func formatTopLogTime(raw string) string {

@@ -196,6 +196,9 @@ var cliKnownSubcommands = []string{
 	"stats",
 	"serve",
 	"top",
+	"sessions",
+	"rules",
+	"report",
 	"route",
 	"guard",
 	"xray",
@@ -357,6 +360,12 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 		return runCLIServe(rest[1:], stdout, stderr)
 	case "top":
 		return runCLITop(rest[1:], stdin, stdout, stderr)
+	case "sessions":
+		return runCLISessions(rest[1:], stdout, stderr)
+	case "rules":
+		return runCLIRules(rest[1:], stdout, stderr)
+	case "report":
+		return runCLIReport(rest[1:], stdout, stderr)
 	case "route":
 		return runCLIRoute(rest[1:], stdout, stderr)
 	case "guard":
@@ -1719,6 +1728,9 @@ func printRootHelp(stdout, stderr io.Writer) {
 			entries: []helpEntry{
 				{"status", "查看代理运行状态、指标、ROI 与版本更新提示", "Show running proxy status, metrics, ROI & update notice"},
 				{"top", "纯 Go 实时终端驾驶舱：动态查看节省、延迟、僵尸 MCP 与护栏告警（--once 单帧模式）", "Pure-Go live terminal cockpit for savings, latency, zombie MCPs & guardrail alerts (--once)"},
+				{"sessions", "查看智能体会话时间线、上下文水位与预计剩余轮次（--range / --json）", "Inspect coding-agent session timelines, context watermarks & turns remaining (--range / --json)"},
+				{"rules", "查看、初始化或测试项目级压缩规则（.babelrules.json / .babelignore）", "Inspect, scaffold, or test workspace compression rules (.babelrules.json / .babelignore)"},
+				{"report", "导出脱敏成本与节省周报（Markdown / JSON；支持 -o 写盘与离线回退）", "Export redacted savings report (Markdown / JSON; supports -o atomic write & offline fallback)"},
 				{"ledger", "查看代理成本与节省账本（别名 stats；支持 --range/--json/--csv 与离线回退）", "Show proxy cost ledger & savings ROI (alias stats; --range/--json/--csv, offline fallback)"},
 				{"daemon", "列出或停止本机运行中的 Babel 代理实例（list / stop）", "List or stop running local Babel proxy daemons (list / stop)"},
 				{"route", "管理多上游智能路由、跨协议转换与首字节前故障转移规则（list / add / remove / test）", "Manage multi-upstream routes, cross-protocol translation & pre-first-byte failover (list / add / remove / test)"},
@@ -2148,8 +2160,8 @@ func printSubcommandHelp(topic string, stdout, stderr io.Writer) bool {
 	case "top":
 		printTopic(
 			"babel top [--serve host:port] [--range 1h|24h|7d] [--interval 1s] [--once] [--no-color]",
-			"零外部依赖纯 Go 终端实时驾驶舱：展示实时节省、延迟、僵尸 MCP 热点、护栏花费/告警与最近请求，支持按键切换窗口与代理模式。",
-			"Zero-dependency pure-Go terminal cockpit showing live savings, latency, zombie MCPs, guardrail spend/alerts, and recent requests.",
+			"零外部依赖纯 Go 终端实时驾驶舱：展示实时节省、延迟、活跃会话水位、僵尸 MCP 热点、护栏花费/告警与最近请求，支持按键切换窗口与代理模式。",
+			"Zero-dependency pure-Go terminal cockpit showing live savings, latency, session watermarks, zombie MCPs, guardrail spend/alerts, and recent requests.",
 			[][2]string{
 				{"--serve <host:port>", cliText("本地环回代理地址（默认 BABEL_SERVE_ADDR 或 127.0.0.1:8080）", "Loopback proxy address (default BABEL_SERVE_ADDR or 127.0.0.1:8080)")},
 				{"--range <1h|24h|7d>", cliText("初始统计窗口（默认 24h）", "Initial stats window (default 24h)")},
@@ -2158,6 +2170,46 @@ func printSubcommandHelp(topic string, stdout, stderr io.Writer) bool {
 				{"--no-color", cliText("禁用 ANSI 颜色输出", "Disable ANSI colors")},
 			},
 			[]string{"babel top", "babel top --once --no-color", "babel top --serve 127.0.0.1:8081 --range 1h"},
+		)
+		return true
+	case "sessions":
+		printTopic(
+			"babel sessions [--range 1h|24h|7d] [--serve host:port] [--json]",
+			"查看按隐私安全会话指纹聚合的智能体会话时间线、上下文窗口水位、预计剩余轮次、缓存命中率与快模型分流占比。",
+			"Inspect coding-agent session timelines, context window utilization, estimated turns remaining, cache hit rate, and fast-tier share.",
+			[][2]string{
+				{"--range <1h|24h|7d>", cliText("统计窗口（默认 24h）", "Time window (default 24h)")},
+				{"--serve <host:port>", cliText("本地环回代理地址（默认 127.0.0.1:8080）", "Loopback proxy address (default 127.0.0.1:8080)")},
+				{"--json", cliText("输出与 /api/sessions 对齐的 JSON", "Output JSON matching /api/sessions")},
+			},
+			[]string{"babel sessions", "babel sessions --range 1h", "babel sessions --json"},
+		)
+		return true
+	case "rules":
+		printTopic(
+			"babel rules <show|init|test> [flags]",
+			"管理项目工作区声明式压缩规则（.babelrules.json 与 .babelignore），按路径、工具名或角色控制原文保留、跳过蒸馏、骨架或激进折叠。",
+			"Manage workspace declarative compression rules (.babelrules.json & .babelignore) by path, tool, or role.",
+			[][2]string{
+				{"show [--dir path] [--json]", cliText("查看当前工作区已加载的规则与忽略模式", "Inspect loaded rules & ignore patterns in workspace")},
+				{"init [--dir path] [--force]", cliText("原子生成示例 .babelrules.json 与 .babelignore", "Atomically scaffold starter .babelrules.json & .babelignore")},
+				{"test --path p [--tool t] [--role r]", cliText("测试指定文件/工具/角色命中的规则与生效动作", "Evaluate which rule matches a path, tool, or role")},
+			},
+			[]string{"babel rules show", "babel rules init", "babel rules test --path migrations/001.sql --tool read_file --json"},
+		)
+		return true
+	case "report":
+		printTopic(
+			"babel report [--range 7d|24h|1h] [--format md|json] [-o file] [--serve host:port]",
+			"导出 100% 密钥/用户名/原始提示词脱敏的成本与节省周报（支持在线查询与离线回退，适合团队分享）。",
+			"Export a 100% secret- and PII-redacted savings & ROI report in Markdown or JSON (live proxy with offline fallback).",
+			[][2]string{
+				{"--range <7d|24h|1h>", cliText("统计窗口（默认 7d）", "Report window (default 7d)")},
+				{"--format <md|json>", cliText("输出格式：md 或 json（默认 md）", "Output format: md or json (default md)")},
+				{"-o <file>", cliText("原子写入指定文件（权限 0600，拒绝符号链接）", "Atomically write to file (mode 0600, symlink-rejected)")},
+				{"--serve <host:port>", cliText("本地环回代理地址（默认 127.0.0.1:8080）", "Loopback proxy address (default 127.0.0.1:8080)")},
+			},
+			[]string{"babel report", "babel report --range 7d -o weekly-savings.md", "babel report --format json"},
 		)
 		return true
 	case "xray":

@@ -532,7 +532,38 @@ func isFileReadToolName(name string) bool {
 		strings.HasSuffix(lower, ".read_text_file")
 }
 
-const maxFileReadLineArg = 1_000_000_000
+const (
+	maxFileReadLineArg                  = 1_000_000_000
+	fileReadTargetRulePathOnlyStartLine = -1
+)
+
+func isFileReadDeltaTarget(t compression.FileReadTarget) bool {
+	return t.Path != "" && t.StartLine != fileReadTargetRulePathOnlyStartLine
+}
+
+func extractToolRuleFilePathFromArgsMap(argsMap map[string]any) string {
+	if len(argsMap) == 0 {
+		return ""
+	}
+	var rawPath string
+	for _, key := range []string{"path", "file_path", "filePath", "target_file", "AbsolutePath", "filepath", "filename", "file"} {
+		if s, ok := argsMap[key].(string); ok && strings.TrimSpace(s) != "" {
+			rawPath = s
+			break
+		}
+	}
+	if rawPath == "" {
+		return ""
+	}
+	if norm := compression.NormalizeFileReadPath(rawPath); norm != "" {
+		return norm
+	}
+	trimmed := strings.TrimRight(strings.TrimSpace(rawPath), `/\`)
+	if trimmed == "" {
+		return ""
+	}
+	return compression.NormalizeFileReadPath(trimmed)
+}
 
 func parseFileReadIntValue(raw any) (int, bool) {
 	if raw == nil {
@@ -625,38 +656,29 @@ func parseFileReadIntArg(m map[string]any, keys ...string) (int, bool) {
 }
 
 func parseFileReadTargetFromArgs(toolName string, rawArgs any) (compression.FileReadTarget, bool) {
-	if !isFileReadToolName(toolName) || rawArgs == nil {
+	if rawArgs == nil {
 		return compression.FileReadTarget{}, false
 	}
-	var argsMap map[string]any
-	switch a := rawArgs.(type) {
-	case map[string]any:
-		argsMap = a
-	case string:
-		trimmed := strings.TrimSpace(a)
-		if len(trimmed) < 2 || trimmed[0] != '{' {
-			return compression.FileReadTarget{}, false
-		}
-		if err := json.Unmarshal([]byte(trimmed), &argsMap); err != nil {
-			return compression.FileReadTarget{}, false
-		}
-	case json.RawMessage:
-		trimmed := bytes.TrimSpace(a)
-		if len(trimmed) < 2 || trimmed[0] != '{' {
-			return compression.FileReadTarget{}, false
-		}
-		if err := json.Unmarshal(trimmed, &argsMap); err != nil {
-			return compression.FileReadTarget{}, false
-		}
-	default:
+	argsMap, okMap := decodeToolArgsMap(rawArgs)
+	if !okMap {
 		return compression.FileReadTarget{}, false
 	}
-	if len(argsMap) == 0 {
-		return compression.FileReadTarget{}, false
+	rulePath := extractToolRuleFilePathFromArgsMap(argsMap)
+	ruleOnlyTarget := func() compression.FileReadTarget {
+		if rulePath == "" {
+			return compression.FileReadTarget{}
+		}
+		return compression.FileReadTarget{
+			Path:      rulePath,
+			StartLine: fileReadTargetRulePathOnlyStartLine,
+		}
+	}
+	if !isFileReadToolName(toolName) {
+		return ruleOnlyTarget(), false
 	}
 
 	var rawPath string
-	for _, key := range []string{"path", "file_path", "target_file", "AbsolutePath", "filepath", "filename", "file"} {
+	for _, key := range []string{"path", "file_path", "filePath", "target_file", "AbsolutePath", "filepath", "filename", "file"} {
 		if s, ok := argsMap[key].(string); ok && strings.TrimSpace(s) != "" {
 			rawPath = s
 			break
@@ -664,12 +686,13 @@ func parseFileReadTargetFromArgs(toolName string, rawArgs any) (compression.File
 	}
 	normPath := compression.NormalizeFileReadPath(rawPath)
 	if normPath == "" {
-		return compression.FileReadTarget{}, false
+		return ruleOnlyTarget(), false
 	}
 
 	// Fail closed whenever a non-offset / tail / filter range key is present so partial or
 	// filtered views (e.g. MCP read_text_file {"path": "...", "tail": 40}) are never
-	// misclassified as full-file reads starting at line 1.
+	// misclassified as full-file reads starting at line 1, while still preserving the path
+	// with fileReadTargetRulePathOnlyStartLine for project-rule matching (.babelignore / preserve_paths).
 	for k, raw := range argsMap {
 		if raw == nil {
 			continue
@@ -679,7 +702,7 @@ func parseFileReadTargetFromArgs(toolName string, rawArgs any) (compression.File
 		}
 		switch strings.ToLower(strings.TrimSpace(k)) {
 		case "tail", "max_lines", "maxlines", "pattern", "symbol", "grep", "query", "regex":
-			return compression.FileReadTarget{}, false
+			return ruleOnlyTarget(), false
 		}
 	}
 
@@ -695,7 +718,7 @@ func parseFileReadTargetFromArgs(toolName string, rawArgs any) (compression.File
 				continue
 			}
 			if _, ok := parseFileReadIntValue(raw); !ok {
-				return compression.FileReadTarget{}, false
+				return ruleOnlyTarget(), false
 			}
 		}
 	}
@@ -705,7 +728,7 @@ func parseFileReadTargetFromArgs(toolName string, rawArgs any) (compression.File
 	if vrRaw, exists := argsMap["view_range"]; exists && vrRaw != nil {
 		s, e, ok := parseFileReadViewRange(vrRaw)
 		if !ok {
-			return compression.FileReadTarget{}, false
+			return ruleOnlyTarget(), false
 		}
 		startLine, endLine = s, e
 	}
@@ -721,7 +744,7 @@ func parseFileReadTargetFromArgs(toolName string, rawArgs any) (compression.File
 	}
 	if headVal, ok := parseFileReadIntArg(argsMap, "head"); ok && headVal > 0 {
 		if startLine > 1 {
-			return compression.FileReadTarget{}, false
+			return ruleOnlyTarget(), false
 		}
 		startLine = 1
 		if endLine == 0 || headVal < endLine {
@@ -737,7 +760,7 @@ func parseFileReadTargetFromArgs(toolName string, rawArgs any) (compression.File
 		}
 	}
 	if startLine > 0 && endLine > 0 && endLine < startLine {
-		return compression.FileReadTarget{}, false
+		return ruleOnlyTarget(), false
 	}
 
 	return compression.FileReadTarget{
@@ -748,7 +771,8 @@ func parseFileReadTargetFromArgs(toolName string, rawArgs any) (compression.File
 }
 
 // toolCallFileTargetIndex maps tool call IDs (and legacy tool-name FIFO queues when
-// a protocol call lacks an ID, such as legacy Gemini functionCall) to parsed file-read targets.
+// a protocol call lacks an ID, such as legacy Gemini functionCall) to parsed file-read targets
+// (and path-only targets for project-rule matching on filtered or non-read tools).
 type toolCallFileTargetIndex struct {
 	byCallID   map[string]compression.FileReadTarget
 	byToolFIFO map[string][]compression.FileReadTarget
@@ -759,12 +783,12 @@ func newToolCallFileTargetIndex() *toolCallFileTargetIndex {
 }
 
 func (idx *toolCallFileTargetIndex) recordCall(callID, toolName string, rawArgs any) {
-	if idx == nil || !isFileReadToolName(toolName) {
+	if idx == nil {
 		return
 	}
 	target, ok := parseFileReadTargetFromArgs(toolName, rawArgs)
 	if callID != "" {
-		if !ok {
+		if !ok && target.Path == "" {
 			return
 		}
 		if idx.byCallID == nil {
@@ -773,8 +797,11 @@ func (idx *toolCallFileTargetIndex) recordCall(callID, toolName string, rawArgs 
 		idx.byCallID[callID] = target
 		return
 	}
-	// Preserve 1-to-1 FIFO order for ID-less calls (even if a single call had invalid args).
+	// Preserve 1-to-1 FIFO order for ID-less calls across all tools (even if a call has no valid path).
 	key := strings.ToLower(strings.TrimSpace(toolName))
+	if key == "" {
+		return
+	}
 	if idx.byToolFIFO == nil {
 		idx.byToolFIFO = make(map[string][]compression.FileReadTarget, 4)
 	}
@@ -1072,20 +1099,28 @@ func (idx *toolCallCommandTargetIndex) lookup(callID, toolName string) compressi
 }
 
 type proxyToolResultOccur struct {
-	sha256Hash  [32]byte
-	hasSHA256   bool
-	fastHash    uint64
-	hasFastHash bool
-	text        string
-	turnIndex   int
-	slotGroup   int
-	callID      string
-	toolName    string
-	fileTarget  compression.FileReadTarget
-	cmdTarget   compression.CommandTarget
-	blockIdx    int
-	distillMode string
-	epoch       int
+	sha256Hash             [32]byte
+	hasSHA256              bool
+	fastHash               uint64
+	hasFastHash            bool
+	text                   string
+	turnIndex              int
+	slotGroup              int
+	callID                 string
+	toolName               string
+	fileTarget             compression.FileReadTarget
+	cmdTarget              compression.CommandTarget
+	blockIdx               int
+	distillMode            string
+	epoch                  int
+	skipDistill            bool
+	pendingSkeleton        string
+	pendingSkeletonOrigTok int
+	pendingSkeletonCompTok int
+}
+
+func (o *proxyToolResultOccur) hasPendingSkeleton() bool {
+	return o != nil && o.pendingSkeleton != ""
 }
 
 func (o *proxyToolResultOccur) getFastHash() uint64 {
@@ -1146,23 +1181,34 @@ func (t *proxyToolResultTracker) recordWithEpochAndTarget(text string, turnIndex
 }
 
 func (t *proxyToolResultTracker) recordWithEpochAndTargets(text string, turnIndex, slotGroup int, callID, toolName, distillMode string, epoch, blockIdx int, fileTarget compression.FileReadTarget, cmdTarget compression.CommandTarget) {
+	t.recordWithEpochTargetsAndRuleMeta(text, turnIndex, slotGroup, callID, toolName, distillMode, epoch, blockIdx, fileTarget, cmdTarget, false, "", 0, 0)
+}
+
+func (t *proxyToolResultTracker) recordWithEpochTargetsAndRuleMeta(text string, turnIndex, slotGroup int, callID, toolName, distillMode string, epoch, blockIdx int, fileTarget compression.FileReadTarget, cmdTarget compression.CommandTarget, skipDistill bool, pendingSkeleton string, pendingSkeletonOrigTok, pendingSkeletonCompTok int) {
 	if t == nil {
 		return
+	}
+	if !isFileReadDeltaTarget(fileTarget) {
+		fileTarget = compression.FileReadTarget{}
 	}
 	if len(text) < minToolResultCompressRunes && cmdTarget.Kind == "" {
 		return
 	}
 	t.occurs = append(t.occurs, proxyToolResultOccur{
-		text:        text,
-		turnIndex:   turnIndex,
-		slotGroup:   slotGroup,
-		callID:      callID,
-		toolName:    toolName,
-		fileTarget:  fileTarget,
-		cmdTarget:   cmdTarget,
-		blockIdx:    blockIdx,
-		distillMode: distillMode,
-		epoch:       epoch,
+		text:                   text,
+		turnIndex:              turnIndex,
+		slotGroup:              slotGroup,
+		callID:                 callID,
+		toolName:               toolName,
+		fileTarget:             fileTarget,
+		cmdTarget:              cmdTarget,
+		blockIdx:               blockIdx,
+		distillMode:            distillMode,
+		epoch:                  epoch,
+		skipDistill:            skipDistill,
+		pendingSkeleton:        pendingSkeleton,
+		pendingSkeletonOrigTok: pendingSkeletonOrigTok,
+		pendingSkeletonCompTok: pendingSkeletonCompTok,
 	})
 }
 
@@ -1242,7 +1288,11 @@ func (t *proxyToolResultTracker) resolveDuplicates(blocks *[]proxyTextBlock, enc
 }
 
 func (t *proxyToolResultTracker) resolveDuplicatesContext(ctx context.Context, blocks *[]proxyTextBlock, encoding string) {
-	if t == nil || len(t.occurs) < 2 || blocks == nil || len(*blocks) == 0 {
+	if t == nil || len(t.occurs) == 0 || blocks == nil || len(*blocks) == 0 {
+		return
+	}
+	if len(t.occurs) < 2 {
+		t.applyPendingProjectRuleSkeletons(blocks, nil, nil, nil)
 		return
 	}
 	wholeFolded := make([]bool, len(t.occurs))
@@ -1304,15 +1354,17 @@ func (t *proxyToolResultTracker) resolveDuplicatesContext(ctx context.Context, b
 			}
 		}
 		if len(epochNums) == 0 {
+			t.applyPendingProjectRuleSkeletons(blocks, nil, nil, nil)
 			return
 		}
 		sort.Ints(epochNums)
 
+		currentEp := 0
 		var probeEpochMutation func(string) compression.EpochTurnMutation
 		if ctx == nil || ctx.Err() == nil {
 			counter := tokenCounterForEncoding(encoding)
-			probeEpochMutation = func(text string) compression.EpochTurnMutation {
-				memoKey := makeToolResultMemoCacheKey(encoding, "epoch", nil, text)
+			probeWithMode := func(text, mode string) compression.EpochTurnMutation {
+				memoKey := makeToolResultMemoCacheKey(encoding, mode, nil, text)
 				toolResultMemoMu.Lock()
 				memo, hit := toolResultMemoCache.Get(memoKey)
 				toolResultMemoMu.Unlock()
@@ -1325,7 +1377,76 @@ func (t *proxyToolResultTracker) resolveDuplicatesContext(ctx context.Context, b
 						WillLocalCompact: !memo.distilled,
 					}
 				}
-				return compression.ProbeEpochTurnMutation(text, counter)
+				switch mode {
+				case "epoch":
+					return compression.ProbeEpochTurnMutation(text, counter)
+				case "aggressive":
+					if _, _, _, distilled := distillToolResultDeterministic(text, encoding, "aggressive"); distilled {
+						return compression.EpochTurnMutation{WillDistill: true}
+					}
+					if _, _, _, compacted := localCompressToolResult(text, encoding, nil); compacted {
+						return compression.EpochTurnMutation{WillLocalCompact: true}
+					}
+					return compression.EpochTurnMutation{}
+				default:
+					if _, _, _, compacted := localCompressToolResult(text, encoding, nil); compacted {
+						return compression.EpochTurnMutation{WillLocalCompact: true}
+					}
+					return compression.EpochTurnMutation{}
+				}
+			}
+			probeEpochMutation = func(text string) compression.EpochTurnMutation {
+				var modesSeen [3]bool // 0: "", 1: "epoch", 2: "aggressive"
+				matchedAny := false
+				for _, k := range committedByEpoch[currentEp] {
+					occ := &t.occurs[k]
+					match := occ.text == text
+					if !match && occ.blockIdx >= 0 && occ.blockIdx < len(*blocks) && (*blocks)[occ.blockIdx].precompiled == text {
+						match = true
+					}
+					if !match {
+						continue
+					}
+					matchedAny = true
+					if occ.hasPendingSkeleton() {
+						return compression.EpochTurnMutation{WillDistill: true}
+					}
+					switch occ.distillMode {
+					case "aggressive":
+						modesSeen[2] = true
+					case "epoch":
+						modesSeen[1] = true
+					default:
+						modesSeen[0] = true
+					}
+				}
+				if !matchedAny {
+					return probeWithMode(text, "epoch")
+				}
+				var combined compression.EpochTurnMutation
+				for _, entry := range []struct {
+					seen bool
+					mode string
+				}{
+					{modesSeen[2], "aggressive"},
+					{modesSeen[1], "epoch"},
+					{modesSeen[0], ""},
+				} {
+					if !entry.seen {
+						continue
+					}
+					m := probeWithMode(text, entry.mode)
+					if m.WillDistill {
+						combined.WillDistill = true
+					}
+					if m.WillLocalCompact {
+						combined.WillLocalCompact = true
+					}
+					if combined.WillDistill && combined.WillLocalCompact {
+						break
+					}
+				}
+				return combined
 			}
 		}
 
@@ -1381,7 +1502,9 @@ func (t *proxyToolResultTracker) resolveDuplicatesContext(ctx context.Context, b
 			cmdSkip = make([]bool, len(t.occurs))
 			cmdProtected = make([]bool, len(t.occurs))
 		}
+		var allEpochAnchorUsed map[int]bool
 		for _, ep := range epochNums {
+			currentEp = ep
 			indices := committedByEpoch[ep]
 			var epochWholeByKey map[toolResultWholeKey][]int
 			var epochWholeCandidates []int
@@ -1402,8 +1525,10 @@ func (t *proxyToolResultTracker) resolveDuplicatesContext(ctx context.Context, b
 						matchedAnchor = findWholeAnchor(epochWholeByKey[key], occ.text)
 					}
 					if matchedAnchor < 0 {
-						epochWholeByKey[key] = append(epochWholeByKey[key], k)
-						epochWholeCandidates = append(epochWholeCandidates, k)
+						if !occ.hasPendingSkeleton() && !(occ.blockIdx >= 0 && occ.blockIdx < len(*blocks) && (*blocks)[occ.blockIdx].precompiled != "") {
+							epochWholeByKey[key] = append(epochWholeByKey[key], k)
+							epochWholeCandidates = append(epochWholeCandidates, k)
+						}
 						continue
 					}
 					applyDuplicateBackRefContext(ctx, blocks, occ, &t.occurs[matchedAnchor], matchedAnchor < k, encoding)
@@ -1499,15 +1624,34 @@ func (t *proxyToolResultTracker) resolveDuplicatesContext(ctx context.Context, b
 			// 4. Publish only NON-rewritten canonical turns from epoch ep as whole-string
 			// anchors for later epochs (> ep) so later epochs never create dangling/chained
 			// whole-string pointers onto a code-block-folded, file-read-delta, or cmd-superseded turn.
+			for aIdx := range codeAnchorUsed {
+				if allEpochAnchorUsed == nil {
+					allEpochAnchorUsed = make(map[int]bool)
+				}
+				allEpochAnchorUsed[aIdx] = true
+			}
+			for _, fold := range deltaRes.Folds {
+				if adoptedDeltaFold[fold.TurnIdx] && fold.Kind != compression.FileReadDeltaKindSuperseded &&
+					fold.AnchorTurnIdx >= 0 && fold.AnchorTurnIdx < len(t.occurs) {
+					if allEpochAnchorUsed == nil {
+						allEpochAnchorUsed = make(map[int]bool)
+					}
+					allEpochAnchorUsed[fold.AnchorTurnIdx] = true
+				}
+			}
 			for _, k := range epochWholeCandidates {
 				if adoptedCodeFold[k] || adoptedDeltaFold[k] || adoptedCmdFold[k] {
 					continue
 				}
 				occ := &t.occurs[k]
+				if occ.hasPendingSkeleton() {
+					continue
+				}
 				key := toolResultWholeKey{length: len(occ.text), fastHash: occ.getFastHash()}
 				wholeAnchorByKey[key] = append(wholeAnchorByKey[key], k)
 			}
 		}
+		t.applyPendingProjectRuleSkeletons(blocks, wholeAnchor, allEpochAnchorUsed, nil)
 		return
 	}
 	// Walk newest -> oldest so the newest identical copy is always kept intact,
@@ -1529,7 +1673,9 @@ func (t *proxyToolResultTracker) resolveDuplicatesContext(ctx context.Context, b
 				}
 			}
 			if matchedNewest < 0 {
-				newestByKey[key] = append(bucket, k)
+				if !occ.hasPendingSkeleton() && !(occ.blockIdx >= 0 && occ.blockIdx < len(*blocks) && (*blocks)[occ.blockIdx].precompiled != "") {
+					newestByKey[key] = append(bucket, k)
+				}
 				continue
 			}
 			applyDuplicateBackRefContext(ctx, blocks, occ, &t.occurs[matchedNewest], false, encoding)
@@ -1540,9 +1686,36 @@ func (t *proxyToolResultTracker) resolveDuplicatesContext(ctx context.Context, b
 		}
 	}
 	adoptedCodeFold, codeBlockFolded, codeAnchorUsed := t.resolveCodeBlockDuplicatesDetailedContext(ctx, blocks, encoding, wholeFolded, wholeAnchor)
+	var deltaAnchorUsed map[int]bool
 	if t.distillMode == "aggressive" {
-		adoptedDeltaFold, deltaAnchorUsed := t.resolveFileReadDeltasDetailedContext(ctx, blocks, encoding, wholeFolded, wholeAnchor, adoptedCodeFold, codeBlockFolded, codeAnchorUsed)
+		var adoptedDeltaFold map[int]bool
+		adoptedDeltaFold, deltaAnchorUsed = t.resolveFileReadDeltasDetailedContext(ctx, blocks, encoding, wholeFolded, wholeAnchor, adoptedCodeFold, codeBlockFolded, codeAnchorUsed)
 		t.resolveCommandSupersedesContext(ctx, blocks, encoding, wholeFolded, wholeAnchor, adoptedCodeFold, codeBlockFolded, codeAnchorUsed, adoptedDeltaFold, deltaAnchorUsed)
+	}
+	t.applyPendingProjectRuleSkeletons(blocks, wholeAnchor, codeAnchorUsed, deltaAnchorUsed)
+}
+
+func (t *proxyToolResultTracker) applyPendingProjectRuleSkeletons(blocks *[]proxyTextBlock, wholeAnchor []bool, anchorUsedA, anchorUsedB map[int]bool) {
+	if t == nil || blocks == nil || len(*blocks) == 0 {
+		return
+	}
+	for k := range t.occurs {
+		occ := &t.occurs[k]
+		if !occ.hasPendingSkeleton() || occ.blockIdx < 0 || occ.blockIdx >= len(*blocks) {
+			continue
+		}
+		if (k < len(wholeAnchor) && wholeAnchor[k]) || anchorUsedA[k] || anchorUsedB[k] {
+			continue
+		}
+		b := &(*blocks)[occ.blockIdx]
+		if b.precompiled != "" || b.skipLocalCompress {
+			continue
+		}
+		b.precompiled = occ.pendingSkeleton
+		b.precompiledOrigTok = occ.pendingSkeletonOrigTok
+		b.precompiledCompTok = occ.pendingSkeletonCompTok
+		b.precompiledDistilled = true
+		b.precompiledStrategy = "project_rule_skeleton"
 	}
 }
 
@@ -1720,7 +1893,7 @@ func (t *proxyToolResultTracker) buildCommandTurns(blocks *[]proxyTextBlock, who
 	for _, occ := range t.occurs {
 		if occ.cmdTarget.Kind != "" && occ.cmdTarget.Key != "" {
 			targetCount++
-			if occ.blockIdx >= 0 && occ.blockIdx < len(*blocks) {
+			if occ.blockIdx >= 0 && occ.blockIdx < len(*blocks) && !occ.skipDistill {
 				hasMutable = true
 			}
 		}
@@ -1738,7 +1911,7 @@ func (t *proxyToolResultTracker) buildCommandTurns(blocks *[]proxyTextBlock, who
 		if !skip && xmlOnlyFolded && occ.blockIdx >= 0 && occ.blockIdx < len(*blocks) && (*blocks)[occ.blockIdx].precompiled != "" {
 			txt = (*blocks)[occ.blockIdx].precompiled
 		}
-		mutable := occ.blockIdx >= 0 && occ.blockIdx < len(*blocks) && !skip
+		mutable := occ.blockIdx >= 0 && occ.blockIdx < len(*blocks) && !skip && !occ.skipDistill
 		if mutable && (*blocks)[occ.blockIdx].precompiled != "" && !xmlOnlyFolded {
 			mutable = false
 		}
@@ -1807,7 +1980,11 @@ func (t *proxyToolResultTracker) applyCommandSupersedeResultContext(ctx context.
 			break
 		}
 		occ := t.occurs[k]
-		if occ.blockIdx < 0 || occ.blockIdx >= len(*blocks) {
+		if occ.blockIdx < 0 || occ.blockIdx >= len(*blocks) || occ.skipDistill {
+			continue
+		}
+		fold := cmdRes.FoldByTurn[k]
+		if fold.AnchorTurnIdx >= 0 && fold.AnchorTurnIdx < len(t.occurs) && t.occurs[fold.AnchorTurnIdx].hasPendingSkeleton() {
 			continue
 		}
 		rewritten := cmdRes.Rewritten[k]
@@ -1854,6 +2031,13 @@ func (t *proxyToolResultTracker) applyFileReadDeltaResultContext(ctx context.Con
 		if occ.blockIdx < 0 || occ.blockIdx >= len(*blocks) {
 			continue
 		}
+		fold := deltaRes.FoldByTurn[k]
+		if occ.skipDistill && fold.Kind == compression.FileReadDeltaKindSuperseded {
+			continue
+		}
+		if fold.AnchorTurnIdx >= 0 && fold.AnchorTurnIdx < len(t.occurs) && t.occurs[fold.AnchorTurnIdx].hasPendingSkeleton() {
+			continue
+		}
 		rewritten := deltaRes.Rewritten[k]
 		if len(rewritten) >= len(occ.text) {
 			continue
@@ -1867,7 +2051,6 @@ func (t *proxyToolResultTracker) applyFileReadDeltaResultContext(ctx context.Con
 		if b.precompiled != "" && b.precompiledCompTok > 0 && compTok >= b.precompiledCompTok {
 			continue
 		}
-		fold := deltaRes.FoldByTurn[k]
 		strategy := "file_read_delta"
 		distilled := fold.Kind == compression.FileReadDeltaKindSuperseded
 		if distilled {
@@ -1923,10 +2106,25 @@ func (t *proxyToolResultTracker) applyCodeBlockDedupResultContext(ctx context.Co
 	}
 	sort.Ints(rewrittenKeys)
 
+	// Never adopt a code-block fold whose anchor is scheduled for project_rule_skeleton
+	// (otherwise stripping that anchor to a skeleton would leave a dangling back-ref).
+	var blockedTurns map[int]bool
+	for _, fold := range dedupRes.Folds {
+		if fold.AnchorTurnIdx >= 0 && fold.AnchorTurnIdx < len(t.occurs) && t.occurs[fold.AnchorTurnIdx].hasPendingSkeleton() {
+			if blockedTurns == nil {
+				blockedTurns = make(map[int]bool)
+			}
+			blockedTurns[fold.TurnIdx] = true
+		}
+	}
+
 	adoptedVictims := make(map[int]bool, len(rewrittenKeys))
 	for _, k := range rewrittenKeys {
 		if ctx != nil && ctx.Err() != nil {
 			break
+		}
+		if blockedTurns[k] {
+			continue
 		}
 		occ := t.occurs[k]
 		if occ.blockIdx < 0 || occ.blockIdx >= len(*blocks) {
@@ -2054,24 +2252,78 @@ func appendProxyToolResultBlockWithEpochAndTargetContext(ctx context.Context, bl
 }
 
 func appendProxyToolResultBlockWithEpochAndTargetsContext(ctx context.Context, blocks *[]proxyTextBlock, tracker *proxyToolResultTracker, text, encoding, distillMode string, epoch int, skipLocalCompress bool, turnIndex, slotGroup int, callID, toolName string, fileTarget compression.FileReadTarget, cmdTarget compression.CommandTarget, apply func(string), estOrig, estComp *int) {
+	ruleFilePath := fileTarget.Path
+	deltaTarget := fileTarget
+	if !isFileReadDeltaTarget(deltaTarget) {
+		deltaTarget = compression.FileReadTarget{}
+	}
+	ruleAction, _, ruleMatched := evaluateProjectRuleForPath(ruleFilePath, toolName, "tool_result")
+	if ruleMatched && ruleAction == projectRuleActionPreserve {
+		t := countProxyTokensContext(ctx, text, encoding)
+		*estOrig += t
+		*estComp += t
+		tracker.recordWithEpochAndTargets(text, turnIndex, slotGroup, callID, toolName, "", epoch, -1, deltaTarget, cmdTarget)
+		return
+	}
+	skipDistill := false
+	wantSkeleton := false
+	if ruleMatched {
+		switch ruleAction {
+		case projectRuleActionSkipDistill:
+			distillMode = ""
+			skipDistill = true
+		case projectRuleActionAggressive:
+			if distillMode != "" {
+				distillMode = "aggressive"
+			}
+		case projectRuleActionSkeleton:
+			if distillMode != "" {
+				wantSkeleton = true
+			}
+		}
+	}
 	blockIdx := -1
+	var pendingSkel string
+	var pendingSkelOrigTok, pendingSkelCompTok int
 	if len(*blocks) < maxProxyCollectedBlocks && hasAtLeastRunes(strings.TrimSpace(text), minToolResultCompressRunes) {
-		blockIdx = len(*blocks)
-		*blocks = append(*blocks, proxyTextBlock{
+		blk := proxyTextBlock{
 			role:              "tool_result",
 			text:              text,
 			apply:             apply,
 			localOnly:         true,
 			distillMode:       distillMode,
 			skipLocalCompress: skipLocalCompress,
-			fileTargetPath:    fileTarget.Path,
-		})
+			fileTargetPath:    ruleFilePath,
+		}
+		if wantSkeleton {
+			if skel, ok := compression.DistillCodeToSkeleton(text, ruleFilePath); ok && len(skel) < len(text) {
+				origTok := countProxyTokensContext(ctx, text, encoding)
+				compTok := countProxyTokensContext(ctx, skel, encoding)
+				if origTok > 0 && compTok > 0 && compTok < origTok {
+					if tracker == nil {
+						blk.precompiled = skel
+						blk.precompiledOrigTok = origTok
+						blk.precompiledCompTok = compTok
+						blk.precompiledDistilled = true
+						blk.precompiledStrategy = "project_rule_skeleton"
+					} else {
+						pendingSkel = skel
+						pendingSkelOrigTok = origTok
+						pendingSkelCompTok = compTok
+					}
+				}
+			}
+		}
+		blockIdx = len(*blocks)
+		*blocks = append(*blocks, blk)
 	} else {
 		t := countProxyTokensContext(ctx, text, encoding)
 		*estOrig += t
 		*estComp += t
 	}
-	tracker.recordWithEpochAndTargets(text, turnIndex, slotGroup, callID, toolName, distillMode, epoch, blockIdx, fileTarget, cmdTarget)
+	if tracker != nil {
+		tracker.recordWithEpochTargetsAndRuleMeta(text, turnIndex, slotGroup, callID, toolName, distillMode, epoch, blockIdx, deltaTarget, cmdTarget, skipDistill, pendingSkel, pendingSkelOrigTok, pendingSkelCompTok)
+	}
 }
 
 // appendProxyTextBlock 只把够长的文本加入编译队列；短文本按原文计入统计。
@@ -2094,6 +2346,12 @@ func appendProxyTextBlockWithMinRunes(blocks *[]proxyTextBlock, role, text, enco
 func appendProxyTextBlockWithMinRunesContext(ctx context.Context, blocks *[]proxyTextBlock, role, text, encoding string, minRunes int, reqKeywords []string, apply func(string), estOrig, estComp *int) {
 	if minRunes <= 0 {
 		minRunes = snapshotProxyPolicy().MinRunes
+	}
+	if action, _, matched := evaluateProjectRuleForPath("", "", role); matched && action == projectRuleActionPreserve {
+		t := countProxyTokensContext(ctx, text, encoding)
+		*estOrig += t
+		*estComp += t
+		return
 	}
 	if len(*blocks) >= maxProxyCollectedBlocks || !hasAtLeastRunes(strings.TrimSpace(text), minRunes) {
 		t := countProxyTokensContext(ctx, text, encoding)

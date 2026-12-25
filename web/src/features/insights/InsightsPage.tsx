@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { AlertTriangle, Download, Info, Loader2, RefreshCw } from 'lucide-react';
+import { AlertTriangle, Download, FileText, Info, Loader2, RefreshCw } from 'lucide-react';
 import { apiClient, redactDiagnosticText } from '../../api/client';
 import type {
   CompilerWorkbenchMetrics,
@@ -10,11 +10,13 @@ import type {
   ProxyBreakdown,
   SavingsRange,
   SavingsSeries,
+  SessionReport,
   XRayReport,
 } from '../../api/types';
 import { escapeCSVCell } from '../../components/history/exportUtils';
 import ContextXRayPanel from '../../components/insights/ContextXRayPanel';
 import SavingsChart, { type SavingsChartMode } from '../../components/insights/SavingsChart';
+import SessionTimelinePanel from '../../components/insights/SessionTimelinePanel';
 import { clampNonNegative, formatExactTokens } from '../../components/insights/chartUtils';
 import { triggerBlobDownload } from '../../components/proxy/formatters';
 import Button from '../../components/ui/Button';
@@ -408,6 +410,7 @@ export default function InsightsPage({ health: propHealth, authRevision, onNavig
 
   const [range, setRange] = useState<SavingsRange>('24h');
   const [chartMode, setChartMode] = useState<SavingsChartMode>('cumulative');
+  const [exportingMd, setExportingMd] = useState(false);
 
   // R2-P2-09: Explicit queryKey identity so charts/KPIs ALWAYS label with dataKey's range,
   // never the newly clicked range while loading or after a failed switch!
@@ -417,6 +420,15 @@ export default function InsightsPage({ health: propHealth, authRevision, onNavig
     deps: [authRevision],
     pollIntervalMs: 30000,
     paused: isOffline,
+  });
+
+  const sessionsQuery = useServerQuery<SessionReport, readonly ['sessions', SavingsRange]>({
+    queryKey: ['sessions', range] as const,
+    queryFn: (signal) => apiClient.getSessions(range, signal),
+    deps: [authRevision],
+    pollIntervalMs: 30000,
+    paused: isOffline,
+    reportOfflineOnNetworkError: false,
   });
 
   const xrayQuery = useServerQuery<XRayReport, readonly ['xray', SavingsRange]>({
@@ -438,6 +450,8 @@ export default function InsightsPage({ health: propHealth, authRevision, onNavig
   const displayedRangeLabel = RANGE_LABEL[displayedRange];
   const requestedRangeLabel = RANGE_LABEL[range];
   const isPreviousData = savingsQuery.isPreviousData;
+  const sessionsDisplayedRange: SavingsRange = sessionsQuery.dataKey?.[1] ?? range;
+  const sessionsDisplayedRangeLabel = RANGE_LABEL[sessionsDisplayedRange];
   const xrayDisplayedRange: SavingsRange = xrayQuery.dataKey?.[1] ?? range;
   const xrayDisplayedRangeLabel = RANGE_LABEL[xrayDisplayedRange];
 
@@ -617,6 +631,31 @@ export default function InsightsPage({ health: propHealth, authRevision, onNavig
     }
   };
 
+  const handleExportMarkdown = async () => {
+    if (exportingMd || isOffline) return;
+    const targetRange = range;
+    setExportingMd(true);
+    try {
+      const markdown = await apiClient.getReportMarkdown(targetRange);
+      const filename = `babel-savings-report-${targetRange}.md`;
+      triggerBlobDownload(filename, markdown, 'text/markdown;charset=utf-8');
+      pushToast({
+        title: `已导出脱敏周报 MD (${RANGE_LABEL[targetRange]})`,
+        description: filename,
+        tone: 'ok',
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '导出脱敏周报失败';
+      pushToast({
+        title: '导出脱敏周报失败',
+        description: msg,
+        tone: 'error',
+      });
+    } finally {
+      setExportingMd(false);
+    }
+  };
+
   return (
     <section className="space-y-4">
       {/* Header (crisp static H1, no DecryptedText scramble) */}
@@ -627,7 +666,7 @@ export default function InsightsPage({ health: propHealth, authRevision, onNavig
             真实代理节省、净成本瀑布账本、未压缩原因分析与多维分组统计
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2 sm:shrink-0">
           {savingsQuery.stale && <StatusTag tone="warn" label="数据已过期" />}
           <StatusTag
             tone="neutral"
@@ -654,9 +693,20 @@ export default function InsightsPage({ health: propHealth, authRevision, onNavig
           <Button
             size="sm"
             variant="secondary"
+            loading={exportingMd}
+            disabled={isOffline || exportingMd}
+            onClick={() => void handleExportMarkdown()}
+          >
+            <FileText className="h-3 w-3" aria-hidden="true" />
+            <span>{exportingMd ? '导出中…' : '导出脱敏周报 MD'}</span>
+          </Button>
+          <Button
+            size="sm"
+            variant="secondary"
             disabled={isOffline}
             onClick={() => {
               void savingsQuery.refetch({ silent: false });
+              void sessionsQuery.refetch({ silent: false });
               void xrayQuery.refetch({ silent: false });
             }}
           >
@@ -913,6 +963,18 @@ export default function InsightsPage({ health: propHealth, authRevision, onNavig
           />
         )}
       </div>
+
+      {/* Agent Session Timeline & Context Watermark Panel (Milestone 2D v4.2.0 — synchronized with active range) */}
+      <SessionTimelinePanel
+        report={sessionsQuery.data}
+        rangeLabel={sessionsDisplayedRangeLabel}
+        loading={sessionsQuery.loading}
+        refreshing={sessionsQuery.refreshing}
+        error={sessionsQuery.error}
+        isPreviousData={sessionsQuery.isPreviousData}
+        requestedRangeLabel={requestedRangeLabel}
+        onRetry={() => void sessionsQuery.refetch({ silent: false })}
+      />
 
       {/* Context Bloat X-Ray Panel (Milestone 2 v3.0.0 — synchronized with active range) */}
       <ContextXRayPanel

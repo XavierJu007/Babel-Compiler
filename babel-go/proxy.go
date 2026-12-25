@@ -3568,8 +3568,12 @@ func translatePrecompiledToolResultBlockContext(ctx context.Context, protocol st
 		}
 	}
 	blockCode := telemetry.ReasonAdoptedLocal
+	validationMethod := "duplicate_backref"
 	if b.precompiledDistilled && blockStrategy == "tool_result_distill" {
 		blockCode = telemetry.ReasonAdoptedDistill
+	} else if blockStrategy == "project_rule_skeleton" {
+		blockCode = telemetry.ReasonAdoptedDistill
+		validationMethod = "local_distill"
 	}
 
 	logID := ""
@@ -3583,6 +3587,8 @@ func translatePrecompiledToolResultBlockContext(ctx context.Context, protocol st
 			reason = "代码片段跨轮无损去重（<1ms），重复代码块已折叠为较新调用引用"
 		case "tool_result_distill":
 			reason = "历史工具输出结构化蒸馏（<1ms），重复输出折叠为较新调用引用"
+		case "project_rule_skeleton":
+			reason = "项目规则结构骨架蒸馏（<1ms），按 .babelrules.json 压缩为代码骨架"
 		}
 		if dryRun {
 			decision = "dry_run_would_adopt"
@@ -3597,7 +3603,7 @@ func translatePrecompiledToolResultBlockContext(ctx context.Context, protocol st
 			Ratio:               ratio,
 			MeasurementKind:     kind,
 			MeasurementEncoding: enc,
-			ValidationMethod:    "duplicate_backref",
+			ValidationMethod:    validationMethod,
 			ElapsedMs:           time.Since(startedAt).Milliseconds(),
 			Strategy:            blockStrategy,
 		})
@@ -3612,7 +3618,7 @@ func translatePrecompiledToolResultBlockContext(ctx context.Context, protocol st
 		toolDistilled:    b.precompiledDistilled && !dryRun,
 		reasonCode:       blockCode,
 		strategy:         blockStrategy,
-		validationMethod: "duplicate_backref",
+		validationMethod: validationMethod,
 	}
 }
 
@@ -3634,7 +3640,7 @@ func runProxyBlockTranslationsWithPolicy(ctx context.Context, protocol string, b
 			tPre := time.Now()
 			results[0] = translatePrecompiledToolResultBlockContext(ctx, protocol, b, p, dialect, domains, dryRun)
 			if results[0].localFast {
-				recordRequestLocalCompressObservationWithGuard(ctx, time.Since(tPre), results[0].strategy, results[0].origTok-results[0].compTok, "duplicate_backref", 0)
+				recordRequestLocalCompressObservationWithGuard(ctx, time.Since(tPre), results[0].strategy, results[0].origTok-results[0].compTok, results[0].validationMethod, 0)
 			}
 		} else if b.localOnly {
 			if b.skipLocalCompress {
@@ -3682,7 +3688,7 @@ func runProxyBlockTranslationsWithPolicy(ctx context.Context, protocol string, b
 			tPre := time.Now()
 			results[i] = translatePrecompiledToolResultBlockContext(ctx, protocol, b, p, dialect, domains, dryRun)
 			if results[i].localFast {
-				recordRequestLocalCompressObservationWithGuard(ctx, time.Since(tPre), results[i].strategy, results[i].origTok-results[i].compTok, "duplicate_backref", 0)
+				recordRequestLocalCompressObservationWithGuard(ctx, time.Since(tPre), results[i].strategy, results[i].origTok-results[i].compTok, results[i].validationMethod, 0)
 			}
 			continue
 		}
@@ -4439,14 +4445,17 @@ type rawPromptSegRef struct {
 }
 
 type passthroughInspection struct {
-	upstreamModel    string
-	isStream         bool
-	snapRole         string
-	snapText         string
-	reqOrigTokens    int
-	heuristicEst     bool
-	trailingTurnSpan [2]int
-	hasTrailingTurn  bool
+	upstreamModel      string
+	isStream           bool
+	snapRole           string
+	snapText           string
+	reqOrigTokens      int
+	heuristicEst       bool
+	trailingTurnSpan   [2]int
+	hasTrailingTurn    bool
+	sessionCacheKey    string
+	sessionSysExcerpt  string
+	sessionUserExcerpt string
 }
 
 func jsonStringTokenIsBlank(tok []byte) bool {
@@ -4485,6 +4494,96 @@ func jsonStringTokenIsBlank(tok []byte) bool {
 }
 
 func decodeJSONStringBounded(tok []byte, maxBytes int) (string, bool) {
+	return decodeJSONStringBoundedCore(tok, maxBytes, true)
+}
+
+func decodeJSONStringTrimmedPrefix(tok []byte, maxBytes int) (string, bool) {
+	if len(tok) < 2 || tok[0] != '"' || tok[len(tok)-1] != '"' || maxBytes <= 0 {
+		return "", false
+	}
+	inner := tok[1 : len(tok)-1]
+	if bytes.IndexByte(inner, '\\') < 0 {
+		trimmed := bytes.TrimSpace(inner)
+		if len(trimmed) == 0 {
+			return "", true
+		}
+		if !utf8.Valid(trimmed) {
+			return "", false
+		}
+		return firstBoundedString(string(trimmed), maxBytes), true
+	}
+	if len(inner) <= maxBytes*4 {
+		s, ok := decodeJSONStringToken(tok)
+		if !ok {
+			return "", false
+		}
+		return firstBoundedString(strings.TrimSpace(s), maxBytes), true
+	}
+	s, ok := decodeJSONStringBoundedCore(tok, maxBytes+64, false)
+	if !ok {
+		return "", false
+	}
+	return firstBoundedString(strings.TrimSpace(s), maxBytes), true
+}
+
+func decodeRawSegsSessionExcerpt(raw []byte, segs []rawPromptSegRef, maxBytes int) string {
+	if len(segs) == 0 || maxBytes <= 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, seg := range segs {
+		if b.Len() >= maxBytes {
+			break
+		}
+		if seg.rawJSON || seg.start >= seg.end || seg.end > len(raw) {
+			continue
+		}
+		rem := maxBytes - b.Len()
+		if b.Len() > 0 {
+			if rem <= 1 {
+				break
+			}
+			rem--
+		}
+		txt, ok := decodeJSONStringTrimmedPrefix(raw[seg.start:seg.end], rem)
+		if !ok || txt == "" {
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(txt)
+	}
+	return b.String()
+}
+
+func computeProxySessionFingerprint(proto, model string, payload map[string]any, passthroughFastOK bool, ptInsp passthroughInspection) [32]byte {
+	if payload != nil {
+		return computeGuardSessionFingerprint(proto, model, payload)
+	}
+	if !passthroughFastOK {
+		return computeGuardSessionFingerprint(proto, model, nil)
+	}
+	h := sha256.New()
+	_, _ = h.Write([]byte(proto))
+	_, _ = h.Write([]byte{0})
+	if ptInsp.sessionCacheKey != "" {
+		_, _ = h.Write([]byte(ptInsp.sessionCacheKey))
+		_, _ = h.Write([]byte{0})
+	}
+	if ptInsp.sessionSysExcerpt != "" || ptInsp.sessionUserExcerpt != "" {
+		_, _ = h.Write([]byte(ptInsp.sessionSysExcerpt))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(ptInsp.sessionUserExcerpt))
+	} else {
+		_, _ = h.Write([]byte(strings.TrimSpace(model)))
+	}
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
+func decodeJSONStringBoundedCore(tok []byte, maxBytes int, appendSuffix bool) (string, bool) {
 	if len(tok) < 2 || tok[0] != '"' || tok[len(tok)-1] != '"' {
 		return "", false
 	}
@@ -4495,7 +4594,7 @@ func decodeJSONStringBounded(tok []byte, maxBytes int) (string, bool) {
 				return string(inner), true
 			}
 		} else {
-			if maxBytes <= len(proxyLogTruncSuffix) {
+			if !appendSuffix || maxBytes <= len(proxyLogTruncSuffix) {
 				cut := maxBytes
 				for cut > 0 && !utf8.RuneStart(inner[cut]) {
 					cut--
@@ -4626,7 +4725,7 @@ func decodeJSONStringBounded(tok []byte, maxBytes int) (string, bool) {
 			i += size
 		}
 	}
-	if truncated {
+	if truncated && appendSuffix {
 		if maxBytes > len(proxyLogTruncSuffix) {
 			cut := maxBytes - len(proxyLogTruncSuffix)
 			if cut > len(buf) {
@@ -5287,24 +5386,32 @@ func isResponsesModelTurnTypeJSONTok(tok []byte) bool {
 
 func inspectPassthroughPayload(ctx context.Context, raw []byte, proto string, protoKind protocol.Kind, reqPath, tokenEncoding string) (passthroughInspection, bool) {
 	var (
-		modelSpan, streamSpan, toolsSpan [2]int
-		hasModel, hasStream, hasTools    bool
-		primary                          []rawPromptSegRef
-		fallback                         []rawPromptSegRef
-		totalBytes                       int64
+		modelSpan, streamSpan, toolsSpan, cacheKeySpan [2]int
+		hasModel, hasStream, hasTools, hasCacheKey     bool
+		primary                                        []rawPromptSegRef
+		fallback                                       []rawPromptSegRef
+		totalBytes                                     int64
 
 		// Per-section slices preserve canonical extractProxyPromptSegments ordering
 		// regardless of JSON key order AND support last-key-wins on duplicate top-level keys.
-		sysPrimary      []rawPromptSegRef
-		sysBytes        int64
-		sysSnakePrimary []rawPromptSegRef
-		sysSnakeBytes   int64
-		inputPrimary    []rawPromptSegRef
-		inputFallback   []rawPromptSegRef
-		inputBytes      int64
-		msgPrimary      []rawPromptSegRef
-		msgFallback     []rawPromptSegRef
-		msgBytes        int64
+		sysPrimary          []rawPromptSegRef
+		sysBytes            int64
+		sysSnakePrimary     []rawPromptSegRef
+		sysSnakeBytes       int64
+		inputPrimary        []rawPromptSegRef
+		inputFallback       []rawPromptSegRef
+		inputBytes          int64
+		msgPrimary          []rawPromptSegRef
+		msgFallback         []rawPromptSegRef
+		msgBytes            int64
+		firstInputSysStart  int
+		firstInputSysEnd    int
+		firstInputUserStart int
+		firstInputUserEnd   int
+		firstMsgSysStart    int
+		firstMsgSysEnd      int
+		firstMsgUserStart   int
+		firstMsgUserEnd     int
 
 		// Trailing turn byte spans (items after last assistant/model turn) for zero-decode
 		// guardrail loop-detection pre-check on clean passthrough traffic.
@@ -5540,6 +5647,13 @@ func inspectPassthroughPayload(ctx context.Context, raw []byte, proto string, pr
 			}
 			toolsSpan, hasTools = [2]int{vs, sc.pos}, true
 			return true
+		case jsonKeyEquals(k, "prompt_cache_key"):
+			vs := sc.pos
+			if !sc.skipValue() {
+				return false
+			}
+			cacheKeySpan, hasCacheKey = [2]int{vs, sc.pos}, true
+			return true
 		case proto == "anthropic" && jsonKeyEquals(k, "system"):
 			sysPrimary = sysPrimary[:0]
 			sysBytes = 0
@@ -5548,6 +5662,7 @@ func inspectPassthroughPayload(ctx context.Context, raw []byte, proto string, pr
 			msgPrimary = msgPrimary[:0]
 			msgFallback = msgFallback[:0]
 			msgBytes = 0
+			firstMsgUserStart, firstMsgUserEnd = 0, 0
 			msgTrailStart, msgTrailEnd, hasMsgTrail = 0, 0, false
 			if sc.pos >= len(raw) || raw[sc.pos] != '[' {
 				return sc.skipValue()
@@ -5608,12 +5723,22 @@ func inspectPassthroughPayload(ctx context.Context, raw []byte, proto string, pr
 					msgTrailEnd = elemEnd
 				}
 				if hasR && hasC && jsonKeyEquals(raw[rS:rE], "user") {
+					prevLen := len(msgPrimary)
 					if cIsStr {
 						appendStringSeg("user", cS, cE, true, 0, &msgPrimary, &msgBytes)
+						if firstMsgUserEnd == 0 && len(msgPrimary) > prevLen {
+							firstMsgUserStart, firstMsgUserEnd = prevLen, len(msgPrimary)
+						}
 						return true
 					}
 					sub := passthroughScanner{raw: raw, pos: cS, prevalidated: true}
-					return walkAnthropicUserContent(&sub, &msgPrimary, &msgFallback, &msgBytes)
+					if !walkAnthropicUserContent(&sub, &msgPrimary, &msgFallback, &msgBytes) {
+						return false
+					}
+					if firstMsgUserEnd == 0 && len(msgPrimary) > prevLen {
+						firstMsgUserStart, firstMsgUserEnd = prevLen, len(msgPrimary)
+					}
+					return true
 				}
 				return true
 			})
@@ -5635,6 +5760,7 @@ func inspectPassthroughPayload(ctx context.Context, raw []byte, proto string, pr
 			msgPrimary = msgPrimary[:0]
 			msgFallback = msgFallback[:0]
 			msgBytes = 0
+			firstMsgUserStart, firstMsgUserEnd = 0, 0
 			msgTrailStart, msgTrailEnd, hasMsgTrail = 0, 0, false
 			if sc.pos >= len(raw) || raw[sc.pos] != '[' {
 				return sc.skipValue()
@@ -5693,7 +5819,13 @@ func inspectPassthroughPayload(ctx context.Context, raw []byte, proto string, pr
 					return true
 				}
 				if hasParts {
-					return walkGeminiPartsArray(partsPos, "user", true, &msgPrimary, &msgFallback, &msgBytes)
+					prevLen := len(msgPrimary)
+					if !walkGeminiPartsArray(partsPos, "user", true, &msgPrimary, &msgFallback, &msgBytes) {
+						return false
+					}
+					if firstMsgUserEnd == 0 && len(msgPrimary) > prevLen {
+						firstMsgUserStart, firstMsgUserEnd = prevLen, len(msgPrimary)
+					}
 				}
 				return true
 			})
@@ -5708,11 +5840,16 @@ func inspectPassthroughPayload(ctx context.Context, raw []byte, proto string, pr
 			inputPrimary = inputPrimary[:0]
 			inputFallback = inputFallback[:0]
 			inputBytes = 0
+			firstInputSysStart, firstInputSysEnd = 0, 0
+			firstInputUserStart, firstInputUserEnd = 0, 0
 			inputTrailStart, inputTrailEnd, hasInputTrail = 0, 0, false
 			if sc.pos < len(raw) && raw[sc.pos] == '"' {
 				strStart := sc.pos
 				if !sc.collectContentValue("user", true, 0, &inputPrimary, &inputBytes) {
 					return false
+				}
+				if len(inputPrimary) > 0 {
+					firstInputUserStart, firstInputUserEnd = 0, len(inputPrimary)
 				}
 				inputTrailStart, inputTrailEnd, hasInputTrail = strStart, sc.pos, true
 				return true
@@ -5826,11 +5963,20 @@ func inspectPassthroughPayload(ctx context.Context, raw []byte, proto string, pr
 						role = "user"
 					}
 					if role != "" {
+						prevLen := len(inputPrimary)
 						if cIsStr {
 							appendStringSeg(role, cS, cE, true, 0, &inputPrimary, &inputBytes)
-							return true
+						} else if !collectRawContentSegsAt(raw, role, cS, true, 0, &inputPrimary, &inputBytes) {
+							return false
 						}
-						return collectRawContentSegsAt(raw, role, cS, true, 0, &inputPrimary, &inputBytes)
+						if len(inputPrimary) > prevLen {
+							if (role == "system" || role == "developer") && firstInputSysEnd == 0 {
+								firstInputSysStart, firstInputSysEnd = prevLen, len(inputPrimary)
+							} else if role == "user" && firstInputUserEnd == 0 {
+								firstInputUserStart, firstInputUserEnd = prevLen, len(inputPrimary)
+							}
+						}
+						return true
 					}
 				}
 				return true
@@ -5839,6 +5985,8 @@ func inspectPassthroughPayload(ctx context.Context, raw []byte, proto string, pr
 			msgPrimary = msgPrimary[:0]
 			msgFallback = msgFallback[:0]
 			msgBytes = 0
+			firstMsgSysStart, firstMsgSysEnd = 0, 0
+			firstMsgUserStart, firstMsgUserEnd = 0, 0
 			msgTrailStart, msgTrailEnd, hasMsgTrail = 0, 0, false
 			if sc.pos >= len(raw) || raw[sc.pos] != '[' {
 				return sc.skipValue()
@@ -5900,24 +6048,32 @@ func inspectPassthroughPayload(ctx context.Context, raw []byte, proto string, pr
 				}
 				if hasR && hasC {
 					switch {
-					case jsonKeyEquals(raw[rS:rE], "system"):
-						if cIsStr {
-							appendStringSeg("system", cS, cE, true, 0, &msgPrimary, &msgBytes)
-							return true
+					case jsonKeyEquals(raw[rS:rE], "system"), jsonKeyEquals(raw[rS:rE], "developer"):
+						role := "system"
+						if jsonKeyEquals(raw[rS:rE], "developer") {
+							role = "developer"
 						}
-						return collectRawContentSegsAt(raw, "system", cS, true, 0, &msgPrimary, &msgBytes)
-					case jsonKeyEquals(raw[rS:rE], "developer"):
+						prevLen := len(msgPrimary)
 						if cIsStr {
-							appendStringSeg("developer", cS, cE, true, 0, &msgPrimary, &msgBytes)
-							return true
+							appendStringSeg(role, cS, cE, true, 0, &msgPrimary, &msgBytes)
+						} else if !collectRawContentSegsAt(raw, role, cS, true, 0, &msgPrimary, &msgBytes) {
+							return false
 						}
-						return collectRawContentSegsAt(raw, "developer", cS, true, 0, &msgPrimary, &msgBytes)
+						if firstMsgSysEnd == 0 && len(msgPrimary) > prevLen {
+							firstMsgSysStart, firstMsgSysEnd = prevLen, len(msgPrimary)
+						}
+						return true
 					case jsonKeyEquals(raw[rS:rE], "user"):
+						prevLen := len(msgPrimary)
 						if cIsStr {
 							appendStringSeg("user", cS, cE, true, 0, &msgPrimary, &msgBytes)
-							return true
+						} else if !collectRawContentSegsAt(raw, "user", cS, true, 0, &msgPrimary, &msgBytes) {
+							return false
 						}
-						return collectRawContentSegsAt(raw, "user", cS, true, 0, &msgPrimary, &msgBytes)
+						if firstMsgUserEnd == 0 && len(msgPrimary) > prevLen {
+							firstMsgUserStart, firstMsgUserEnd = prevLen, len(msgPrimary)
+						}
+						return true
 					case jsonKeyEquals(raw[rS:rE], "tool"):
 						primaryLen := len(sysPrimary) + len(inputPrimary) + len(msgPrimary)
 						if cIsStr {
@@ -5966,6 +6122,37 @@ func inspectPassthroughPayload(ctx context.Context, raw []byte, proto string, pr
 	}
 
 	var out passthroughInspection
+	if hasCacheKey && raw[cacheKeySpan[0]] == '"' {
+		if ck, ok := decodeJSONStringTrimmedPrefix(raw[cacheKeySpan[0]:cacheKeySpan[1]], 128); ok {
+			out.sessionCacheKey = ck
+		}
+	}
+	var sessionSysSegs, sessionUserSegs []rawPromptSegRef
+	switch {
+	case proto == "anthropic":
+		sessionSysSegs = sysPrimary
+		sessionUserSegs = msgPrimary[firstMsgUserStart:firstMsgUserEnd]
+	case proto == "gemini":
+		if len(sysPrimary) > 0 {
+			sessionSysSegs = sysPrimary
+		} else {
+			sessionSysSegs = sysSnakePrimary
+		}
+		sessionUserSegs = msgPrimary[firstMsgUserStart:firstMsgUserEnd]
+	case protoKind == protocol.KindResponses:
+		if len(sysPrimary) > 0 {
+			sessionSysSegs = sysPrimary
+		} else {
+			sessionSysSegs = inputPrimary[firstInputSysStart:firstInputSysEnd]
+		}
+		sessionUserSegs = inputPrimary[firstInputUserStart:firstInputUserEnd]
+	default:
+		sessionSysSegs = msgPrimary[firstMsgSysStart:firstMsgSysEnd]
+		sessionUserSegs = msgPrimary[firstMsgUserStart:firstMsgUserEnd]
+	}
+	out.sessionSysExcerpt = decodeRawSegsSessionExcerpt(raw, sessionSysSegs, maxMCPSessionExcerptBytes)
+	out.sessionUserExcerpt = decodeRawSegsSessionExcerpt(raw, sessionUserSegs, maxMCPSessionExcerptBytes)
+
 	if protoKind == protocol.KindResponses {
 		out.trailingTurnSpan = [2]int{inputTrailStart, inputTrailEnd}
 		out.hasTrailingTurn = hasInputTrail
@@ -6460,7 +6647,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		}
 	}
 
-	handleGuardrailHardBlock := func(guardProfile Profile, model, rLogName, reqMode string, dec GuardrailDecision) {
+	handleGuardrailHardBlock := func(guardProfile Profile, model, rLogName, reqMode string, dec GuardrailDecision, sessionFP [32]byte) {
 		const (
 			guardReasonCode  = telemetry.ReasonCode("guardrail_blocked")
 			guardReasonLabel = "护栏拦截"
@@ -6532,6 +6719,20 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			LatencyMs:       time.Since(reqStartedAt).Milliseconds(),
 		}
 		evt = telemetryBus.EmitRequestCompleted(evt)
+		recordProxySessionTurn(
+			sessionFP,
+			clientName,
+			routeProto,
+			model,
+			0,
+			0,
+			0,
+			0,
+			0,
+			false,
+			true,
+			"guardrail_blocked",
+		)
 		if probeCap != nil {
 			probeCap.mu.Lock()
 			probeCap.completed = true
@@ -6619,7 +6820,19 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			directGuardDec = evaluateBudgetGuard(routeProto, directModel)
 		}
 		if directGuardDec.HardBlock {
-			handleGuardrailHardBlock(p, directModel, directRouteLogName, "live", directGuardDec)
+			var directFP [32]byte
+			if len(directPayload) > 0 {
+				directFP = computeGuardSessionFingerprint(routeProto, directModel, directPayload)
+			} else if len(replayBody) > 0 {
+				if directInsp, ok := inspectPassthroughPayload(r.Context(), replayBody, adapter.protocol, protoKind, r.URL.Path, p.TokenEncoding); ok {
+					directFP = computeProxySessionFingerprint(routeProto, directModel, nil, true, directInsp)
+				} else {
+					directFP = computeGuardSessionFingerprint(routeProto, directModel, nil)
+				}
+			} else {
+				directFP = computeGuardSessionFingerprint(routeProto, directModel, nil)
+			}
+			handleGuardrailHardBlock(p, directModel, directRouteLogName, "live", directGuardDec, directFP)
 			return
 		}
 		if status == "bypass" {
@@ -6886,7 +7099,8 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	}
 	guardDec := evaluateRequestGuardrails(routeProto, upstreamModel, payload)
 	if guardDec.HardBlock {
-		handleGuardrailHardBlock(p, upstreamModel, routeLogName, string(reqProxyMode), guardDec)
+		sessionFP := computeProxySessionFingerprint(routeProto, upstreamModel, payload, passthroughFastOK, ptInsp)
+		handleGuardrailHardBlock(p, upstreamModel, routeLogName, string(reqProxyMode), guardDec, sessionFP)
 		return
 	}
 	if !passthroughMode {
@@ -7017,13 +7231,17 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			toolDescSlimRes = applyDeterministicToolDescSlimmingWithEncoding(compileCtx, collectPayload, adapter.protocol, skipCache, p.TokenEncoding)
 			toolDescSlimDur = time.Since(slimStart)
 		}
+		collectToolResultDistill := effectiveToolResultDistill
+		if passthroughMode {
+			collectToolResultDistill = ""
+		}
 		adapter.collectBlocks(collectPayload, proxyCollectOptions{
 			ctx:                      compileCtx,
 			skipCacheControl:         skipCache,
 			compressDeveloper:        compressDev,
 			compressToolResults:      resolveRequestCompressToolResults(r),
 			compressToolDescriptions: compressToolDescs,
-			toolResultDistill:        effectiveToolResultDistill,
+			toolResultDistill:        collectToolResultDistill,
 			toolResultKeepRecent:     effectiveKeepRecent,
 			toolResultKeepRecentSet:  true,
 			tokenEncoding:            p.TokenEncoding,
@@ -8284,6 +8502,31 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 					xrayFileSaved = blockStats.fileSavedByPath
 				}
 				recordProxyXRaySnapshotWithPrecomputedTools(routeProto, upstreamModel, payload, warmXRayTools, evt.OriginalTokens, evt.SavedTokens, coldPassthrough, xrayFileSaved, !dryRun && !passthroughMode && mutated)
+			}
+			if !dryRun && evt.OriginalTokens > 0 {
+				var sessionNetSavedUSD float64
+				if upOK && (consumerPricing.ConsumerInputUSDPer1M > 0 || evt.CompilerCostUSD > 0 || evt.ValidatorCostUSD > 0) {
+					var gross float64
+					if consumerPricing.ConsumerInputUSDPer1M > 0 && evt.SavedTokens > 0 {
+						gross = (float64(evt.SavedTokens) / 1e6) * consumerPricing.ConsumerInputUSDPer1M
+					}
+					sessionNetSavedUSD = telemetry.RoundUSD(gross - evt.CompilerCostUSD - evt.ValidatorCostUSD)
+				}
+				sessionFP := computeProxySessionFingerprint(routeProto, upstreamModel, payload, passthroughFastOK, ptInsp)
+				recordProxySessionTurn(
+					sessionFP,
+					clientName,
+					routeProto,
+					pricingModel,
+					evt.OriginalTokens,
+					evt.SentTokens,
+					evt.SavedTokens,
+					evt.UpstreamCachedTokens,
+					sessionNetSavedUSD,
+					tierRoutedHeader != "",
+					guardDec.Triggered,
+					finalOutcome,
+				)
 			}
 			metering := evt.BuildMetering()
 			enrichProxyLogsInspector(logIDs, inspectorUpdatePayload{

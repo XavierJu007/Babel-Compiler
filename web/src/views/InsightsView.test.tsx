@@ -1,7 +1,8 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { BabelApiError, apiClient } from '../api/client';
-import type { HealthResponse, SavingsSeries, XRayReport } from '../api/types';
+import type { HealthResponse, SavingsSeries, SessionReport, XRayReport } from '../api/types';
+import { ToastProvider } from '../components/ui/ToastProvider';
 import InsightsView from './InsightsView';
 
 function makeHealth(): HealthResponse {
@@ -61,6 +62,14 @@ function makeHealth(): HealthResponse {
 describe('InsightsView', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    vi.spyOn(apiClient, 'getSessions').mockResolvedValue({
+      range: '24h',
+      sessions_total: 0,
+      active_sessions: 0,
+      watermark_alerts: 0,
+      sessions: [],
+      updated_at: '2026-12-25T10:00:00Z',
+    });
     vi.spyOn(apiClient, 'getXRay').mockResolvedValue({
       range: '24h',
       requests_analyzed: 0,
@@ -479,5 +488,144 @@ describe('InsightsView', () => {
       expect(xrayPanel).toHaveTextContent('已分析 120 次请求');
       expect(xrayPanel).toHaveTextContent('(近 7 天)');
     });
+  });
+
+  it('synchronizes SessionTimelinePanel across range tabs and exports redacted Markdown report with toast feedback', async () => {
+    const emptySeries: SavingsSeries = {
+      range: '24h',
+      step_seconds: 3600,
+      start: 1700000000,
+      end: 1700003600,
+      points: [],
+      totals: {
+        orig_tokens: 0,
+        saved_tokens: 0,
+        ratio_pct: 0,
+        proxy_saved: 0,
+        compile_saved: 0,
+        dry_run_orig: 0,
+        dry_run_saved: 0,
+        events: 0,
+      },
+      note: '',
+    };
+
+    const sessions24h: SessionReport = {
+      range: '24h',
+      sessions_total: 1,
+      active_sessions: 1,
+      watermark_alerts: 1,
+      updated_at: '2026-12-25T11:00:00Z',
+      sessions: [
+        {
+          session_id: 'abc123def456',
+          client_name: 'Claude Code',
+          protocol: 'anthropic',
+          model: 'claude-sonnet-4',
+          context_window_tokens: 200000,
+          started_at: '2026-12-25T10:30:00Z',
+          last_seen_at: '2026-12-25T11:00:00Z',
+          turns: 6,
+          latest_context_tokens: 150000,
+          peak_context_tokens: 150000,
+          window_utilization_pct: 75,
+          avg_tokens_per_turn: 25000,
+          estimated_turns_remaining: 2,
+          watermark_level: 'warn',
+          cache_hit_turns: 4,
+          cache_hit_rate_pct: 66.7,
+          fast_tier_turns: 1,
+          fast_tier_rate_pct: 16.7,
+          guard_alert_turns: 0,
+          total_original_tokens: 180000,
+          total_saved_tokens: 30000,
+          savings_rate_pct: 16.7,
+          net_saved_usd: 0.09,
+          points: [
+            {
+              turn: 1,
+              timestamp: '2026-12-25T10:30:00Z',
+              orig_tokens: 50000,
+              sent_tokens: 40000,
+              saved_tokens: 10000,
+              cached_tokens: 0,
+              fast_tier: false,
+              guard_alert: false,
+              outcome: 'adopted',
+            },
+            {
+              turn: 2,
+              timestamp: '2026-12-25T11:00:00Z',
+              orig_tokens: 180000,
+              sent_tokens: 150000,
+              saved_tokens: 30000,
+              cached_tokens: 90000,
+              fast_tier: false,
+              guard_alert: false,
+              outcome: 'adopted',
+            },
+          ],
+        },
+      ],
+    };
+
+    const sessions7d: SessionReport = {
+      ...sessions24h,
+      range: '7d',
+      sessions_total: 4,
+      active_sessions: 2,
+      watermark_alerts: 1,
+    };
+
+    vi.spyOn(apiClient, 'getSavings').mockResolvedValue(emptySeries);
+    const getSessionsSpy = vi
+      .spyOn(apiClient, 'getSessions')
+      .mockResolvedValueOnce(sessions24h)
+      .mockResolvedValueOnce(sessions7d);
+    const getReportMdSpy = vi
+      .spyOn(apiClient, 'getReportMarkdown')
+      .mockResolvedValueOnce('# Babel Savings Report (7d)\n\nRedacted summary.\n');
+
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    const createUrlMock = vi.fn(() => 'blob:babel-md-test');
+    const revokeUrlMock = vi.fn();
+    Object.defineProperty(URL, 'createObjectURL', { value: createUrlMock, configurable: true });
+    Object.defineProperty(URL, 'revokeObjectURL', { value: revokeUrlMock, configurable: true });
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+    try {
+      render(
+        <ToastProvider>
+          <InsightsView health={makeHealth()} authRevision={0} />
+        </ToastProvider>,
+      );
+
+      const sessionPanel = await screen.findByTestId('session-timeline-panel');
+      await waitFor(() => {
+        expect(getSessionsSpy).toHaveBeenCalledWith('24h', expect.any(AbortSignal));
+        expect(sessionPanel).toHaveTextContent('Claude Code');
+        expect(sessionPanel).toHaveTextContent('接近上限 · 预计剩 2 轮');
+      });
+
+      fireEvent.click(screen.getByRole('tab', { name: '7d' }));
+      await waitFor(() => {
+        expect(getSessionsSpy).toHaveBeenCalledWith('7d', expect.any(AbortSignal));
+        expect(within(sessionPanel).getByTestId('session-kpi-total')).toHaveTextContent('4');
+        expect(sessionPanel).toHaveTextContent('(近 7 天)');
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: '导出脱敏周报 MD' }));
+      await waitFor(() => {
+        expect(getReportMdSpy).toHaveBeenCalledWith('7d');
+        expect(createUrlMock).toHaveBeenCalledTimes(1);
+        expect(clickSpy).toHaveBeenCalledTimes(1);
+        expect(screen.getByText('已导出脱敏周报 MD (近 7 天)')).toBeInTheDocument();
+        expect(screen.getByText('babel-savings-report-7d.md')).toBeInTheDocument();
+      });
+    } finally {
+      Object.defineProperty(URL, 'createObjectURL', { value: origCreateObjectURL, configurable: true });
+      Object.defineProperty(URL, 'revokeObjectURL', { value: origRevokeObjectURL, configurable: true });
+    }
   });
 });

@@ -74,7 +74,7 @@ func matchModelGlob(pattern, model string) bool {
 
 func containsControlChars(s string) bool {
 	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsControl(r) {
 			return true
 		}
 	}

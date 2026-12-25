@@ -116,6 +116,14 @@ describe('SettingsView', () => {
       alerts_total: 0,
       recent_alerts: [],
     });
+    vi.spyOn(apiClient, 'getRules').mockResolvedValue({
+      workspace_dir: '/workspace/demo',
+      rules_loaded: false,
+      ignore_loaded: false,
+      preserve_paths: [],
+      ignore_patterns: [],
+      rules: [],
+    });
   });
 
   it('organizes 7 progressive-disclosure sections with 4 strategy presets and advanced collapsed by default', async () => {
@@ -962,6 +970,48 @@ describe('SettingsView', () => {
           }),
         }),
       );
+    });
+  });
+
+  it('renders read-only ProjectRulesSection in SettingsPage with declared rules and status badges', async () => {
+    vi.spyOn(apiClient, 'getConfig').mockResolvedValue(BASE_CONFIG);
+    vi.spyOn(apiClient, 'getRules').mockResolvedValue({
+      workspace_dir: '/workspace/babel-app',
+      rules_file: '.babelrules.json',
+      rules_loaded: true,
+      ignore_file: '.babelignore',
+      ignore_loaded: true,
+      preserve_paths: ['docs/legal/**'],
+      ignore_patterns: ['*.lock'],
+      rules: [
+        {
+          name: 'preserve-specs',
+          match_path: 'specs/**',
+          action: 'preserve',
+        },
+        {
+          name: 'aggressive-shell',
+          match_tool: 'bash*',
+          action: 'aggressive',
+        },
+      ],
+    });
+
+    render(
+      <ToastProvider>
+        <SettingsView health={MOCK_HEALTH} authRevision={0} />
+      </ToastProvider>,
+    );
+
+    const rulesSection = await screen.findByTestId('project-rules-section');
+    expect(rulesSection.tagName).toBe('SECTION');
+    expect(rulesSection.className).toContain('babel-hairline-panel');
+    await waitFor(() => {
+      expect(rulesSection).toHaveTextContent('/workspace/babel-app');
+      expect(rulesSection).toHaveTextContent('preserve-specs');
+      expect(rulesSection).toHaveTextContent('原文保留');
+      expect(rulesSection).toHaveTextContent('aggressive-shell');
+      expect(rulesSection).toHaveTextContent('激进折叠');
     });
   });
 });

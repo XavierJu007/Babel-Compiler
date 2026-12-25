@@ -28,6 +28,7 @@ import type {
   OpenAIChatCompletionRequest,
   OpenAIChatCompletionResponse,
   ProbeResult,
+  ProjectRulesStatus,
   PromptAnalysis,
   ProxyLog,
   ProxyLogActionRequest,
@@ -37,6 +38,7 @@ import type {
   RouteTestResponse,
   SavingsRange,
   SavingsSeries,
+  SessionReport,
   ShutdownResponse,
   TestProxyRequest,
   TestProxyResponse,
@@ -369,6 +371,15 @@ async function fetchJSONInternal<T>(
 
 export async function fetchJSON<T>(url: string, init: RequestInit = {}): Promise<T> {
   return fetchJSONInternal<T>(url, init, true);
+}
+
+export async function fetchText(url: string, init: RequestInit = {}): Promise<string> {
+  const headers = withBabelAuthHeaders(init.headers);
+  const res = await fetch(url, { ...init, cache: 'no-store', headers });
+  if (!res.ok) {
+    throw await parseErrorResponse(res, url);
+  }
+  return res.text();
 }
 
 export async function fetchCompileStream(
@@ -805,6 +816,18 @@ export const apiClient = {
 
   getXRay(range: SavingsRange = '24h', signal?: AbortSignal): Promise<XRayReport> {
     return fetchJSON<XRayReport>(`/api/xray?range=${encodeURIComponent(range)}`, { signal });
+  },
+
+  getSessions(range: SavingsRange = '24h', signal?: AbortSignal): Promise<SessionReport> {
+    return fetchJSON<SessionReport>(`/api/sessions?range=${encodeURIComponent(range)}`, { signal });
+  },
+
+  getRules(signal?: AbortSignal): Promise<ProjectRulesStatus> {
+    return fetchJSON<ProjectRulesStatus>('/api/rules', { signal });
+  },
+
+  getReportMarkdown(range: SavingsRange = '7d', signal?: AbortSignal): Promise<string> {
+    return fetchText(`/api/report?range=${encodeURIComponent(range)}&format=md`, { signal });
   },
 
   updateMCPPolicy(

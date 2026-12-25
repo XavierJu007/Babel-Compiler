@@ -17,6 +17,7 @@ import type {
 } from '../../api/types';
 import type { ProviderPreset } from '../../components/settings/ProfilePresetsSection';
 import GuardrailsAndTierSection from '../../components/settings/GuardrailsAndTierSection';
+import ProjectRulesSection from '../../components/settings/ProjectRulesSection';
 import {
   defaultPolicyControlsForPreset,
   resolvePolicyControlsFromServer,
@@ -1078,6 +1079,8 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
             isOffline={isOffline}
             onRefreshHealth={onRefreshHealth}
           />
+
+          <ProjectRulesSection authRevision={authRevision} isOffline={isOffline} />
 
           <VerificationSettings
             draft={draft}
