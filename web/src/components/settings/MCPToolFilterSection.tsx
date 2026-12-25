@@ -397,7 +397,7 @@ export default function MCPToolFilterSection({
             role="group"
             aria-label="按需动态工具注入模式"
             data-testid="mcp-dynamic-mode-group"
-            className="grid grid-cols-1 gap-1 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] p-1 sm:grid-cols-3"
+            className="grid grid-cols-1 gap-1.5 sm:grid-cols-3"
           >
             {DYNAMIC_MODE_OPTIONS.map((opt) => {
               const active = policy.dynamicMode === opt.id;
@@ -413,7 +413,7 @@ export default function MCPToolFilterSection({
                     'rounded-[4px] border px-2.5 py-1.5 text-left text-xs font-medium transition-colors duration-150 select-none disabled:opacity-50',
                     active
                       ? 'border-[var(--accent-primary)] bg-[var(--accent-tint)] text-[var(--text-primary)]'
-                      : 'border-transparent bg-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]',
+                      : 'border-[var(--border-hairline)] bg-[var(--bg-inset)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]',
                   ].join(' ')}
                 >
                   {opt.label}
