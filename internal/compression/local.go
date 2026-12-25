@@ -6,10 +6,51 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/XavierJu007/Babel-Compiler/internal/verification"
 )
+
+const maxPooledBoolMaskBytes = 256 * 1024
+
+var localBoolMaskPool = sync.Pool{
+	New: func() any {
+		s := make([]bool, 0)
+		return &s
+	},
+}
+
+func acquireBoolMask(minCap int) (*[]bool, []bool) {
+	p := localBoolMaskPool.Get().(*[]bool)
+	buf := *p
+	if cap(buf) < minCap {
+		buf = make([]bool, 0, minCap)
+	} else {
+		buf = buf[:0]
+	}
+	*p = buf
+	return p, buf
+}
+
+func releaseBoolMask(p *[]bool, buf []bool, usedLen int) {
+	if p == nil {
+		return
+	}
+	if cap(buf) == 0 || cap(buf) > maxPooledBoolMaskBytes {
+		*p = nil
+		return
+	}
+	if usedLen > cap(buf) {
+		usedLen = cap(buf)
+	}
+	if usedLen > 0 {
+		clear(buf[:usedLen])
+	}
+	*p = buf[:0]
+	localBoolMaskPool.Put(p)
+}
 
 const (
 	// 短文本经过 LLM 重写成巴别语时，结构标签反而容易造成 token 膨胀且白等数秒；
@@ -396,7 +437,11 @@ func markURLSpans(text string, mask []bool) {
 }
 
 func buildLocalProtectionAndCodeMasks(text string, wantCodeMask bool) (mask, codeMask []bool, fmEnd int) {
-	mask, codeMask = verification.OutlineLiteralMaskWithCode(text, wantCodeMask)
+	return buildLocalProtectionAndCodeMasksInto(text, wantCodeMask, nil, nil)
+}
+
+func buildLocalProtectionAndCodeMasksInto(text string, wantCodeMask bool, maskBuf, codeMaskBuf []bool) (mask, codeMask []bool, fmEnd int) {
+	mask, codeMask = verification.OutlineLiteralMaskWithCodeInto(text, wantCodeMask, maskBuf, codeMaskBuf)
 	markURLSpans(text, mask)
 	// Protect HTML comments (including multi-line blocks and unclosed comments)
 	// so directive comments in prompts are never mutated by spacing/boilerplate rules.
@@ -1013,17 +1058,36 @@ func compactInlineJSONSpansWithMask(text string) (string, []bool, bool) {
 	return work, mask, changed
 }
 
+func compactInlineJSONSpansWithMaskInto(text string, skipMaskBuf []bool) (string, []bool, bool) {
+	work, mask, changed, _, _ := compactInlineJSONSpansWithMaskDiffInto(text, true, false, skipMaskBuf)
+	return work, mask, changed
+}
+
 func compactInlineJSONSpansWithMaskDiff(text string) (string, []bool, bool, string, string) {
 	return compactInlineJSONSpansWithMaskDiffCore(text, true, true)
 }
 
 func compactInlineJSONSpansWithMaskDiffCore(text string, wantMask, wantDiff bool) (string, []bool, bool, string, string) {
+	return compactInlineJSONSpansWithMaskDiffInto(text, wantMask, wantDiff, nil)
+}
+
+func compactInlineJSONSpansWithMaskDiffInto(text string, wantMask, wantDiff bool, skipMaskBuf []bool) (string, []bool, bool, string, string) {
 	if !strings.Contains(text, "{") && !strings.Contains(text, "[") {
 		return text, nil, false, "", ""
 	}
-	skipMask, codeMask, fmEnd := buildLocalProtectionAndCodeMasks(text, true)
+	var skipPoolPtr *[]bool
+	if !wantMask && skipMaskBuf == nil {
+		skipPoolPtr, skipMaskBuf = acquireBoolMask(len(text))
+	}
+	codePoolPtr, codeMaskBuf := acquireBoolMask(len(text))
+	skipMask, codeMask, fmEnd := buildLocalProtectionAndCodeMasksInto(text, true, skipMaskBuf, codeMaskBuf)
 	spans := findValidJSONSpansOutsideFences(text, skipMask, codeMask, fmEnd)
-	return compactInlineJSONSpansFromPrecomputedCore(text, skipMask, spans, wantMask, wantDiff, true)
+	releaseBoolMask(codePoolPtr, codeMask, len(text))
+	res, outMask, changed, origDiff, compDiff := compactInlineJSONSpansFromPrecomputedCore(text, skipMask, spans, wantMask, wantDiff, true)
+	if skipPoolPtr != nil {
+		releaseBoolMask(skipPoolPtr, skipMaskBuf, len(text))
+	}
+	return res, outMask, changed, origDiff, compDiff
 }
 
 func compactInlineJSONSpansFromPrecomputed(text string, skipMask []bool, spans [][2]int) (string, []bool, bool) {
@@ -1284,16 +1348,35 @@ func localCompressDeterministicCore(original string, countTokens TokenCounterFun
 	// routinely embed operational constraints/directives inside comment tags.
 	var work string
 	var mask []bool
+	var maskPoolPtr *[]bool
+	var maskPoolBuf []bool
+	var maskPoolUsed int
+	defer func() {
+		if maskPoolPtr != nil {
+			releaseBoolMask(maskPoolPtr, maskPoolBuf, maskPoolUsed)
+		}
+	}()
 	if hasPrecomputed {
 		work, mask, _ = compactInlineJSONSpansFromPrecomputed(original, preSkipMask, preJSONSpans)
 	} else if !allowFastExit || feats.Mask&FeatJSONBrace != 0 {
-		work, mask, _ = compactInlineJSONSpansWithMask(original)
+		maskPoolPtr, maskPoolBuf = acquireBoolMask(len(original))
+		maskPoolUsed = len(original)
+		work, mask, _ = compactInlineJSONSpansWithMaskInto(original, maskPoolBuf)
 	} else {
 		work = original
 	}
 	var fmEnd int
 	if mask == nil {
-		mask, _, fmEnd = buildLocalProtectionAndCodeMasks(work, false)
+		if maskPoolPtr == nil {
+			maskPoolPtr, maskPoolBuf = acquireBoolMask(len(work))
+			maskPoolUsed = len(work)
+		} else if len(work) > maskPoolUsed {
+			maskPoolUsed = len(work)
+		}
+		mask, _, fmEnd = buildLocalProtectionAndCodeMasksInto(work, false, maskPoolBuf, nil)
+		if cap(mask) > cap(maskPoolBuf) {
+			maskPoolBuf = mask
+		}
 	} else if hasPrecomputed && len(work) == len(original) {
 		fmEnd = preFMEnd
 	} else {
@@ -1599,7 +1682,15 @@ func localCompressDeterministicCore(original string, countTokens TokenCounterFun
 	}
 
 	outBuf = outBuf[:nonBlankEnd]
-	candidate := string(outBuf)
+	// outBuf is freshly allocated and never mutated or pooled after this point.
+	var candidate string
+	if len(outBuf) > 0 {
+		if int64(len(outBuf))*4 >= int64(cap(outBuf))*3 {
+			candidate = unsafe.String(unsafe.SliceData(outBuf), len(outBuf))
+		} else {
+			candidate = string(outBuf)
+		}
+	}
 	if strings.TrimSpace(candidate) == "" || candidate == original {
 		return original, origTok, origTok, false
 	}
@@ -1665,7 +1756,23 @@ func compactOverIndentedListLine(line string, lineMask []bool) (string, []bool) 
 // resolveTerminalCRProgress collapses carriage-return redraw frames on a line
 // while preserving CRLF line endings (\r\n).
 func resolveTerminalCRProgress(text string) string {
-	if !strings.Contains(text, "\r") {
+	if strings.IndexByte(text, '\r') < 0 {
+		return text
+	}
+	hasBareCR := false
+	for pos := 0; pos < len(text); {
+		rel := strings.IndexByte(text[pos:], '\r')
+		if rel < 0 {
+			break
+		}
+		idx := pos + rel
+		if idx+1 >= len(text) || text[idx+1] != '\n' {
+			hasBareCR = true
+			break
+		}
+		pos = idx + 2
+	}
+	if !hasBareCR {
 		return text
 	}
 	lines := strings.Split(text, "\n")
@@ -1721,6 +1828,12 @@ func compactEmbeddedJSONBlocks(text string) string {
 		return text
 	}
 	var mask []bool
+	var maskPoolPtr *[]bool
+	defer func() {
+		if maskPoolPtr != nil {
+			releaseBoolMask(maskPoolPtr, mask, len(text))
+		}
+	}()
 	fmEnd := -1
 	var out strings.Builder
 	out.Grow(len(text))
@@ -1759,8 +1872,9 @@ func compactEmbeddedJSONBlocks(text string) string {
 			if ws < len(lineSlice) && (lineSlice[ws] == '{' || lineSlice[ws] == '[') {
 				// Lazily build the protection mask only when a line actually starts a candidate JSON block.
 				if mask == nil {
-					mask = buildLocalProtectionMask(text)
-					fmEnd = frontmatterEndOffset(text)
+					var maskBuf []bool
+					maskPoolPtr, maskBuf = acquireBoolMask(len(text))
+					mask, _, fmEnd = buildLocalProtectionAndCodeMasksInto(text, false, maskBuf, nil)
 				}
 				if i >= fmEnd && !mask[i] && !mask[i+ws] {
 					jsonStart := i + ws
@@ -1904,10 +2018,10 @@ func scanBalancedJSONEndBudgetStatusEx(text string, start, maxSteps int) (int, i
 }
 
 func stripANSIBaselineForToolResult(original string) string {
-	if !strings.Contains(original, "\x1b") {
+	if strings.IndexByte(original, '\x1b') < 0 {
 		return original
 	}
-	noCSI := localANSIEscapeRE.ReplaceAllString(original, "")
+	noCSI := stripANSICSI(original)
 	if !strings.Contains(noCSI, "\x1b]") {
 		return noCSI
 	}
@@ -2395,7 +2509,7 @@ func localCompressToolResult(original string, countTokens TokenCounterFunc, requ
 		baseline = stripANSIBaselineForToolResult(original)
 		cleanedANSI = baseline
 		if strings.Contains(original, "\x1b]") {
-			cleanedANSI = localANSIEscapeRE.ReplaceAllString(localANSIOSCRE.ReplaceAllString(original, ""), "")
+			cleanedANSI = stripANSICSI(stripANSIOSC(original))
 		}
 	}
 	afterCR := cleanedANSI
@@ -2709,9 +2823,13 @@ func localCompactToolDescription(desc string) (string, bool) {
 	if strings.TrimSpace(desc) == "" || strings.ContainsAny(desc, "├└│") {
 		return desc, false
 	}
-	work, mask, _ := compactInlineJSONSpansWithMask(desc)
+	maskPoolPtr, maskPoolBuf := acquireBoolMask(len(desc))
+	defer func() {
+		releaseBoolMask(maskPoolPtr, maskPoolBuf, len(desc))
+	}()
+	work, mask, _ := compactInlineJSONSpansWithMaskInto(desc, maskPoolBuf)
 	if mask == nil {
-		mask = buildLocalProtectionMask(work)
+		mask, _, _ = buildLocalProtectionAndCodeMasksInto(work, false, maskPoolBuf, nil)
 	}
 	if len(mask) != len(work) {
 		return desc, false

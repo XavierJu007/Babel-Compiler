@@ -2275,13 +2275,36 @@ func isAllTrimSpaceEmpty(s string) bool {
 }
 
 func outlineLiteralMask(text string) []bool {
-	mask, _ := outlineLiteralMaskWithCode(text, false)
+	mask, _ := OutlineLiteralMaskWithCodeInto(text, false, nil, nil)
 	return mask
 }
 
 func outlineLiteralMaskWithCode(text string, wantCodeMask bool) ([]bool, []bool) {
-	mask := make([]bool, len(text))
-	if uint64(len(text)) <= math.MaxUint32 {
+	return OutlineLiteralMaskWithCodeInto(text, wantCodeMask, nil, nil)
+}
+
+// OutlineLiteralMaskWithCodeInto computes the literal-protection mask (and optionally
+// the code-only mask) for text, reusing maskBuf and codeMaskBuf when their capacities
+// are at least len(text). Callers passing pooled buffers must not mutate or release
+// them while the returned slices are in use.
+func OutlineLiteralMaskWithCodeInto(text string, wantCodeMask bool, maskBuf, codeMaskBuf []bool) ([]bool, []bool) {
+	n := len(text)
+	if n == 0 {
+		mask := make([]bool, 0)
+		var codeMask []bool
+		if wantCodeMask {
+			codeMask = make([]bool, 0)
+		}
+		return mask, codeMask
+	}
+	var mask []bool
+	if cap(maskBuf) >= n {
+		mask = maskBuf[:n]
+		clear(mask)
+	} else {
+		mask = make([]bool, n)
+	}
+	if uint64(n) <= math.MaxUint32 {
 		var stackBuf [64]outlineCodeDelimCompact
 		delims, heapBuf, pooled := scanOutlineCodeDelimsCompact(text, stackBuf[:0])
 		if len(delims) > 0 {
@@ -2297,7 +2320,7 @@ func outlineLiteralMaskWithCode(text string, wantCodeMask bool) ([]bool, []bool)
 				if d.flags&delimFlagIndentSpaces != 0 && d.col <= 3 {
 					// An unmatched fence is still literal-looking text. Never remove
 					// apparent list numbers from its remaining body.
-					for k := int(d.start - d.col); k < len(text); k++ {
+					for k := int(d.start - d.col); k < n; k++ {
 						mask[k] = true
 					}
 					break
@@ -2318,7 +2341,7 @@ func outlineLiteralMaskWithCode(text string, wantCodeMask bool) ([]bool, []bool)
 			if d.indentSpaces && d.start-d.lineStart <= 3 {
 				// An unmatched fence is still literal-looking text. Never remove
 				// apparent list numbers from its remaining body.
-				for k := d.lineStart; k < len(text); k++ {
+				for k := d.lineStart; k < n; k++ {
 					mask[k] = true
 				}
 				break
@@ -2327,7 +2350,11 @@ func outlineLiteralMaskWithCode(text string, wantCodeMask bool) ([]bool, []bool)
 	}
 	var codeMask []bool
 	if wantCodeMask {
-		codeMask = make([]bool, len(mask))
+		if cap(codeMaskBuf) >= n {
+			codeMask = codeMaskBuf[:n]
+		} else {
+			codeMask = make([]bool, n)
+		}
 		copy(codeMask, mask)
 	}
 	for i := 0; i < len(text); {

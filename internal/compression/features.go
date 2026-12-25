@@ -106,6 +106,48 @@ func hasASCIIBoilerplateInText(s string) bool {
 	return false
 }
 
+const (
+	featClassPlain    uint8 = 0 // ordinary non-NUL ASCII byte with no line-start boilerplate rule
+	featClassBoiler   uint8 = 1 // ordinary ASCII byte that can start an ASCII line-start boilerplate rule
+	featClassSpecial  uint8 = 2 // NUL or structural/whitespace/punctuation byte needing switch dispatch
+	featClassNonASCII uint8 = 3 // >= 0x80
+)
+
+var (
+	featCharClass      [256]uint8
+	featMidBoilerFirst [256]bool
+)
+
+func init() {
+	for b := 0x80; b < 256; b++ {
+		featCharClass[b] = featClassNonASCII
+	}
+	for _, r := range localBoilerplateRules {
+		if !r.lineStart || r.prefix == "" || r.prefix[0] >= 0x80 {
+			continue
+		}
+		first := r.prefix[0]
+		featCharClass[first] = featClassBoiler
+		if r.caseFold {
+			if first >= 'A' && first <= 'Z' {
+				featCharClass[first+('a'-'A')] = featClassBoiler
+			} else if first >= 'a' && first <= 'z' {
+				featCharClass[first-('a'-'A')] = featClassBoiler
+			}
+		}
+	}
+	for _, b := range [...]byte{
+		0x00, '\n', ' ', '\r', '\t', '\v', '\f',
+		'{', '[', '|', '<', '>', '\x1b',
+		'-', '*', '_', '=', '~', '.',
+	} {
+		featCharClass[b] = featClassSpecial
+	}
+	for _, b := range [...]byte{'i', 'd', 'f', 'a', 'o', 'p', 's', 'w'} {
+		featMidBoilerFirst[b] = true
+	}
+}
+
 // ScanTextFeatures inspects s in a single linear pass and sets conservative feature
 // flags used to fast-skip unnecessary compression phases and cleanly short-circuit no-ops.
 func ScanTextFeatures(s string) TextFeatures {
@@ -138,13 +180,32 @@ func ScanTextFeatures(s string) TextFeatures {
 
 	for i := 0; i < n; i++ {
 		b := s[i]
-		if b >= 0x80 {
-			mask |= FeatNonASCII
+		cls := featCharClass[b]
+		if cls <= featClassBoiler {
+			if cls == featClassBoiler && !candidateBoiler && (lastByte == 0 || lastByte == '\n' || lastByte == '\t' || prevSpace) {
+				candidateBoiler = true
+			}
+			for i+1 < n && featCharClass[s[i+1]] <= featClassBoiler {
+				i++
+			}
+			consecutiveNL = 0
 			prevSpace = false
 			punctRun = 0
 			punctRunByte = 0
-			lastByte = b
-			lastNonSpaceByte = b
+			lastByte = s[i]
+			lastNonSpaceByte = lastByte
+			continue
+		}
+		if cls == featClassNonASCII {
+			mask |= FeatNonASCII
+			for i+1 < n && s[i+1] >= 0x80 {
+				i++
+			}
+			prevSpace = false
+			punctRun = 0
+			punctRunByte = 0
+			lastByte = s[i]
+			lastNonSpaceByte = lastByte
 			consecutiveNL = 0
 			continue
 		}
@@ -175,7 +236,6 @@ func ScanTextFeatures(s string) TextFeatures {
 			punctRunByte = 0
 			lastByte = b
 			lastNonSpaceByte = 0
-			continue
 		case ' ':
 			consecutiveNL = 0
 			if prevSpace {
@@ -183,28 +243,39 @@ func ScanTextFeatures(s string) TextFeatures {
 			}
 			prevSpace = true
 			// Quick hint for mid-line boilerplate (" in order to ", " prior to ", etc.)
-			if !candidateBoiler && i+9 < n {
-				nb := s[i+1]
-				if nb == 'i' || nb == 'd' || nb == 'f' || nb == 'a' || nb == 'o' || nb == 'p' || nb == 's' || nb == 'w' {
-					candidateBoiler = true
-				}
+			if !candidateBoiler && i+9 < n && featMidBoilerFirst[s[i+1]] {
+				candidateBoiler = true
 			}
+			lastByte = ' '
 		case '\r':
 			mask |= FeatCR
 			consecutiveNL = 0
 			prevSpace = false
+			punctRun = 0
+			punctRunByte = 0
+			lastByte = '\r'
 		case '\t':
 			mask |= FeatTab
 			consecutiveNL = 0
 			prevSpace = false
+			punctRun = 0
+			punctRunByte = 0
+			lastByte = '\t'
 		case '\v', '\f':
 			mask |= FeatTrailingSpace
 			consecutiveNL = 0
 			prevSpace = false
+			punctRun = 0
+			punctRunByte = 0
+			lastByte = b
 		case '{', '[':
 			mask |= FeatJSONBrace
 			consecutiveNL = 0
 			prevSpace = false
+			punctRun = 0
+			punctRunByte = 0
+			lastNonSpaceByte = b
+			lastByte = b
 		case '|':
 			mask |= FeatPipe
 			consecutiveNL = 0
@@ -218,18 +289,32 @@ func ScanTextFeatures(s string) TextFeatures {
 				punctRunByte = '|'
 				punctRun = 1
 			}
+			lastNonSpaceByte = '|'
+			lastByte = '|'
 		case '<':
 			hasLT = true
 			consecutiveNL = 0
 			prevSpace = false
+			punctRun = 0
+			punctRunByte = 0
+			lastNonSpaceByte = '<'
+			lastByte = '<'
 		case '>':
 			hasGT = true
 			consecutiveNL = 0
 			prevSpace = false
+			punctRun = 0
+			punctRunByte = 0
+			lastNonSpaceByte = '>'
+			lastByte = '>'
 		case '\x1b':
 			mask |= FeatANSI
 			consecutiveNL = 0
 			prevSpace = false
+			punctRun = 0
+			punctRunByte = 0
+			lastNonSpaceByte = '\x1b'
+			lastByte = '\x1b'
 		case '-', '*', '_', '=':
 			lineHRChars++
 			consecutiveNL = 0
@@ -243,6 +328,8 @@ func ScanTextFeatures(s string) TextFeatures {
 				punctRunByte = b
 				punctRun = 1
 			}
+			lastNonSpaceByte = b
+			lastByte = b
 		case '~', '.':
 			consecutiveNL = 0
 			prevSpace = false
@@ -255,24 +342,16 @@ func ScanTextFeatures(s string) TextFeatures {
 				punctRunByte = b
 				punctRun = 1
 			}
-		default:
+			lastNonSpaceByte = b
+			lastByte = b
+		case 0:
 			consecutiveNL = 0
-			// Check start-of-line boilerplate first byte (case-insensitive)
-			if !candidateBoiler && (lastByte == 0 || lastByte == '\n' || lastByte == '\t' || prevSpace) && len(lineStartBoilerplateByByte[b]) > 0 {
-				candidateBoiler = true
-			}
 			prevSpace = false
 			punctRun = 0
 			punctRunByte = 0
+			lastNonSpaceByte = 0
+			lastByte = 0
 		}
-		if b != ' ' && b != '|' && b != '-' && b != '*' && b != '_' && b != '=' && b != '~' && b != '.' {
-			punctRun = 0
-			punctRunByte = 0
-		}
-		if b != ' ' && b != '\t' && b != '\r' && b != '\v' && b != '\f' {
-			lastNonSpaceByte = b
-		}
-		lastByte = b
 	}
 	if lastNonSpaceByte == '#' {
 		mask |= FeatATXClosingHash

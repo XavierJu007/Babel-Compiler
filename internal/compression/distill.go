@@ -4,13 +4,14 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf16"
 	"unicode/utf8"
+	"unsafe"
 )
 
 const maxPooledDistillLines = 8192
@@ -854,14 +855,109 @@ func jsonHasCollapsibleArray(val any, depth int) bool {
 	return false
 }
 
+// stripANSIOSC removes ANSI OSC sequences matching `\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`
+// in a single linear byte scan, returning s unchanged with zero allocations when none match.
+func stripANSIOSC(s string) string {
+	n := len(s)
+	scan := 0
+	lastWrite := 0
+	var b strings.Builder
+	for scan < n {
+		rel := strings.IndexByte(s[scan:], '\x1b')
+		if rel < 0 {
+			break
+		}
+		esc := scan + rel
+		if esc+1 >= n {
+			break
+		}
+		if s[esc+1] != ']' {
+			scan = esc + 1
+			continue
+		}
+		j := esc + 2
+		for j < n && s[j] != '\x07' && s[j] != '\x1b' {
+			j++
+		}
+		end := -1
+		if j < n {
+			if s[j] == '\x07' {
+				end = j + 1
+			} else if j+1 < n && s[j+1] == '\\' {
+				end = j + 2
+			}
+		}
+		if end > 0 {
+			if lastWrite == 0 {
+				b.Grow(n - (end - esc))
+			}
+			b.WriteString(s[lastWrite:esc])
+			lastWrite = end
+			scan = end
+			continue
+		}
+		scan = j
+	}
+	if lastWrite == 0 {
+		return s
+	}
+	b.WriteString(s[lastWrite:])
+	return b.String()
+}
+
+// stripANSICSI removes ANSI CSI sequences matching `\x1b\[[0-9;?]*[ -/]*[@-~]`
+// in a single linear byte scan, returning s unchanged with zero allocations when none match.
+func stripANSICSI(s string) string {
+	n := len(s)
+	scan := 0
+	lastWrite := 0
+	var b strings.Builder
+	for scan < n {
+		rel := strings.IndexByte(s[scan:], '\x1b')
+		if rel < 0 {
+			break
+		}
+		esc := scan + rel
+		if esc+1 >= n {
+			break
+		}
+		if s[esc+1] != '[' {
+			scan = esc + 1
+			continue
+		}
+		j := esc + 2
+		for j < n && ((s[j] >= '0' && s[j] <= '9') || s[j] == ';' || s[j] == '?') {
+			j++
+		}
+		for j < n && s[j] >= ' ' && s[j] <= '/' {
+			j++
+		}
+		if j < n && s[j] >= '@' && s[j] <= '~' {
+			if lastWrite == 0 {
+				b.Grow(n - (j + 1 - esc))
+			}
+			b.WriteString(s[lastWrite:esc])
+			lastWrite = j + 1
+			scan = j + 1
+			continue
+		}
+		scan = j
+	}
+	if lastWrite == 0 {
+		return s
+	}
+	b.WriteString(s[lastWrite:])
+	return b.String()
+}
+
 func cleanToolResultANSIAndCR(s string) string {
 	cleaned := s
 	if strings.IndexByte(cleaned, '\x1b') >= 0 {
 		if strings.Contains(cleaned, "\x1b]") {
-			cleaned = localANSIOSCRE.ReplaceAllString(cleaned, "")
+			cleaned = stripANSIOSC(cleaned)
 		}
 		if strings.Contains(cleaned, "\x1b[") {
-			cleaned = localANSIEscapeRE.ReplaceAllString(cleaned, "")
+			cleaned = stripANSICSI(cleaned)
 		}
 	}
 	if strings.IndexByte(cleaned, '\r') >= 0 {
@@ -880,19 +976,573 @@ func encodeCompactJSON(val any) (string, error) {
 	return strings.TrimSuffix(buf.String(), "\n"), nil
 }
 
+const distillJSONParserMaxDepth = 128
+
+var (
+	distillJSONEmptyArrayAny any = []any{}
+	distillJSONStrEmpty      any = ""
+	distillJSONStrOK         any = "ok"
+	distillJSONStrInfo       any = "info"
+	distillJSONStrWarn       any = "warn"
+	distillJSONStrWarning    any = "warning"
+	distillJSONStrError      any = "error"
+	distillJSONStrFail       any = "fail"
+	distillJSONStrFailed     any = "failed"
+	distillJSONStrPass       any = "pass"
+	distillJSONStrPassed     any = "passed"
+	distillJSONStrDebug      any = "debug"
+	distillJSONStrText       any = "text"
+	distillJSONStrType       any = "type"
+	distillJSONStrSuccess    any = "success"
+	distillJSONStrRunning    any = "running"
+	distillJSONStrHealthy    any = "healthy"
+	distillJSONStrReady      any = "ready"
+	distillJSONStrTrue       any = "true"
+	distillJSONStrFalse      any = "false"
+
+	distillJSONNumNeg1 any = json.Number("-1")
+	distillJSONNum0    any = json.Number("0")
+	distillJSONNum1    any = json.Number("1")
+	distillJSONNum2    any = json.Number("2")
+	distillJSONNum3    any = json.Number("3")
+	distillJSONNum4    any = json.Number("4")
+	distillJSONNum5    any = json.Number("5")
+	distillJSONNum10   any = json.Number("10")
+	distillJSONNum200  any = json.Number("200")
+	distillJSONNum201  any = json.Number("201")
+	distillJSONNum204  any = json.Number("204")
+	distillJSONNum400  any = json.Number("400")
+	distillJSONNum401  any = json.Number("401")
+	distillJSONNum403  any = json.Number("403")
+	distillJSONNum404  any = json.Number("404")
+	distillJSONNum500  any = json.Number("500")
+	distillJSONNum502  any = json.Number("502")
+	distillJSONNum503  any = json.Number("503")
+)
+
+func internDistillJSONStringAny(s string) (any, bool) {
+	switch s {
+	case "":
+		return distillJSONStrEmpty, true
+	case "ok":
+		return distillJSONStrOK, true
+	case "info":
+		return distillJSONStrInfo, true
+	case "warn":
+		return distillJSONStrWarn, true
+	case "warning":
+		return distillJSONStrWarning, true
+	case "error":
+		return distillJSONStrError, true
+	case "fail":
+		return distillJSONStrFail, true
+	case "failed":
+		return distillJSONStrFailed, true
+	case "pass":
+		return distillJSONStrPass, true
+	case "passed":
+		return distillJSONStrPassed, true
+	case "debug":
+		return distillJSONStrDebug, true
+	case "text":
+		return distillJSONStrText, true
+	case "type":
+		return distillJSONStrType, true
+	case "success":
+		return distillJSONStrSuccess, true
+	case "running":
+		return distillJSONStrRunning, true
+	case "healthy":
+		return distillJSONStrHealthy, true
+	case "ready":
+		return distillJSONStrReady, true
+	case "true":
+		return distillJSONStrTrue, true
+	case "false":
+		return distillJSONStrFalse, true
+	default:
+		return nil, false
+	}
+}
+
+func internDistillJSONNumberAny(s string) (any, bool) {
+	switch s {
+	case "0":
+		return distillJSONNum0, true
+	case "1":
+		return distillJSONNum1, true
+	case "2":
+		return distillJSONNum2, true
+	case "3":
+		return distillJSONNum3, true
+	case "4":
+		return distillJSONNum4, true
+	case "5":
+		return distillJSONNum5, true
+	case "10":
+		return distillJSONNum10, true
+	case "-1":
+		return distillJSONNumNeg1, true
+	case "200":
+		return distillJSONNum200, true
+	case "201":
+		return distillJSONNum201, true
+	case "204":
+		return distillJSONNum204, true
+	case "400":
+		return distillJSONNum400, true
+	case "401":
+		return distillJSONNum401, true
+	case "403":
+		return distillJSONNum403, true
+	case "404":
+		return distillJSONNum404, true
+	case "500":
+		return distillJSONNum500, true
+	case "502":
+		return distillJSONNum502, true
+	case "503":
+		return distillJSONNum503, true
+	default:
+		return nil, false
+	}
+}
+
+type distillJSONParser struct {
+	s     string
+	pos   int
+	depth int
+	buf   []byte
+}
+
+func (p *distillJSONParser) skipWS() {
+	s := p.s
+	n := len(s)
+	i := p.pos
+	for i < n {
+		switch s[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		default:
+			p.pos = i
+			return
+		}
+	}
+	p.pos = i
+}
+
+func parseDistillJSONHex4(s string) (rune, bool) {
+	var v rune
+	for i := 0; i < 4; i++ {
+		c := s[i]
+		v <<= 4
+		switch {
+		case c >= '0' && c <= '9':
+			v |= rune(c - '0')
+		case c >= 'a' && c <= 'f':
+			v |= rune(c - 'a' + 10)
+		case c >= 'A' && c <= 'F':
+			v |= rune(c - 'A' + 10)
+		default:
+			return 0, false
+		}
+	}
+	return v, true
+}
+
+func appendSanitizedUTF8String(dst []byte, src string) []byte {
+	segStart := 0
+	for i := 0; i < len(src); {
+		if src[i] < utf8.RuneSelf {
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(src[i:])
+		if r == utf8.RuneError && size == 1 {
+			if i > segStart {
+				dst = append(dst, src[segStart:i]...)
+			}
+			dst = append(dst, 0xef, 0xbf, 0xbd)
+			i++
+			segStart = i
+			continue
+		}
+		i += size
+	}
+	if segStart < len(src) {
+		dst = append(dst, src[segStart:]...)
+	}
+	return dst
+}
+
+func findApproxJSONStringEndString(s string, pos int) int {
+	n := len(s)
+	for pos < n {
+		b := s[pos]
+		if b == '"' {
+			return pos
+		}
+		if b == '\\' {
+			pos += 2
+			continue
+		}
+		pos++
+	}
+	return n
+}
+
+func (p *distillJSONParser) parseString() (string, bool) {
+	s := p.s
+	n := len(s)
+	p.pos++ // skip opening '"'
+	start := p.pos
+	i := start
+	hasHigh := false
+	for i < n {
+		b := s[i]
+		if b == '"' {
+			seg := s[start:i]
+			if hasHigh && !utf8.ValidString(seg) {
+				return p.parseStringSlow(start, start)
+			}
+			p.pos = i + 1
+			return seg, true
+		}
+		if b == '\\' {
+			if hasHigh && !utf8.ValidString(s[start:i]) {
+				return p.parseStringSlow(start, start)
+			}
+			return p.parseStringSlow(start, i)
+		}
+		if b < 0x20 {
+			return "", false
+		}
+		if b >= 0x80 {
+			hasHigh = true
+		}
+		i++
+	}
+	return "", false
+}
+
+func (p *distillJSONParser) parseStringSlow(start, i int) (string, bool) {
+	s := p.s
+	n := len(s)
+	estEnd := findApproxJSONStringEndString(s, i)
+	estCap := estEnd - start
+	var buf []byte
+	dedicated := estCap >= 256
+	if dedicated {
+		buf = make([]byte, 0, estCap)
+	} else {
+		if cap(p.buf) < estCap {
+			want := estCap
+			if want < 64 {
+				want = 64
+			}
+			p.buf = make([]byte, 0, want)
+		}
+		buf = p.buf[:0]
+	}
+	if i > start {
+		buf = append(buf, s[start:i]...)
+	}
+	for i < n {
+		segStart := i
+		hasHigh := false
+		for i < n {
+			b := s[i]
+			if b == '"' || b == '\\' || b < 0x20 {
+				break
+			}
+			if b >= 0x80 {
+				hasHigh = true
+			}
+			i++
+		}
+		if i > segStart {
+			seg := s[segStart:i]
+			if !hasHigh || utf8.ValidString(seg) {
+				buf = append(buf, seg...)
+			} else {
+				buf = appendSanitizedUTF8String(buf, seg)
+			}
+		}
+		if i >= n {
+			break
+		}
+		b := s[i]
+		if b == '"' {
+			p.pos = i + 1
+			if dedicated {
+				if len(buf) == 0 {
+					return "", true
+				}
+				if int64(len(buf))*4 >= int64(cap(buf))*3 {
+					return unsafe.String(unsafe.SliceData(buf), len(buf)), true
+				}
+				return string(buf), true
+			}
+			p.buf = buf
+			return string(buf), true
+		}
+		if b < 0x20 {
+			return "", false
+		}
+		// b == '\\'
+		i++
+		if i >= n {
+			return "", false
+		}
+		switch s[i] {
+		case '"', '\\', '/':
+			buf = append(buf, s[i])
+			i++
+		case 'b':
+			buf = append(buf, '\b')
+			i++
+		case 'f':
+			buf = append(buf, '\f')
+			i++
+		case 'n':
+			buf = append(buf, '\n')
+			i++
+		case 'r':
+			buf = append(buf, '\r')
+			i++
+		case 't':
+			buf = append(buf, '\t')
+			i++
+		case 'u':
+			i++
+			if i+4 > n {
+				return "", false
+			}
+			u1, ok := parseDistillJSONHex4(s[i : i+4])
+			if !ok {
+				return "", false
+			}
+			i += 4
+			if utf16.IsSurrogate(u1) {
+				if u1 <= 0xDBFF && i+6 <= n && s[i] == '\\' && s[i+1] == 'u' {
+					u2, ok2 := parseDistillJSONHex4(s[i+2 : i+6])
+					if !ok2 {
+						return "", false
+					}
+					if u2 >= 0xDC00 && u2 <= 0xDFFF {
+						buf = utf8.AppendRune(buf, utf16.DecodeRune(u1, u2))
+						i += 6
+						continue
+					}
+				}
+				buf = utf8.AppendRune(buf, utf8.RuneError)
+			} else {
+				buf = utf8.AppendRune(buf, u1)
+			}
+		default:
+			return "", false
+		}
+	}
+	return "", false
+}
+
+func (p *distillJSONParser) parseStringAny() (any, bool) {
+	s, ok := p.parseString()
+	if !ok {
+		return nil, false
+	}
+	if v, ok := internDistillJSONStringAny(s); ok {
+		return v, true
+	}
+	return s, true
+}
+
+func (p *distillJSONParser) parseNumberAny() (any, bool) {
+	s := p.s
+	n := len(s)
+	start := p.pos
+	i := start
+	if i < n && s[i] == '-' {
+		i++
+	}
+	if i >= n {
+		return nil, false
+	}
+	if s[i] == '0' {
+		i++
+	} else if s[i] >= '1' && s[i] <= '9' {
+		i++
+		for i < n && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+	} else {
+		return nil, false
+	}
+	if i < n && s[i] == '.' {
+		i++
+		if i >= n || s[i] < '0' || s[i] > '9' {
+			return nil, false
+		}
+		for i < n && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+	}
+	if i < n && (s[i] == 'e' || s[i] == 'E') {
+		i++
+		if i < n && (s[i] == '+' || s[i] == '-') {
+			i++
+		}
+		if i >= n || s[i] < '0' || s[i] > '9' {
+			return nil, false
+		}
+		for i < n && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+	}
+	p.pos = i
+	seg := s[start:i]
+	if v, ok := internDistillJSONNumberAny(seg); ok {
+		return v, true
+	}
+	return json.Number(seg), true
+}
+
+func (p *distillJSONParser) parseObject() (map[string]any, bool) {
+	p.pos++ // skip '{'
+	p.depth++
+	if p.depth > distillJSONParserMaxDepth {
+		return nil, false
+	}
+	p.skipWS()
+	m := make(map[string]any)
+	if p.pos < len(p.s) && p.s[p.pos] == '}' {
+		p.pos++
+		p.depth--
+		return m, true
+	}
+	for {
+		p.skipWS()
+		if p.pos >= len(p.s) || p.s[p.pos] != '"' {
+			return nil, false
+		}
+		key, ok := p.parseString()
+		if !ok {
+			return nil, false
+		}
+		p.skipWS()
+		if p.pos >= len(p.s) || p.s[p.pos] != ':' {
+			return nil, false
+		}
+		p.pos++
+		val, ok := p.parseValue()
+		if !ok {
+			return nil, false
+		}
+		m[key] = val
+		p.skipWS()
+		if p.pos >= len(p.s) {
+			return nil, false
+		}
+		switch p.s[p.pos] {
+		case ',':
+			p.pos++
+		case '}':
+			p.pos++
+			p.depth--
+			return m, true
+		default:
+			return nil, false
+		}
+	}
+}
+
+func (p *distillJSONParser) parseArray() (any, bool) {
+	p.pos++ // skip '['
+	p.depth++
+	if p.depth > distillJSONParserMaxDepth {
+		return nil, false
+	}
+	p.skipWS()
+	if p.pos < len(p.s) && p.s[p.pos] == ']' {
+		p.pos++
+		p.depth--
+		return distillJSONEmptyArrayAny, true
+	}
+	arr := make([]any, 0, 4)
+	for {
+		val, ok := p.parseValue()
+		if !ok {
+			return nil, false
+		}
+		arr = append(arr, val)
+		p.skipWS()
+		if p.pos >= len(p.s) {
+			return nil, false
+		}
+		switch p.s[p.pos] {
+		case ',':
+			p.pos++
+		case ']':
+			p.pos++
+			p.depth--
+			return arr, true
+		default:
+			return nil, false
+		}
+	}
+}
+
+func (p *distillJSONParser) parseValue() (any, bool) {
+	p.skipWS()
+	if p.pos >= len(p.s) {
+		return nil, false
+	}
+	switch p.s[p.pos] {
+	case '{':
+		return p.parseObject()
+	case '[':
+		return p.parseArray()
+	case '"':
+		return p.parseStringAny()
+	case 't':
+		if p.pos+4 <= len(p.s) && p.s[p.pos:p.pos+4] == "true" {
+			p.pos += 4
+			return true, true
+		}
+		return nil, false
+	case 'f':
+		if p.pos+5 <= len(p.s) && p.s[p.pos:p.pos+5] == "false" {
+			p.pos += 5
+			return false, true
+		}
+		return nil, false
+	case 'n':
+		if p.pos+4 <= len(p.s) && p.s[p.pos:p.pos+4] == "null" {
+			p.pos += 4
+			return nil, true
+		}
+		return nil, false
+	default:
+		b := p.s[p.pos]
+		if b == '-' || (b >= '0' && b <= '9') {
+			return p.parseNumberAny()
+		}
+		return nil, false
+	}
+}
+
 func parseSingleJSONDocument(trimmed string) (any, bool) {
 	if !((strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}")) ||
 		(strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]"))) {
 		return nil, false
 	}
-	dec := json.NewDecoder(strings.NewReader(trimmed))
-	dec.UseNumber()
-	var parsed any
-	if dec.Decode(&parsed) != nil {
+	p := distillJSONParser{s: trimmed}
+	parsed, ok := p.parseValue()
+	if !ok {
 		return nil, false
 	}
-	var extra any
-	if dec.Decode(&extra) != io.EOF {
+	p.skipWS()
+	if p.pos != len(p.s) {
 		return nil, false
 	}
 	return parsed, true
