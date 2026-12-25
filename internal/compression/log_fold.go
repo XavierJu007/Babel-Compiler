@@ -456,20 +456,26 @@ func hasSourceFileLineRef(s string) bool {
 	return false
 }
 
+func isZeroNegatedMetricBoundary(c byte) bool {
+	return c == ' ' || c == '\t' || c == ',' || c == '(' || c == '['
+}
+
 func isZeroNegatedMetricBefore(s string, pos int) bool {
 	// Detect innocent zero-count summaries like "0 errors", "0 failed", "0 warnings", "no errors".
+	// Only skip spaces/tabs (NEVER ':' or '=') and require a true delimiter before '0' (NEVER '-', '.', '/', ':')
+	// so diagnostic lines like "pod-0: ERROR:", "worker-0 FAIL:", "v1.0 ERROR:", "step 0: FAIL:" are preserved.
 	j := pos - 1
-	for j >= 0 && (s[j] == ' ' || s[j] == '\t' || s[j] == ':' || s[j] == '=') {
+	for j >= 0 && (s[j] == ' ' || s[j] == '\t') {
 		j--
 	}
 	if j < 0 {
 		return false
 	}
-	if s[j] == '0' && (j == 0 || !isRE2WordByte(s[j-1])) {
-		return true
+	if s[j] == '0' {
+		return j == 0 || isZeroNegatedMetricBoundary(s[j-1])
 	}
-	if j >= 1 && (s[j] == 'o' || s[j] == 'O') && (s[j-1] == 'n' || s[j-1] == 'N') && (j == 1 || !isRE2WordByte(s[j-2])) {
-		return true
+	if j >= 1 && (s[j] == 'o' || s[j] == 'O') && (s[j-1] == 'n' || s[j-1] == 'N') {
+		return j == 1 || isZeroNegatedMetricBoundary(s[j-2])
 	}
 	return false
 }
@@ -485,6 +491,29 @@ func hasLogFoldDiagnosticKeyword(s string) bool {
 			return false
 		}
 		if pos > 0 && isRE2WordByte(s[pos-1]) {
+			return false
+		}
+		if end < n && isRE2WordByte(s[end]) {
+			return false
+		}
+		return true
+	}
+	matchExactWord := func(pos int, kw string) bool {
+		end := pos + len(kw)
+		if end > n || s[pos:end] != kw {
+			return false
+		}
+		if pos > 0 && isRE2WordByte(s[pos-1]) {
+			return false
+		}
+		if end < n && isRE2WordByte(s[end]) {
+			return false
+		}
+		return true
+	}
+	matchCompoundSuffix := func(pos int, kw string) bool {
+		end := pos + len(kw)
+		if pos == 0 || !isRE2WordByte(s[pos-1]) || end > n || s[pos:end] != kw {
 			return false
 		}
 		if end < n && isRE2WordByte(s[end]) {
@@ -521,20 +550,28 @@ func hasLogFoldDiagnosticKeyword(s string) bool {
 				return true
 			}
 		case 'e':
+			if s[i] == 'E' && (matchCompoundSuffix(i, "Error") || matchCompoundSuffix(i, "ERROR") ||
+				matchCompoundSuffix(i, "Exception") || matchCompoundSuffix(i, "EXCEPTION")) {
+				return true
+			}
 			if matchWord(i, "error") || matchWord(i, "errors") {
 				if !isZeroNegatedMetricBefore(s, i) {
 					return true
 				}
 			}
-			if matchWord(i, "exception") || matchPrefixWord(i, "exit status") ||
-				matchPrefixWord(i, "exit code") || matchPrefixWord(i, "exited with") ||
-				matchPrefixWord(i, "err_pnpm_") {
+			if matchWord(i, "exception") || matchWord(i, "enoent") || matchWord(i, "eacces") ||
+				matchWord(i, "econnrefused") || matchWord(i, "etimedout") ||
+				matchPrefixWord(i, "exit status") || matchPrefixWord(i, "exit code") ||
+				matchPrefixWord(i, "exited with") || matchPrefixWord(i, "err_pnpm_") {
 				return true
 			}
 			if matchWord(i, "expected") {
 				hasExpected = true
 			}
 		case 'f':
+			if matchExactWord(i, "FIXME") {
+				return true
+			}
 			if matchWord(i, "fail") || matchWord(i, "failed") || matchWord(i, "failure") || matchWord(i, "failures") {
 				if !isZeroNegatedMetricBefore(s, i) {
 					return true
@@ -548,7 +585,7 @@ func hasLogFoldDiagnosticKeyword(s string) bool {
 				hasGot = true
 			}
 		case 'n':
-			if matchPrefixWord(i, "no such file") {
+			if matchPrefixWord(i, "no such file") || matchPrefixWord(i, "non-zero exit") {
 				return true
 			}
 		case 'o':
@@ -556,16 +593,17 @@ func hasLogFoldDiagnosticKeyword(s string) bool {
 				return true
 			}
 		case 'p':
-			if matchWord(i, "panic") || matchWord(i, "panicked") {
+			if matchWord(i, "panic") || matchWord(i, "panicked") || matchPrefixWord(i, "permission denied") {
 				return true
 			}
 		case 's':
-			if matchWord(i, "segfault") || matchWord(i, "sigsegv") || matchWord(i, "sigabrt") ||
+			if matchExactWord(i, "SECURITY") ||
+				matchWord(i, "segfault") || matchWord(i, "sigsegv") || matchWord(i, "sigabrt") ||
 				matchPrefixWord(i, "segmentation fault") {
 				return true
 			}
 		case 't':
-			if matchWord(i, "traceback") {
+			if matchExactWord(i, "TODO") || matchWord(i, "traceback") {
 				return true
 			}
 		case 'u':

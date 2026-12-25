@@ -4159,7 +4159,7 @@ func TestRealBinaryV41CompressionUplift(t *testing.T) {
 		})
 	}
 
-	// Session 3: tree-find-git-diff-cycle (OpenAI Responses with prompt_cache_key, aggressive distill, 6 turns)
+	// Session 3: tree-find-git-diff-cycle (OpenAI Responses, aggressive distill, 6 turns)
 	type shellStep struct {
 		id     string
 		argv   []string

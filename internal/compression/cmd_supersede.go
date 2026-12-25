@@ -36,16 +36,18 @@ const (
 // CommandTarget identifies a strictly read-only diagnostic command or search tool
 // invocation whose older output can safely be superseded by a newer identical run.
 type CommandTarget struct {
-	Kind       string // "test", "git_status", "git_diff", "search", "lint", "dir_list"
-	Key        string // canonical normalized key for exact cross-turn matching
-	RawCmd     string // sanitized compact display command for outcome stub
-	Root       string // canonical normalized root (with cwd) for dir_list / repo scope for git_diff
-	RootDisp   string // concise display root label for dir_list stubs
-	Recursive  bool   // true for recursive directory listings (tree, find, ls -R, rg --files, fd)
-	Truncated  bool   // true if output was piped through | head or | tail
-	MaxDepth   int    // optional depth limit for dir_list (0 = unlimited for recursive, 1 = flat)
-	TypeFilter string // optional entry filter for find/fd ("", "f", "d")
-	Staged     bool   // true for git diff --staged / --cached
+	Kind          string // "test", "git_status", "git_diff", "search", "lint", "dir_list"
+	Key           string // canonical normalized key for exact cross-turn matching
+	RawCmd        string // sanitized compact display command for outcome stub
+	Root          string // canonical normalized root (with cwd) for dir_list / plain repo scope for git_diff
+	RootDisp      string // concise display root label for dir_list stubs
+	Recursive     bool   // true for recursive directory listings (tree, find, ls -R, rg --files, fd)
+	Truncated     bool   // true if output was piped through | head or | tail
+	MaxDepth      int    // optional depth limit for dir_list (0 = unlimited for recursive, 1 = flat)
+	TypeFilter    string // optional entry filter for find/fd/rg/tree ("", "f", "d")
+	IncludeHidden bool   // true if dir_list includes hidden dotfiles (find, ls -a, tree -a, fd -H, rg --hidden)
+	LongFormat    bool   // true if dir_list includes rich per-entry metadata (e.g. ls -l, find -ls)
+	Staged        bool   // true for git diff --staged / --cached
 }
 
 // CommandTurn describes a single tool-result occurrence participating in cross-turn
@@ -457,14 +459,14 @@ func buildCommandTarget(kind string, tokens []string, pipeSuffix, cwd string) (C
 func sanitizeCmdDisplay(s string) string {
 	s = strings.TrimSpace(s)
 	var b strings.Builder
-	b.Grow(min(len(s), maxCmdSupersedeDisplayLen))
+	b.Grow(min(len(s), maxCmdSupersedeDisplayLen*3))
 	prevSpace := false
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c == '[' || c == ']' || c == '\n' || c == '\r' || c == '\t' {
-			c = ' '
+	runes := 0
+	for _, r := range s {
+		if r == '[' || r == ']' || r == '\n' || r == '\r' || r == '\t' {
+			r = ' '
 		}
-		if c == ' ' {
+		if r == ' ' {
 			if prevSpace {
 				continue
 			}
@@ -472,12 +474,13 @@ func sanitizeCmdDisplay(s string) string {
 		} else {
 			prevSpace = false
 		}
-		b.WriteByte(c)
-		if b.Len() >= maxCmdSupersedeDisplayLen {
-			return strings.TrimSpace(b.String()) + "..."
+		b.WriteRune(r)
+		runes++
+		if runes > maxCmdSupersedeDisplayLen {
+			break
 		}
 	}
-	return strings.TrimSpace(b.String())
+	return truncateUTF8Runes(strings.TrimSpace(b.String()), maxCmdSupersedeDisplayLen)
 }
 
 func classifyWhitelistedCommandTokens(tokens []string, pipeSuffix, cwd string) (CommandTarget, bool) {
@@ -694,6 +697,68 @@ func classifyWhitelistedCommandTokens(tokens []string, pipeSuffix, cwd string) (
 	return CommandTarget{}, false
 }
 
+func composeGitDirPath(base, next string) string {
+	n := strings.TrimSpace(strings.ReplaceAll(next, `\`, "/"))
+	if n == "" || n == "." {
+		return base
+	}
+	if strings.HasPrefix(n, "/") || base == "" || base == "." {
+		return path.Clean(n)
+	}
+	return path.Clean(base + "/" + n)
+}
+
+func isBenignPlainGitDiffFlag(arg string) bool {
+	switch arg {
+	case "--staged", "--cached", "--no-color", "--color", "--color=always", "--color=never", "--color=auto",
+		"--no-ext-diff", "-p", "--patch", "-u":
+		return true
+	default:
+		return false
+	}
+}
+
+// looksLikePlainDiffFilePath reports whether a positional argument passed to `git diff`
+// without `--` unambiguously looks like a repository file path (rather than a revision,
+// branch, tag, commit SHA, or range). Fail-closed: ambiguous tokens return false.
+func looksLikePlainDiffFilePath(arg string) bool {
+	if arg == "" || strings.Contains(arg, "..") || strings.ContainsAny(arg, "~^:@") {
+		return false
+	}
+	switch arg {
+	case "HEAD", "FETCH_HEAD", "ORIG_HEAD", "MERGE_HEAD", "CHERRY_PICK_HEAD", "main", "master":
+		return false
+	}
+	if strings.HasPrefix(arg, "./") {
+		return len(arg) > 2
+	}
+	low := strings.ToLower(arg)
+	for _, refPfx := range []string{"origin/", "upstream/", "refs/", "heads/", "tags/", "remotes/"} {
+		if strings.HasPrefix(low, refPfx) {
+			return false
+		}
+	}
+	base := path.Base(arg)
+	dot := strings.LastIndexByte(base, '.')
+	if dot <= 0 || dot == len(base)-1 {
+		return false
+	}
+	ext := base[dot+1:]
+	if len(ext) > 8 {
+		return false
+	}
+	hasLetter := false
+	for i := 0; i < len(ext); i++ {
+		c := ext[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			hasLetter = true
+		} else if !(c >= '0' && c <= '9') {
+			return false
+		}
+	}
+	return hasLetter
+}
+
 func classifyGitCommand(tokens []string, pipeSuffix, cwd string) (CommandTarget, bool) {
 	// Walk safe read-only global git flags (`-C <dir>`, `--no-pager`) before subcommand.
 	// Explicitly reject `-c` (arbitrary config can execute external commands/hooks).
@@ -709,7 +774,7 @@ func classifyGitCommand(tokens []string, pipeSuffix, cwd string) (CommandTarget,
 			if i+1 >= len(tokens) {
 				return CommandTarget{}, false
 			}
-			gitDir = tokens[i+1]
+			gitDir = composeGitDirPath(gitDir, tokens[i+1])
 			i += 2
 		case arg == "--no-pager":
 			i++
@@ -727,20 +792,45 @@ func classifyGitCommand(tokens []string, pipeSuffix, cwd string) (CommandTarget,
 		return buildCommandTarget(CmdKindGitStatus, tokens, pipeSuffix, cwd)
 	case "diff":
 		staged := false
-		for _, a := range rest {
+		plainWorkingTree := true
+		ddIdx := -1
+		for idx, a := range rest {
+			if a == "--" {
+				ddIdx = idx
+				break
+			}
 			if a == "--output" || strings.HasPrefix(a, "--output=") || a == "--ext-diff" {
 				return CommandTarget{}, false
 			}
+		}
+		preDD := rest
+		if ddIdx >= 0 {
+			preDD = rest[:ddIdx]
+		}
+		for _, a := range preDD {
 			if a == "--staged" || a == "--cached" {
 				staged = true
+				continue
+			}
+			if strings.HasPrefix(a, "-") {
+				if !isBenignPlainGitDiffFlag(a) {
+					plainWorkingTree = false
+				}
+				continue
+			}
+			// Any positional arg before `--` is a git rev/commit/range -> NOT a plain working-tree diff.
+			if ddIdx >= 0 || !looksLikePlainDiffFilePath(a) {
+				plainWorkingTree = false
 			}
 		}
 		tgt, ok := buildCommandTarget(CmdKindGitDiff, tokens, pipeSuffix, cwd)
 		if !ok {
 			return CommandTarget{}, false
 		}
-		repoRoot, _ := normalizeDirListRoot(gitDir, cwd)
-		tgt.Root = repoRoot
+		if plainWorkingTree {
+			repoRoot, _ := normalizeDirListRoot(gitDir, cwd)
+			tgt.Root = repoRoot
+		}
 		tgt.Truncated = pipeSuffix != ""
 		tgt.Staged = staged
 		return tgt, true
@@ -1157,25 +1247,109 @@ func formatIntWithCommas(n int) string {
 	return b.String()
 }
 
+// findRecognizedXMLTrailerOffset locates the earliest line-aligned byte offset >= minOffset
+// from which text[cut:] consists solely of recognized XML trailer blocks
+// (<system-reminder>...</system-reminder>, <environment_context>...</environment_context>,
+// or [Babel deduplicated identical ...]). Strictly O(N) worst-case time and O(1) allocs.
+func findRecognizedXMLTrailerOffset(text string, minOffset int) (int, bool) {
+	trimmedEnd := len(text)
+	for trimmedEnd > 0 && (text[trimmedEnd-1] == ' ' || text[trimmedEnd-1] == '\t' || text[trimmedEnd-1] == '\r' || text[trimmedEnd-1] == '\n') {
+		trimmedEnd--
+	}
+	if trimmedEnd == 0 || trimmedEnd <= minOffset {
+		return 0, false
+	}
+	// O(1) fast-reject unless the last non-empty line ends with a recognized closing marker.
+	if !strings.HasSuffix(text[:trimmedEnd], "</system-reminder>") &&
+		!strings.HasSuffix(text[:trimmedEnd], "</environment_context>") &&
+		text[trimmedEnd-1] != ']' {
+		return 0, false
+	}
+
+	pos := trimmedEnd
+	bestCut := -1
+	for pos > minOffset {
+		end := pos
+		for end > 0 && (text[end-1] == ' ' || text[end-1] == '\t' || text[end-1] == '\r' || text[end-1] == '\n') {
+			end--
+		}
+		if end <= minOffset {
+			break
+		}
+		var openTag, closeTag string
+		switch {
+		case strings.HasSuffix(text[:end], "</system-reminder>"):
+			openTag = "<system-reminder>"
+			closeTag = "</system-reminder>"
+		case strings.HasSuffix(text[:end], "</environment_context>"):
+			openTag = "<environment_context>"
+			closeTag = "</environment_context>"
+		case text[end-1] == ']':
+			openTag = contextXMLBackrefPrefix
+			closeTag = "]"
+		default:
+			goto done
+		}
+
+		contentEnd := end - len(closeTag)
+		floor := 0
+		if closeTag == "]" {
+			if prev := strings.LastIndexByte(text[:contentEnd], ']'); prev >= 0 {
+				floor = prev + 1
+			}
+		} else if prev := strings.LastIndex(text[:contentEnd], closeTag); prev >= 0 {
+			floor = prev + len(closeTag)
+		}
+
+		foundLineStart := -1
+		searchEnd := contentEnd
+		for searchEnd > floor {
+			idx := strings.LastIndex(text[floor:searchEnd], openTag)
+			if idx < 0 {
+				break
+			}
+			absIdx := floor + idx
+			lineStart := strings.LastIndexByte(text[:absIdx], '\n') + 1
+			onlyWS := true
+			for k := lineStart; k < absIdx; k++ {
+				if text[k] != ' ' && text[k] != '\t' && text[k] != '\r' {
+					onlyWS = false
+					break
+				}
+			}
+			if onlyWS {
+				foundLineStart = lineStart
+				break
+			}
+			searchEnd = absIdx
+		}
+		if foundLineStart < minOffset {
+			break
+		}
+		bestCut = foundLineStart
+		pos = foundLineStart
+	}
+
+done:
+	if bestCut < minOffset {
+		return 0, false
+	}
+	if !isRecognizedXMLTrailer(text[bestCut:]) {
+		return 0, false
+	}
+	return bestCut, true
+}
+
 func splitCmdXMLTrailer(text string) (body, trailer string) {
-	if !strings.Contains(text, "<system-reminder>") &&
-		!strings.Contains(text, "<environment_context>") &&
-		!strings.Contains(text, contextXMLBackrefPrefix) {
+	firstNL := strings.IndexByte(text, '\n')
+	if firstNL < 0 {
 		return text, ""
 	}
-	lines := strings.Split(text, "\n")
-	for cut := len(lines) - 1; cut > 0; cut-- {
-		t := strings.TrimSpace(lines[cut])
-		if strings.HasPrefix(t, "<system-reminder>") ||
-			strings.HasPrefix(t, "<environment_context>") ||
-			strings.HasPrefix(t, contextXMLBackrefPrefix) {
-			cand := strings.Join(lines[cut:], "\n")
-			if isRecognizedXMLTrailer(cand) {
-				return strings.TrimRight(strings.Join(lines[:cut], "\n"), "\r\n"), strings.TrimSpace(cand)
-			}
-		}
+	cut, ok := findRecognizedXMLTrailerOffset(text, firstNL+1)
+	if !ok {
+		return text, ""
 	}
-	return text, ""
+	return strings.TrimRight(text[:cut], "\r\n"), strings.TrimSpace(text[cut:])
 }
 
 func sanitizeAnchorSnippet(s string) string {
@@ -1465,6 +1639,10 @@ func isDirRootAncestorOrSame(ancestor, target string) bool {
 
 func classifyTreeDirList(tokens []string, pipeSuffix, cwd string) (CommandTarget, bool) {
 	maxDepth := 0
+	typeFilter := ""
+	includeHidden := false
+	longFormat := false
+	hasFilter := false
 	var operands []string
 	for i := 1; i < len(tokens); i++ {
 		arg := tokens[i]
@@ -1472,26 +1650,71 @@ func classifyTreeDirList(tokens []string, pipeSuffix, cwd string) (CommandTarget
 			operands = append(operands, tokens[i+1:]...)
 			break
 		}
-		if arg == "-o" || strings.HasPrefix(arg, "-o") || arg == "--output" || strings.HasPrefix(arg, "--output=") {
+		if arg == "--output" || strings.HasPrefix(arg, "--output=") {
 			return CommandTarget{}, false // writes output file
 		}
-		if arg == "-L" {
-			if i+1 >= len(tokens) {
+		if strings.HasPrefix(arg, "--") {
+			switch {
+			case arg == "--all":
+				includeHidden = true
+			case arg == "--du":
+				longFormat = true
+			case arg == "--filelimit" || strings.HasPrefix(arg, "--filelimit=") ||
+				arg == "--fromfile" || strings.HasPrefix(arg, "--fromfile=") ||
+				arg == "--gitignore" || arg == "--prune" || arg == "--matchdirs" ||
+				arg == "--info" || arg == "--ignore-case":
+				hasFilter = true
+				if (arg == "--filelimit" || arg == "--fromfile") && i+1 < len(tokens) {
+					i++
+				}
+			case arg == "--charset" || arg == "--timefmt":
+				if i+1 < len(tokens) {
+					i++
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			// Strictly reject `-o` anywhere in bundled/attached short options (e.g. `tree -ao out.txt`, `tree -oout.txt`).
+			if strings.ContainsRune(arg[1:], 'o') {
 				return CommandTarget{}, false
 			}
-			i++
-			if d, err := strconv.Atoi(tokens[i]); err == nil && d > 0 {
-				maxDepth = d
+			for k := 1; k < len(arg); k++ {
+				ch := arg[k]
+				switch ch {
+				case 'a':
+					includeHidden = true
+				case 'd':
+					typeFilter = "d"
+				case 'p', 's', 'h', 'u', 'g', 'D':
+					longFormat = true
+				case 'L':
+					var val string
+					if k+1 < len(arg) {
+						val = arg[k+1:]
+					} else {
+						if i+1 >= len(tokens) {
+							return CommandTarget{}, false
+						}
+						i++
+						val = tokens[i]
+					}
+					if d, err := strconv.Atoi(val); err == nil && d > 0 {
+						maxDepth = d
+					} else {
+						hasFilter = true
+					}
+					k = len(arg) // consumed rest of short option token
+				case 'I', 'P', 'H':
+					hasFilter = true
+					if k+1 == len(arg) && i+1 < len(tokens) {
+						i++
+					}
+					k = len(arg)
+				case 'J', 'X':
+					hasFilter = true
+				}
 			}
-			continue
-		}
-		if arg == "-I" || arg == "-P" || arg == "--charset" || arg == "--timefmt" || arg == "--filelimit" {
-			if i+1 < len(tokens) {
-				i++
-			}
-			continue
-		}
-		if strings.HasPrefix(arg, "-") {
 			continue
 		}
 		operands = append(operands, arg)
@@ -1502,19 +1725,32 @@ func classifyTreeDirList(tokens []string, pipeSuffix, cwd string) (CommandTarget
 	}
 	tgt.Recursive = true
 	tgt.MaxDepth = maxDepth
+	tgt.TypeFilter = typeFilter
+	tgt.IncludeHidden = includeHidden
+	tgt.LongFormat = longFormat
 	tgt.Truncated = pipeSuffix != ""
-	if len(operands) == 0 {
-		tgt.Root, tgt.RootDisp = normalizeDirListRoot(".", cwd)
-	} else if len(operands) == 1 && !hasShellGlobChar(operands[0]) {
-		tgt.Root, tgt.RootDisp = normalizeDirListRoot(operands[0], cwd)
-	} else {
-		tgt.RootDisp = sanitizeCmdDisplay(strings.Join(operands, " "))
+	if !hasFilter {
+		if len(operands) == 0 {
+			tgt.Root, tgt.RootDisp = normalizeDirListRoot(".", cwd)
+		} else if len(operands) == 1 && !hasShellGlobChar(operands[0]) {
+			tgt.Root, tgt.RootDisp = normalizeDirListRoot(operands[0], cwd)
+		}
+	}
+	if tgt.RootDisp == "" {
+		if len(operands) > 0 {
+			tgt.RootDisp = sanitizeCmdDisplay(strings.Join(operands, " "))
+		} else {
+			tgt.RootDisp = "."
+		}
 	}
 	return tgt, true
 }
 
 func classifyLsDirList(tokens []string, pipeSuffix, cwd string) (CommandTarget, bool) {
 	recursive := false
+	includeHidden := false
+	longFormat := false
+	hasFilter := false
 	var operands []string
 	for i := 1; i < len(tokens); i++ {
 		arg := tokens[i]
@@ -1522,12 +1758,30 @@ func classifyLsDirList(tokens []string, pipeSuffix, cwd string) (CommandTarget, 
 			operands = append(operands, tokens[i+1:]...)
 			break
 		}
-		if arg == "--recursive" {
-			recursive = true
-			continue
-		}
 		if strings.HasPrefix(arg, "--") {
-			if arg == "--block-size" || arg == "--color" || arg == "--format" || arg == "--hide" || arg == "--ignore" || arg == "--indicator-style" || arg == "--quoting-style" || arg == "--sort" || arg == "--time" || arg == "--time-style" {
+			switch {
+			case arg == "--recursive":
+				recursive = true
+			case arg == "--all" || arg == "--almost-all":
+				includeHidden = true
+			case arg == "--format=long" || arg == "--format=verbose":
+				longFormat = true
+			case arg == "--format":
+				if i+1 < len(tokens) {
+					i++
+					if tokens[i] == "long" || tokens[i] == "verbose" {
+						longFormat = true
+					}
+				}
+			case arg == "--directory" || arg == "--ignore-backups" ||
+				arg == "--ignore" || strings.HasPrefix(arg, "--ignore=") ||
+				arg == "--hide" || strings.HasPrefix(arg, "--hide="):
+				hasFilter = true
+				if (arg == "--ignore" || arg == "--hide") && i+1 < len(tokens) {
+					i++
+				}
+			case arg == "--block-size" || arg == "--color" || arg == "--indicator-style" ||
+				arg == "--quoting-style" || arg == "--sort" || arg == "--time" || arg == "--time-style":
 				if i+1 < len(tokens) {
 					i++
 				}
@@ -1535,12 +1789,27 @@ func classifyLsDirList(tokens []string, pipeSuffix, cwd string) (CommandTarget, 
 			continue
 		}
 		if strings.HasPrefix(arg, "-") && len(arg) > 1 {
-			if strings.ContainsRune(arg[1:], 'R') {
-				recursive = true
-			}
-			if arg == "-I" || arg == "-T" || arg == "-w" {
-				if i+1 < len(tokens) {
-					i++
+			for k := 1; k < len(arg); k++ {
+				switch arg[k] {
+				case 'R':
+					recursive = true
+				case 'a', 'A':
+					includeHidden = true
+				case 'l', 'g', 'o', 'n', 's', 'i':
+					longFormat = true
+				case 'd', 'B':
+					hasFilter = true
+				case 'I':
+					hasFilter = true
+					if k+1 == len(arg) && i+1 < len(tokens) {
+						i++
+					}
+					k = len(arg)
+				case 'T', 'w':
+					if k+1 == len(arg) && i+1 < len(tokens) {
+						i++
+					}
+					k = len(arg)
 				}
 			}
 			continue
@@ -1555,13 +1824,22 @@ func classifyLsDirList(tokens []string, pipeSuffix, cwd string) (CommandTarget, 
 	if !recursive {
 		tgt.MaxDepth = 1
 	}
+	tgt.IncludeHidden = includeHidden
+	tgt.LongFormat = longFormat
 	tgt.Truncated = pipeSuffix != ""
-	if len(operands) == 0 {
-		tgt.Root, tgt.RootDisp = normalizeDirListRoot(".", cwd)
-	} else if len(operands) == 1 && !hasShellGlobChar(operands[0]) {
-		tgt.Root, tgt.RootDisp = normalizeDirListRoot(operands[0], cwd)
-	} else {
-		tgt.RootDisp = sanitizeCmdDisplay(strings.Join(operands, " "))
+	if !hasFilter {
+		if len(operands) == 0 {
+			tgt.Root, tgt.RootDisp = normalizeDirListRoot(".", cwd)
+		} else if len(operands) == 1 && !hasShellGlobChar(operands[0]) {
+			tgt.Root, tgt.RootDisp = normalizeDirListRoot(operands[0], cwd)
+		}
+	}
+	if tgt.RootDisp == "" {
+		if len(operands) > 0 {
+			tgt.RootDisp = sanitizeCmdDisplay(strings.Join(operands, " "))
+		} else {
+			tgt.RootDisp = "."
+		}
 	}
 	return tgt, true
 }
@@ -1584,6 +1862,7 @@ func classifyFindDirList(tokens []string, pipeSuffix, cwd string) (CommandTarget
 	}
 	maxDepth := 0
 	typeFilter := ""
+	longFormat := false
 	for ; i < len(tokens); i++ {
 		a := tokens[i]
 		switch a {
@@ -1592,9 +1871,12 @@ func classifyFindDirList(tokens []string, pipeSuffix, cwd string) (CommandTarget
 				return CommandTarget{}, false
 			}
 			i++
-			if d, err := strconv.Atoi(tokens[i]); err == nil && d > 0 {
-				maxDepth = d
+			d, err := strconv.Atoi(tokens[i])
+			if err != nil || d <= 0 {
+				// Never treat maxdepth <= 0 as unlimited; keep exact-key search only.
+				return CommandTarget{}, false
 			}
+			maxDepth = d
 		case "-mindepth":
 			// Non-trivial mindepth slice stays exact-key search.
 			return CommandTarget{}, false
@@ -1604,7 +1886,9 @@ func classifyFindDirList(tokens []string, pipeSuffix, cwd string) (CommandTarget
 			}
 			i++
 			typeFilter = tokens[i]
-		case "-print", "-print0", "-ls", "-xdev", "-mount":
+		case "-ls":
+			longFormat = true
+		case "-print", "-print0", "-xdev", "-mount":
 			// Pure listing display/traversal flags.
 		default:
 			// Filter predicates (-name, -iname, -path, -regex, -size, -mtime, etc.) stay CmdKindSearch!
@@ -1618,6 +1902,8 @@ func classifyFindDirList(tokens []string, pipeSuffix, cwd string) (CommandTarget
 	tgt.Recursive = true
 	tgt.MaxDepth = maxDepth
 	tgt.TypeFilter = typeFilter
+	tgt.IncludeHidden = true
+	tgt.LongFormat = longFormat
 	tgt.Truncated = pipeSuffix != ""
 	if len(roots) == 0 {
 		tgt.Root, tgt.RootDisp = normalizeDirListRoot(".", cwd)
@@ -1632,6 +1918,7 @@ func classifyFindDirList(tokens []string, pipeSuffix, cwd string) (CommandTarget
 func classifyRGFilesDirList(tokens []string, pipeSuffix, cwd string) (CommandTarget, bool) {
 	hasFilesFlag := false
 	hasFilter := false
+	includeHidden := false
 	maxDepth := 0
 	var operands []string
 	for i := 1; i < len(tokens); i++ {
@@ -1643,30 +1930,59 @@ func classifyRGFilesDirList(tokens []string, pipeSuffix, cwd string) (CommandTar
 		switch {
 		case a == "--files":
 			hasFilesFlag = true
+		case a == "--hidden":
+			includeHidden = true
 		case a == "--max-depth":
-			if i+1 < len(tokens) {
+			if i+1 >= len(tokens) {
+				hasFilter = true
+			} else {
 				i++
 				if d, err := strconv.Atoi(tokens[i]); err == nil && d > 0 {
 					maxDepth = d
+				} else {
+					hasFilter = true
 				}
 			}
 		case strings.HasPrefix(a, "--max-depth="):
 			if d, err := strconv.Atoi(strings.TrimPrefix(a, "--max-depth=")); err == nil && d > 0 {
 				maxDepth = d
+			} else {
+				hasFilter = true
 			}
 		case a == "-g" || a == "--glob" || strings.HasPrefix(a, "--glob=") ||
 			a == "--iglob" || strings.HasPrefix(a, "--iglob=") ||
 			a == "-t" || a == "--type" || strings.HasPrefix(a, "--type=") ||
-			a == "-T" || a == "--type-not" || strings.HasPrefix(a, "--type-not="):
+			a == "-T" || a == "--type-not" || strings.HasPrefix(a, "--type-not=") ||
+			a == "--ignore-file" || strings.HasPrefix(a, "--ignore-file=") ||
+			a == "--max-filesize" || strings.HasPrefix(a, "--max-filesize="):
 			hasFilter = true
 			if !strings.Contains(a, "=") && i+1 < len(tokens) {
 				i++
 			}
-		case strings.HasPrefix(a, "-"):
-			if a == "--sort" || a == "--sortr" || a == "--color" || a == "--ignore-file" {
+		case strings.HasPrefix(a, "--"):
+			if a == "--sort" || a == "--sortr" || a == "--color" {
 				if i+1 < len(tokens) {
 					i++
 				}
+			}
+		case strings.HasPrefix(a, "-") && len(a) > 1:
+			uCount := 0
+			for k := 1; k < len(a); k++ {
+				switch a[k] {
+				case '.':
+					includeHidden = true
+				case 'u':
+					uCount++
+				case 'g', 't', 'T':
+					hasFilter = true
+					if k+1 == len(a) && i+1 < len(tokens) {
+						i++
+					}
+					k = len(a)
+				}
+			}
+			if uCount >= 2 {
+				includeHidden = true
 			}
 		default:
 			operands = append(operands, a)
@@ -1681,6 +1997,8 @@ func classifyRGFilesDirList(tokens []string, pipeSuffix, cwd string) (CommandTar
 	}
 	tgt.Recursive = true
 	tgt.MaxDepth = maxDepth
+	tgt.TypeFilter = "f"
+	tgt.IncludeHidden = includeHidden
 	tgt.Truncated = pipeSuffix != ""
 	if !hasFilter {
 		if len(operands) == 0 {
@@ -1701,9 +2019,18 @@ func classifyRGFilesDirList(tokens []string, pipeSuffix, cwd string) (CommandTar
 
 func validateReadOnlyFDFlags(args []string) bool {
 	for _, a := range args {
-		if a == "-x" || a == "--exec" || strings.HasPrefix(a, "--exec=") ||
-			a == "-X" || a == "--exec-batch" || strings.HasPrefix(a, "--exec-batch=") {
+		if a == "--" {
+			break
+		}
+		if a == "--exec" || strings.HasPrefix(a, "--exec=") ||
+			a == "--exec-batch" || strings.HasPrefix(a, "--exec-batch=") {
 			return false
+		}
+		// Inspect every char in short/bundled options so `fd -Hx rm {}` and `fd -xrm` are strictly rejected.
+		if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && len(a) > 1 {
+			if strings.ContainsAny(a[1:], "xX") {
+				return false
+			}
 		}
 	}
 	return true
@@ -1715,6 +2042,8 @@ func classifyFDCommand(tokens []string, pipeSuffix, cwd string) (CommandTarget, 
 	}
 	maxDepth := 0
 	typeFilter := ""
+	includeHidden := false
+	longFormat := false
 	hasExtOrFilter := false
 	var operands []string
 	for i := 1; i < len(tokens); i++ {
@@ -1723,48 +2052,142 @@ func classifyFDCommand(tokens []string, pipeSuffix, cwd string) (CommandTarget, 
 			operands = append(operands, tokens[i+1:]...)
 			break
 		}
-		switch {
-		case a == "-d" || a == "--max-depth":
-			if i+1 >= len(tokens) {
-				return CommandTarget{}, false
-			}
-			i++
-			if d, err := strconv.Atoi(tokens[i]); err == nil && d > 0 {
-				maxDepth = d
-			}
-		case strings.HasPrefix(a, "--max-depth="):
-			if d, err := strconv.Atoi(strings.TrimPrefix(a, "--max-depth=")); err == nil && d > 0 {
-				maxDepth = d
-			}
-		case a == "-t" || a == "--type":
-			if i+1 >= len(tokens) {
-				return CommandTarget{}, false
-			}
-			i++
-			v := tokens[i]
-			if v == "f" || v == "file" {
-				typeFilter = "f"
-			} else if v == "d" || v == "directory" {
-				typeFilter = "d"
-			} else {
-				hasExtOrFilter = true
-			}
-		case a == "-e" || a == "--extension" || strings.HasPrefix(a, "--extension=") ||
-			a == "-E" || a == "--exclude" || strings.HasPrefix(a, "--exclude=") ||
-			a == "-S" || a == "--size" || strings.HasPrefix(a, "--size="):
-			hasExtOrFilter = true
-			if !strings.Contains(a, "=") && i+1 < len(tokens) {
+		if strings.HasPrefix(a, "--") {
+			switch {
+			case a == "--hidden" || a == "--unrestricted":
+				includeHidden = true
+			case a == "--list-details":
+				longFormat = true
+			case a == "--max-depth":
+				if i+1 >= len(tokens) {
+					return CommandTarget{}, false
+				}
 				i++
-			}
-		case strings.HasPrefix(a, "-"):
-			if a == "--color" || a == "--base-directory" || a == "--search-path" {
+				if d, err := strconv.Atoi(tokens[i]); err == nil && d > 0 {
+					maxDepth = d
+				} else {
+					hasExtOrFilter = true
+				}
+			case strings.HasPrefix(a, "--max-depth="):
+				if d, err := strconv.Atoi(strings.TrimPrefix(a, "--max-depth=")); err == nil && d > 0 {
+					maxDepth = d
+				} else {
+					hasExtOrFilter = true
+				}
+			case a == "--type" || strings.HasPrefix(a, "--type="):
+				var v string
+				if strings.HasPrefix(a, "--type=") {
+					v = strings.TrimPrefix(a, "--type=")
+				} else {
+					if i+1 >= len(tokens) {
+						return CommandTarget{}, false
+					}
+					i++
+					v = tokens[i]
+				}
+				if v == "f" || v == "file" {
+					if typeFilter != "" && typeFilter != "f" {
+						hasExtOrFilter = true
+					}
+					typeFilter = "f"
+				} else if v == "d" || v == "directory" {
+					if typeFilter != "" && typeFilter != "d" {
+						hasExtOrFilter = true
+					}
+					typeFilter = "d"
+				} else {
+					hasExtOrFilter = true
+				}
+			case a == "--base-directory" || strings.HasPrefix(a, "--base-directory=") ||
+				a == "--search-path" || strings.HasPrefix(a, "--search-path=") ||
+				a == "--extension" || strings.HasPrefix(a, "--extension=") ||
+				a == "--exclude" || strings.HasPrefix(a, "--exclude=") ||
+				a == "--size" || strings.HasPrefix(a, "--size=") ||
+				a == "--min-depth" || strings.HasPrefix(a, "--min-depth=") ||
+				a == "--exact-depth" || strings.HasPrefix(a, "--exact-depth=") ||
+				a == "--changed-within" || strings.HasPrefix(a, "--changed-within=") ||
+				a == "--changed-before" || strings.HasPrefix(a, "--changed-before=") ||
+				a == "--owner" || strings.HasPrefix(a, "--owner=") ||
+				a == "--max-results" || strings.HasPrefix(a, "--max-results=") ||
+				a == "--prune" || a == "--glob" || a == "--fixed-strings" || a == "--full-path":
+				hasExtOrFilter = true
+				if !strings.Contains(a, "=") && a != "--prune" && a != "--glob" && a != "--fixed-strings" && a != "--full-path" && i+1 < len(tokens) {
+					i++
+				}
+			case a == "--color" || a == "--threads":
 				if i+1 < len(tokens) {
 					i++
 				}
 			}
-		default:
-			operands = append(operands, a)
+			continue
 		}
+		if strings.HasPrefix(a, "-") && len(a) > 1 {
+			for k := 1; k < len(a); k++ {
+				switch a[k] {
+				case 'H', 'u':
+					includeHidden = true
+				case 'l':
+					longFormat = true
+				case 'd':
+					var val string
+					if k+1 < len(a) {
+						val = a[k+1:]
+					} else {
+						if i+1 >= len(tokens) {
+							return CommandTarget{}, false
+						}
+						i++
+						val = tokens[i]
+					}
+					if d, err := strconv.Atoi(val); err == nil && d > 0 {
+						maxDepth = d
+					} else {
+						hasExtOrFilter = true
+					}
+					k = len(a)
+				case 't':
+					var v string
+					if k+1 < len(a) {
+						v = a[k+1:]
+					} else {
+						if i+1 >= len(tokens) {
+							return CommandTarget{}, false
+						}
+						i++
+						v = tokens[i]
+					}
+					if v == "f" || v == "file" {
+						if typeFilter != "" && typeFilter != "f" {
+							hasExtOrFilter = true
+						}
+						typeFilter = "f"
+					} else if v == "d" || v == "directory" {
+						if typeFilter != "" && typeFilter != "d" {
+							hasExtOrFilter = true
+						}
+						typeFilter = "d"
+					} else {
+						hasExtOrFilter = true
+					}
+					k = len(a)
+				case 'e', 'E', 'S', 'o':
+					hasExtOrFilter = true
+					if k+1 == len(a) && i+1 < len(tokens) {
+						i++
+					}
+					k = len(a)
+				case 'c', 'j':
+					if k+1 == len(a) && i+1 < len(tokens) {
+						i++
+					}
+					k = len(a)
+				case 'p', 'g', 'F', '1', 'q':
+					hasExtOrFilter = true
+				}
+			}
+			continue
+		}
+		operands = append(operands, a)
 	}
 
 	// `fd` (no args), `fd .`, `fd . <dir>`, or `fd "" <dir>` is a directory tree listing!
@@ -1793,6 +2216,8 @@ func classifyFDCommand(tokens []string, pipeSuffix, cwd string) (CommandTarget, 
 	tgt.Recursive = true
 	tgt.MaxDepth = maxDepth
 	tgt.TypeFilter = typeFilter
+	tgt.IncludeHidden = includeHidden
+	tgt.LongFormat = longFormat
 	tgt.Truncated = pipeSuffix != ""
 	if !hasExtOrFilter && !hasShellGlobChar(rawRoot) {
 		tgt.Root, tgt.RootDisp = normalizeDirListRoot(rawRoot, cwd)
@@ -1836,6 +2261,10 @@ func ParseDedicatedDirListTarget(toolName string, args map[string]any) (CommandT
 	if !recursive {
 		maxDepth = 1
 	}
+	hasExplicitDepth := false
+	includeHidden := false
+	longFormat := false
+	hasFilter := false
 
 	keys := make([]string, 0, len(args))
 	for k := range args {
@@ -1855,6 +2284,9 @@ func ParseDedicatedDirListTarget(toolName string, args map[string]any) (CommandT
 		case "path", "directory", "dir", "directory_path", "directorypath", "root", "target_directory", "absolutepath", "folder":
 			if valStr != "" {
 				rawPath = valStr
+				if hasShellGlobChar(rawPath) {
+					hasFilter = true
+				}
 			}
 		case "cwd", "workdir", "working_directory":
 			if valStr != "" {
@@ -1863,18 +2295,42 @@ func ParseDedicatedDirListTarget(toolName string, args map[string]any) (CommandT
 		case "recursive":
 			if b, ok := raw.(bool); ok {
 				recursive = b
-				if recursive {
-					maxDepth = 0
-				} else {
-					maxDepth = 1
+				if !hasExplicitDepth {
+					if recursive {
+						maxDepth = 0
+					} else {
+						maxDepth = 1
+					}
 				}
+			} else if valStr != "" {
+				hasFilter = true
 			}
 		case "max_depth", "maxdepth", "depth":
 			if iv, err := strconv.Atoi(valStr); err == nil && iv > 0 {
 				maxDepth = iv
+				hasExplicitDepth = true
 				if iv > 1 {
 					recursive = true
 				}
+			} else if valStr != "" {
+				hasFilter = true
+			}
+		case "include_hidden", "show_hidden", "hidden", "all", "dot", "dotfiles":
+			if b, ok := raw.(bool); ok {
+				includeHidden = b
+			} else if valStr != "" {
+				hasFilter = true
+			}
+		case "long", "long_format", "details", "with_metadata":
+			if b, ok := raw.(bool); ok {
+				longFormat = b
+			} else if valStr != "" {
+				hasFilter = true
+			}
+		default:
+			// Any unrecognized filter/pagination/pattern argument restricts to exact-key matching.
+			if valStr != "" {
+				hasFilter = true
 			}
 		}
 		if valStr != "" {
@@ -1887,14 +2343,20 @@ func ParseDedicatedDirListTarget(toolName string, args map[string]any) (CommandT
 	if len(parts) > 0 {
 		key = key + "\x00" + strings.Join(parts, "\x00")
 	}
+	overlapRoot := root
+	if hasFilter {
+		overlapRoot = ""
+	}
 	return CommandTarget{
-		Kind:      CmdKindDirList,
-		Key:       key,
-		RawCmd:    sanitizeCmdDisplay(normTool + " " + disp),
-		Root:      root,
-		RootDisp:  disp,
-		Recursive: recursive,
-		MaxDepth:  maxDepth,
+		Kind:          CmdKindDirList,
+		Key:           key,
+		RawCmd:        sanitizeCmdDisplay(normTool + " " + disp),
+		Root:          overlapRoot,
+		RootDisp:      disp,
+		Recursive:     recursive,
+		MaxDepth:      maxDepth,
+		IncludeHidden: includeHidden,
+		LongFormat:    longFormat,
 	}, true
 }
 
@@ -1923,6 +2385,7 @@ func ParseDedicatedGitDiffTarget(toolName string, args map[string]any) (CommandT
 	}
 	repoPath := ""
 	staged := false
+	plainWorkingTree := true
 	keys := make([]string, 0, len(args))
 	for k := range args {
 		keys = append(keys, k)
@@ -1942,15 +2405,27 @@ func ParseDedicatedGitDiffTarget(toolName string, args map[string]any) (CommandT
 				repoPath = valStr
 			}
 		case "staged", "cached":
-			if b, ok := raw.(bool); ok && b {
-				staged = true
+			if b, ok := raw.(bool); ok {
+				staged = b
+			} else if valStr != "" {
+				plainWorkingTree = false
+			}
+		case "path", "paths", "file", "files", "file_path", "filepath":
+			// Path-scoped working-tree/staged diff remains eligible for plain partial hunk folding.
+		default:
+			// Rev/range/commit/base/head/ref/context args MUST NOT overlap plain working-tree diffs.
+			if valStr != "" {
+				plainWorkingTree = false
 			}
 		}
 		if valStr != "" {
 			parts = append(parts, lk+"="+valStr)
 		}
 	}
-	root, _ := normalizeDirListRoot(repoPath, "")
+	root := ""
+	if plainWorkingTree {
+		root, _ = normalizeDirListRoot(repoPath, "")
+	}
 	key := "git diff"
 	if len(parts) > 0 {
 		key = normTool + ":" + strings.Join(parts, "\x00")
@@ -1980,6 +2455,12 @@ func canDirListSupersede(older, newer CommandTarget) bool {
 		return false
 	}
 	if newer.TypeFilter != "" && newer.TypeFilter != older.TypeFilter {
+		return false
+	}
+	if older.IncludeHidden && !newer.IncludeHidden {
+		return false
+	}
+	if older.LongFormat && !newer.LongFormat {
 		return false
 	}
 	if newer.Root == older.Root {
@@ -2313,8 +2794,8 @@ func resolveCommandSupersedeIndices(turns []CommandTurn, indices []int, skip, pr
 			continue
 		}
 
-		// 2) Overlapping `git diff` per-file hunk folding (preserving non-overlapping files verbatim!).
-		if turn.Target.Kind == CmdKindGitDiff {
+		// 2) Overlapping `git diff` per-file hunk folding (plain working-tree/staged diffs only, preserving non-overlapping files verbatim!).
+		if turn.Target.Kind == CmdKindGitDiff && turn.Target.Root != "" {
 			scope := gitDiffScopeKey(turn.Target)
 			foldedPartial := false
 			if canMutate {

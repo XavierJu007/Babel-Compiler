@@ -194,6 +194,58 @@ func TestFoldLongBuildOrTestLogRejectsCodeJSONDiffShortAndPreservesXMLTrailer(t 
 	}
 }
 
+func TestFoldLongBuildOrTestLogRedTeamExceptionsAndZeroBoundary(t *testing.T) {
+	var b strings.Builder
+	for i := 1; i <= 10; i++ {
+		fmt.Fprintf(&b, "[INFO] runner init step %02d ok\n", i)
+	}
+	addSpam := func(tag string) {
+		for i := 1; i <= 14; i++ {
+			fmt.Fprintf(&b, "[INFO] %s shard_%02d passed (0 errors, 0 warnings)\n", tag, i)
+		}
+	}
+	anchors := []string{
+		"TypeError: cannot read properties of null",
+		"ValueError: invalid literal for int() with base 10",
+		"RuntimeError: event loop is closed",
+		"SyntaxError: unexpected token in config",
+		"java.lang.NullPointerException: missing session header",
+		"java.io.IOException: broken pipe on socket",
+		"syscall open failed with ENOENT on /etc/missing.conf",
+		"EACCES while opening credential cache",
+		"connect upstream ECONNREFUSED 127.0.0.1:9090",
+		"upstream request ETIMEDOUT after 30s",
+		"open /var/run/secret.key: permission denied",
+		"subprocess returned non-zero exit status 2",
+		"SECURITY: untrusted certificate chain encountered",
+		"TODO: rotate expired HMAC signing key",
+		"FIXME: handle partial frame read",
+		"pod-0: ERROR: readiness probe timed out",
+		"worker-0 FAIL: heartbeat missed threshold",
+		"v1.0 ERROR: schema checksum mismatch",
+		"step 0: FAIL: artifact verification rejected",
+	}
+	for idx, anchor := range anchors {
+		addSpam(fmt.Sprintf("phase_%02d", idx))
+		b.WriteString(anchor + "\n")
+	}
+	addSpam("final")
+	b.WriteString("Build finished.\n")
+
+	folded, changed, linesFolded := FoldLongBuildOrTestLog(b.String())
+	if !changed || linesFolded < 50 {
+		t.Fatalf("expected long log folded: changed=%v linesFolded=%d\n%s", changed, linesFolded, folded)
+	}
+	for _, want := range anchors {
+		if !strings.Contains(folded, want) {
+			t.Fatalf("P1-1 REGRESSION: dropped critical diagnostic anchor %q:\n%s", want, folded)
+		}
+	}
+	if strings.Contains(folded, "phase_03 shard_07 passed") {
+		t.Fatalf("expected 0-error passing spam still folded cleanly:\n%s", folded)
+	}
+}
+
 func BenchmarkLogFoldLongBuildOrTest(b *testing.B) {
 	raw := makeLargeCILogFixture(120, 120) // ~540 lines
 	b.ResetTimer()
