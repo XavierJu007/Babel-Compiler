@@ -35,6 +35,9 @@ var (
 	proxyValidationCachePersist   bool
 	proxyAutoRepairLiterals       bool
 	proxyCompressToolDescriptions bool
+	proxySlimToolDescriptions     bool
+	proxyAdaptiveBudgetTokens     int
+	proxyBypassPrefixCacheGuard   bool
 	proxyToolResultDistill        = "off"
 	proxyEnableCodeBlockDedup     = true
 	proxyMinRunes                 = 35
@@ -306,6 +309,27 @@ func configureProxySpeedDefaults() {
 		proxyCompressToolDescriptions = false
 		recordSrc("compress_tool_descriptions", "", false)
 	}
+	if raw, ok := os.LookupEnv(envProxySlimToolDescriptions); ok {
+		proxySlimToolDescriptions = parseProxyBool(raw, false)
+		recordSrc("slim_tool_descriptions", envProxySlimToolDescriptions, true)
+	} else {
+		proxySlimToolDescriptions = false
+		recordSrc("slim_tool_descriptions", "", false)
+	}
+	if raw, ok := os.LookupEnv(envProxyAdaptiveBudgetTokens); ok {
+		proxyAdaptiveBudgetTokens = parseAdaptiveBudgetTokensEnv(raw)
+		recordSrc("adaptive_budget_tokens", envProxyAdaptiveBudgetTokens, true)
+	} else {
+		proxyAdaptiveBudgetTokens = 0
+		recordSrc("adaptive_budget_tokens", "", false)
+	}
+	if raw, ok := os.LookupEnv(envProxyBypassPrefixCacheGuard); ok {
+		proxyBypassPrefixCacheGuard = parseProxyBool(raw, false)
+		recordSrc("bypass_prefix_cache_guard", envProxyBypassPrefixCacheGuard, true)
+	} else {
+		proxyBypassPrefixCacheGuard = false
+		recordSrc("bypass_prefix_cache_guard", "", false)
+	}
 	if raw, ok := os.LookupEnv("BABEL_PROXY_TOOL_RESULT_DISTILL"); ok {
 		if mode, err := normalizeToolResultDistillMode(raw); err == nil {
 			proxyToolResultDistill = mode
@@ -361,6 +385,9 @@ type proxyPolicySnapshot struct {
 	CompressToolResults      bool
 	AutoRepairLiterals       bool
 	CompressToolDescriptions bool
+	SlimToolDescriptions     bool
+	AdaptiveBudgetTokens     int
+	BypassPrefixCacheGuard   bool
 	ToolResultDistill        string
 	EnableCodeBlockDedup     bool
 	AsyncWarmup              bool
@@ -445,6 +472,9 @@ func snapshotProxyPolicyLocked() proxyPolicySnapshot {
 		CompressToolResults:      proxyCompressToolResults,
 		AutoRepairLiterals:       proxyAutoRepairLiterals,
 		CompressToolDescriptions: proxyCompressToolDescriptions,
+		SlimToolDescriptions:     proxySlimToolDescriptions,
+		AdaptiveBudgetTokens:     proxyAdaptiveBudgetTokens,
+		BypassPrefixCacheGuard:   proxyBypassPrefixCacheGuard,
 		ToolResultDistill:        distillMode,
 		EnableCodeBlockDedup:     cdEnabled,
 		AsyncWarmup:              proxyAsyncWarmup,
@@ -473,6 +503,9 @@ type proxyPolicyPatch struct {
 	CompressToolResults      *bool
 	AutoRepairLiterals       *bool
 	CompressToolDescriptions *bool
+	SlimToolDescriptions     *bool
+	AdaptiveBudgetTokens     *int
+	BypassPrefixCacheGuard   *bool
 	ToolResultDistill        *string
 	EnableCodeBlockDedup     *bool
 	AsyncWarmup              *bool
@@ -534,6 +567,11 @@ func validateProxyPolicyPatch(patch proxyPolicyPatch) (validatedProxyPolicyPatch
 	}
 	if patch.ToolResultKeepRecent != nil && (*patch.ToolResultKeepRecent < 0 || *patch.ToolResultKeepRecent > 20) {
 		return v, fmt.Errorf("历史工具输出保留轮次须在 0 至 20 之间")
+	}
+	if patch.AdaptiveBudgetTokens != nil {
+		if err := validateAdaptiveBudgetTokens(*patch.AdaptiveBudgetTokens); err != nil {
+			return v, err
+		}
 	}
 	if patch.DefaultDomains != nil {
 		var err error
@@ -618,6 +656,18 @@ func applyValidatedPatchLocked(v validatedProxyPolicyPatch, source string) (mode
 		proxyCompressToolDescriptions = *patch.CompressToolDescriptions
 		markSrc("compress_tool_descriptions")
 	}
+	if patch.SlimToolDescriptions != nil {
+		proxySlimToolDescriptions = *patch.SlimToolDescriptions
+		markSrc("slim_tool_descriptions")
+	}
+	if patch.AdaptiveBudgetTokens != nil {
+		proxyAdaptiveBudgetTokens = *patch.AdaptiveBudgetTokens
+		markSrc("adaptive_budget_tokens")
+	}
+	if patch.BypassPrefixCacheGuard != nil {
+		proxyBypassPrefixCacheGuard = *patch.BypassPrefixCacheGuard
+		markSrc("bypass_prefix_cache_guard")
+	}
 	if patch.ToolResultDistill != nil {
 		proxyToolResultDistill = v.parsedDistill
 		markSrc("tool_result_distill")
@@ -655,12 +705,15 @@ func applyValidatedPatchLocked(v validatedProxyPolicyPatch, source string) (mode
 
 func effectivePolicyDigest(snap proxyPolicySnapshot) string {
 	canon := fmt.Sprintf(
-		"sc=%t|cd=%t|ct=%t|ar=%t|td=%t|distill=%s|cbd=%t|aw=%t|snp=%t|lf=%t|cb=%s|wh=%d|mr=%d|dom=%s|kr=%d",
+		"sc=%t|cd=%t|ct=%t|ar=%t|td=%t|st=%t|ab=%d|bg=%t|distill=%s|cbd=%t|aw=%t|snp=%t|lf=%t|cb=%s|wh=%d|mr=%d|dom=%s|kr=%d",
 		snap.SkipCacheControl,
 		snap.CompressDeveloper,
 		snap.CompressToolResults,
 		snap.AutoRepairLiterals,
 		snap.CompressToolDescriptions,
+		snap.SlimToolDescriptions,
+		snap.AdaptiveBudgetTokens,
+		snap.BypassPrefixCacheGuard,
 		snap.ToolResultDistill,
 		snap.EnableCodeBlockDedup,
 		snap.AsyncWarmup,
@@ -710,7 +763,18 @@ func resetPresetManagedFieldsLocked(onlyPresetSourced bool) {
 	resetBool("compress_tool_results", "BABEL_PROXY_COMPRESS_TOOL_RESULTS", true, &proxyCompressToolResults)
 	resetBool("auto_repair_literals", "BABEL_PROXY_AUTO_REPAIR_LITERALS", false, &proxyAutoRepairLiterals)
 	resetBool("compress_tool_descriptions", "BABEL_PROXY_COMPRESS_TOOL_DESCRIPTIONS", false, &proxyCompressToolDescriptions)
+	resetBool("slim_tool_descriptions", envProxySlimToolDescriptions, false, &proxySlimToolDescriptions)
+	resetBool("bypass_prefix_cache_guard", envProxyBypassPrefixCacheGuard, false, &proxyBypassPrefixCacheGuard)
 	resetBool("enable_code_block_dedup", envProxyEnableCodeBlockDedup, true, &proxyEnableCodeBlockDedup)
+	if shouldReset("adaptive_budget_tokens") {
+		if raw, ok := os.LookupEnv(envProxyAdaptiveBudgetTokens); ok {
+			proxyAdaptiveBudgetTokens = parseAdaptiveBudgetTokensEnv(raw)
+			proxyPolicyOverrideSources["adaptive_budget_tokens"] = "env:" + envProxyAdaptiveBudgetTokens
+		} else {
+			proxyAdaptiveBudgetTokens = 0
+			proxyPolicyOverrideSources["adaptive_budget_tokens"] = "default"
+		}
+	}
 	if shouldReset("tool_result_distill") {
 		if raw, ok := os.LookupEnv("BABEL_PROXY_TOOL_RESULT_DISTILL"); ok {
 			if mode, err := normalizeToolResultDistillMode(raw); err == nil {
@@ -860,6 +924,9 @@ func proxySpeedSummaryFromSnapshot(snap proxyPolicySnapshot) map[string]any {
 		"compress_tool_results":      snap.CompressToolResults,
 		"auto_repair_literals":       snap.AutoRepairLiterals,
 		"compress_tool_descriptions": snap.CompressToolDescriptions,
+		"slim_tool_descriptions":     snap.SlimToolDescriptions,
+		"adaptive_budget_tokens":     snap.AdaptiveBudgetTokens,
+		"bypass_prefix_cache_guard":  snap.BypassPrefixCacheGuard,
 		"tool_result_distill":        snap.ToolResultDistill,
 		"enable_code_block_dedup":    snap.EnableCodeBlockDedup,
 		"warmup_user_min_hits":       snap.WarmupUserMinHits,

@@ -65,6 +65,9 @@ func supportedStrategyPresets() []StrategyPresetSpec {
 				"skip_cache_control":         true,
 				"compress_tool_results":      true,
 				"compress_tool_descriptions": false,
+				"slim_tool_descriptions":     false,
+				"adaptive_budget_tokens":     0,
+				"bypass_prefix_cache_guard":  false,
 				"tool_result_distill":        "off",
 				"enable_code_block_dedup":    true,
 			},
@@ -80,6 +83,9 @@ func supportedStrategyPresets() []StrategyPresetSpec {
 				"compress_tool_results":      true,
 				"auto_repair_literals":       true,
 				"compress_tool_descriptions": false,
+				"slim_tool_descriptions":     true,
+				"adaptive_budget_tokens":     defaultAdaptiveBudgetTokens,
+				"bypass_prefix_cache_guard":  false,
 				"tool_result_distill":        "epoch",
 				"enable_code_block_dedup":    true,
 				"compile_budget":             "250ms",
@@ -97,6 +103,9 @@ func supportedStrategyPresets() []StrategyPresetSpec {
 				"compress_tool_results":      true,
 				"auto_repair_literals":       true,
 				"compress_tool_descriptions": false,
+				"slim_tool_descriptions":     true,
+				"adaptive_budget_tokens":     defaultAdaptiveBudgetTokens,
+				"bypass_prefix_cache_guard":  false,
 				"tool_result_distill":        "epoch",
 				"enable_code_block_dedup":    true,
 				"compile_budget":             "5s",
@@ -117,6 +126,7 @@ func buildStrategyPresetPatch(preset string) (proxyPolicyPatch, bool, error) {
 		return proxyPolicyPatch{}, false, err
 	}
 	boolPtr := func(v bool) *bool { return &v }
+	intPtr := func(v int) *int { return &v }
 	strPtr := func(v string) *string { return &v }
 	switch norm {
 	case StrategyPresetLocalOnly:
@@ -126,6 +136,9 @@ func buildStrategyPresetPatch(preset string) (proxyPolicyPatch, bool, error) {
 			SkipCacheControl:         boolPtr(true),
 			CompressToolResults:      boolPtr(true),
 			CompressToolDescriptions: boolPtr(false),
+			SlimToolDescriptions:     boolPtr(false),
+			AdaptiveBudgetTokens:     intPtr(0),
+			BypassPrefixCacheGuard:   boolPtr(false),
 			ToolResultDistill:        strPtr("off"),
 			EnableCodeBlockDedup:     boolPtr(true),
 		}, true, nil
@@ -137,6 +150,9 @@ func buildStrategyPresetPatch(preset string) (proxyPolicyPatch, bool, error) {
 			CompressToolResults:      boolPtr(true),
 			AutoRepairLiterals:       boolPtr(true),
 			CompressToolDescriptions: boolPtr(false),
+			SlimToolDescriptions:     boolPtr(true),
+			AdaptiveBudgetTokens:     intPtr(defaultAdaptiveBudgetTokens),
+			BypassPrefixCacheGuard:   boolPtr(false),
 			ToolResultDistill:        strPtr("epoch"),
 			EnableCodeBlockDedup:     boolPtr(true),
 			CompileBudget:            strPtr("250ms"),
@@ -149,6 +165,9 @@ func buildStrategyPresetPatch(preset string) (proxyPolicyPatch, bool, error) {
 			CompressToolResults:      boolPtr(true),
 			AutoRepairLiterals:       boolPtr(true),
 			CompressToolDescriptions: boolPtr(false),
+			SlimToolDescriptions:     boolPtr(true),
+			AdaptiveBudgetTokens:     intPtr(defaultAdaptiveBudgetTokens),
+			BypassPrefixCacheGuard:   boolPtr(false),
 			ToolResultDistill:        strPtr("epoch"),
 			EnableCodeBlockDedup:     boolPtr(true),
 			CompileBudget:            strPtr("5s"),
@@ -195,6 +214,15 @@ func resolveStrategyPresetPatchWithPrecedence(preset string) (norm string, valid
 	}
 	if envOrCLI("compress_tool_descriptions", "BABEL_PROXY_COMPRESS_TOOL_DESCRIPTIONS") {
 		patch.CompressToolDescriptions = nil
+	}
+	if envOrCLI("slim_tool_descriptions", envProxySlimToolDescriptions) {
+		patch.SlimToolDescriptions = nil
+	}
+	if envOrCLI("adaptive_budget_tokens", envProxyAdaptiveBudgetTokens) {
+		patch.AdaptiveBudgetTokens = nil
+	}
+	if envOrCLI("bypass_prefix_cache_guard", envProxyBypassPrefixCacheGuard) {
+		patch.BypassPrefixCacheGuard = nil
 	}
 	if envOrCLI("tool_result_distill", "BABEL_PROXY_TOOL_RESULT_DISTILL") {
 		patch.ToolResultDistill = nil
@@ -270,6 +298,9 @@ var presetManagedPolicyFields = []string{
 	"compress_tool_results",
 	"auto_repair_literals",
 	"compress_tool_descriptions",
+	"slim_tool_descriptions",
+	"adaptive_budget_tokens",
+	"bypass_prefix_cache_guard",
 	"tool_result_distill",
 	"enable_code_block_dedup",
 	"compile_budget",
