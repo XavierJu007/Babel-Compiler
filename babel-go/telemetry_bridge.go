@@ -334,7 +334,7 @@ func recordRequestBlockReasonWithTokens(ctx context.Context, role, strategy stri
 	if savedTokens < 0 {
 		savedTokens = 0
 	}
-	if origTokens > 0 && savedTokens > origTokens {
+	if savedTokens > origTokens {
 		savedTokens = origTokens
 	}
 	role, _ = redactSecretText(role)

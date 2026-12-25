@@ -84,9 +84,14 @@ function StaticCompressionLattice({
         ? '#38bdf8'
         : '#38d9f5';
 
-  const losslessWeight = Math.max(0, Math.min(1, fastPathTotal / Math.max(1, adoptedTotal)));
+  const safeFast = Number.isFinite(fastPathTotal) ? Math.max(0, fastPathTotal) : 0;
+  const safeAdopted = Number.isFinite(adoptedTotal) ? Math.max(0, adoptedTotal) : 0;
+  const losslessWeight = Math.max(0, Math.min(1, safeFast / Math.max(1, safeAdopted)));
   const ratio = Math.max(0, Math.min(85, Number.isFinite(compressionRatioPct) ? compressionRatioPct : 0));
-  const retained = origTokens > 0 ? Math.max(0.15, Math.min(1, sentTokens / origTokens)) : 1 - ratio / 100;
+  const retained =
+    Number.isFinite(origTokens) && origTokens > 0 && Number.isFinite(sentTokens)
+      ? Math.max(0.15, Math.min(1, sentTokens / origTokens))
+      : 1 - ratio / 100;
   const rightNodeCount = Math.max(3, Math.min(9, Math.round(9 * retained)));
   const losslessEdgeCount = Math.round(rightNodeCount * losslessWeight);
 

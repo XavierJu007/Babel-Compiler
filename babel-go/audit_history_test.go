@@ -1606,3 +1606,104 @@ func TestRecordCompileAuditHistoryFailedZeroesSavedTokens(t *testing.T) {
 		t.Fatalf("summary saved_tokens=%d, want 60 (failed compiles must contribute 0)", got)
 	}
 }
+
+func TestAuditHistoryQueryMatchesClientNameAndUpstreamModel(t *testing.T) {
+	isolateAuditHistoryState(t)
+
+	recordProxyAuditHistory(ProxyLog{
+		ID:            "px-q-anthropic",
+		Protocol:      "anthropic",
+		Role:          "system",
+		Decision:      "adopted",
+		ClientName:    "Claude Code",
+		UpstreamModel: "claude-sonnet-4",
+		Original:      "Summarize repository invariants without changing public behavior.",
+		Compiled:      "Summarize repo invariants; keep public behavior.",
+	})
+	recordProxyAuditHistory(ProxyLog{
+		ID:            "px-q-codex",
+		Protocol:      "openai",
+		Role:          "user",
+		Decision:      "local_fast",
+		ClientName:    "Codex CLI",
+		UpstreamModel: "gpt-5.2-codex",
+		Original:      "Inspect compiler pipeline metrics and latency breakdown.",
+		Compiled:      "Inspect compiler metrics and latency.",
+	})
+	recordProxyAuditHistory(ProxyLog{
+		ID:            "px-q-cjk-client",
+		Protocol:      "gemini",
+		Role:          "user",
+		Decision:      "kept_original",
+		ClientName:    "内部客户端-Alpha",
+		UpstreamModel: "gemini-2.5-pro",
+		Original:      "Run read-only diagnostics on the local gateway.",
+		Compiled:      "Run read-only diagnostics on the local gateway.",
+	})
+
+	handler, err := newServerHandler("127.0.0.1:18080")
+	if err != nil {
+		t.Fatalf("newServerHandler: %v", err)
+	}
+
+	cases := []struct {
+		name    string
+		query   string
+		wantIDs []string
+	}{
+		{
+			name:    "upstream_model_exact",
+			query:   "claude-sonnet-4",
+			wantIDs: []string{"px-q-anthropic"},
+		},
+		{
+			name:    "upstream_model_case_insensitive",
+			query:   "CLAUDE-SONNET-4",
+			wantIDs: []string{"px-q-anthropic"},
+		},
+		{
+			name:    "client_name_codex",
+			query:   "codex",
+			wantIDs: []string{"px-q-codex"},
+		},
+		{
+			name:    "client_name_claude_code",
+			query:   "Claude Code",
+			wantIDs: []string{"px-q-anthropic"},
+		},
+		{
+			name:    "client_name_non_ascii",
+			query:   "内部客户端-alpha",
+			wantIDs: []string{"px-q-cjk-client"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18080/api/history", nil)
+			q := req.URL.Query()
+			q.Set("q", tc.query)
+			req.URL.RawQuery = q.Encode()
+
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET /api/history?q=%q status=%d body=%s", tc.query, rec.Code, rec.Body.String())
+			}
+			var resp struct {
+				Entries []AuditHistoryEntry `json:"entries"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("decode response: %v", err)
+			}
+			if len(resp.Entries) != len(tc.wantIDs) {
+				t.Fatalf("q=%q returned %d entries (%+v), want %v", tc.query, len(resp.Entries), resp.Entries, tc.wantIDs)
+			}
+			for i, wantID := range tc.wantIDs {
+				if resp.Entries[i].ID != wantID {
+					t.Fatalf("q=%q entry[%d].ID=%q, want %q", tc.query, i, resp.Entries[i].ID, wantID)
+				}
+			}
+		})
+	}
+}

@@ -288,12 +288,16 @@ func TestW55ProxyEndToEndStageOffsetsAndBlockReasonTokens(t *testing.T) {
 	tctx := withRequestUsageTracker(context.Background(), tr)
 	recordRequestBlockReasonWithTokens(tctx, "user", "local_fast", telemetry.ReasonAdoptedLocal, "ok", "local_guards", -5, -1)
 	recordRequestBlockReasonWithTokens(tctx, "user", "local_fast", telemetry.ReasonAdoptedLocal, "ok", "local_guards", 100, 250)
+	recordRequestBlockReasonWithTokens(tctx, "user", "local_fast", telemetry.ReasonAdoptedLocal, "ok", "local_guards", 0, 42)
 	snap := tr.snapshotObservations()
 	if snap.blockReasons[0].OrigTokens != 0 || snap.blockReasons[0].SavedTokens != 0 {
 		t.Fatalf("expected negative token counts clamped to 0, got %+v", snap.blockReasons[0])
 	}
 	if snap.blockReasons[1].OrigTokens != 100 || snap.blockReasons[1].SavedTokens != 100 {
 		t.Fatalf("expected saved_tokens > orig_tokens clamped to orig_tokens, got %+v", snap.blockReasons[1])
+	}
+	if snap.blockReasons[2].OrigTokens != 0 || snap.blockReasons[2].SavedTokens != 0 {
+		t.Fatalf("expected saved_tokens > 0 with orig_tokens == 0 clamped to 0, got %+v", snap.blockReasons[2])
 	}
 	_ = liveEntry
 }

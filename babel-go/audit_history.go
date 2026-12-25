@@ -1246,6 +1246,8 @@ func (f *auditHistoryQueryFilter) matches(item *AuditHistoryEntry) bool {
 			!containsASCIIFold(item.Protocol, f.queryLower) &&
 			!containsASCIIFold(item.Strategy, f.queryLower) &&
 			!containsASCIIFold(item.Dialect, f.queryLower) &&
+			!containsASCIIFold(item.ClientName, f.queryLower) &&
+			!containsASCIIFold(item.UpstreamModel, f.queryLower) &&
 			!containsASCIIFold(item.Original, f.queryLower) &&
 			!(compDifferent && containsASCIIFold(item.Compiled, f.queryLower)) {
 			if f.queryASCII ||
@@ -1255,6 +1257,8 @@ func (f *auditHistoryQueryFilter) matches(item *AuditHistoryEntry) bool {
 					!strings.Contains(strings.ToLower(item.Protocol), f.queryLower) &&
 					!strings.Contains(strings.ToLower(item.Strategy), f.queryLower) &&
 					!strings.Contains(strings.ToLower(item.Dialect), f.queryLower) &&
+					!strings.Contains(strings.ToLower(item.ClientName), f.queryLower) &&
+					!strings.Contains(strings.ToLower(item.UpstreamModel), f.queryLower) &&
 					!strings.Contains(strings.ToLower(item.Original), f.queryLower) &&
 					!(compDifferent && strings.Contains(strings.ToLower(item.Compiled), f.queryLower))) {
 				return false

@@ -10,7 +10,7 @@ export function formatBytes(bytes?: number): string {
 
 export function neutralizeCSVFormula(value: string): string {
   if (!value) return '';
-  if (/^[=+\-@\t\r]/.test(value)) {
+  if (/^[\t\r\n]|^\s*[=+\-@]/.test(value)) {
     return `'${value}`;
   }
   return value;

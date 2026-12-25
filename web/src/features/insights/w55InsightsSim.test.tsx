@@ -10,6 +10,7 @@ import type {
   SavingsSeries,
 } from '../../api/types';
 import { ToastProvider } from '../../components/ui/ToastProvider';
+import { buildAuditCSV, neutralizeCSVFormula } from '../../components/history/exportUtils';
 import { DraftsProvider, useDrafts } from '../../runtime/DraftsContext';
 import CompilerPage, { COMPILER_OPEN_COMPARE_STORAGE_KEY } from '../compiler/CompilerPage';
 import HistoryPage from '../history/HistoryPage';
@@ -394,6 +395,47 @@ describe('Wave 55: Insights Ledger Export, Breakdown Drill-Down & Compiler Compa
       expect(parsed.ledger.breakdowns.by_client).toHaveLength(1);
       expect(parsed.ledger.breakdowns.by_protocol_role).toHaveLength(2);
       expect(parsed.savings.series.points).toHaveLength(1);
+    });
+
+    it('neutralizes leading whitespace and newline formula triggers across History and Insights CSV exports', () => {
+      expect(neutralizeCSVFormula('  =SUM(A1)')).toBe("'  =SUM(A1)");
+      expect(neutralizeCSVFormula('\n=CMD()')).toBe("'\n=CMD()");
+      expect(neutralizeCSVFormula('\r+1')).toBe("'\r+1");
+      expect(neutralizeCSVFormula('  -2')).toBe("'  -2");
+      expect(neutralizeCSVFormula(' \t@HYPERLINK("x")')).toBe('\' \t@HYPERLINK("x")');
+      expect(neutralizeCSVFormula('  plain text')).toBe('  plain text');
+
+      const series = makeRichSeries();
+      series.why_not_compressed = [
+        { code: '  =SUM(A1)', label: '\n=CMD()', count: 1, share_pct: 100, orig_tokens: 100 },
+      ];
+      const insightsCSV = buildInsightsLedgerCSV({
+        range: '24h',
+        series,
+        netSavings: series.net_savings!,
+        proxyActual: series.proxy_actual!,
+        compilerWorkbench: series.compiler_workbench!,
+        dryRunPotential: series.dry_run_potential!,
+        coverage: series.coverage!,
+      });
+      expect(insightsCSV).toContain("why_not_compressed,'  =SUM(A1),\"'\n=CMD()\"");
+
+      const historyCSV = buildAuditCSV([
+        {
+          id: 'aud-csv-ws-1',
+          created_at: '2026-12-24T00:00:00Z',
+          unix_ts: 1700000000,
+          timestamp: '2026-12-24 00:00:00',
+          source: 'proxy',
+          protocol: 'openai',
+          role: 'user',
+          decision: 'adopted',
+          reason: '  =SUM(A1)',
+          original: '\n=CMD()',
+          compiled: 'ok',
+        },
+      ]);
+      expect(historyCSV).toContain(",'  =SUM(A1),\"'\n=CMD()\",ok");
     });
 
     it('disables ledger export buttons while loading and triggers CSV/JSON blob downloads once loaded', async () => {
