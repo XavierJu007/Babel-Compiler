@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"compress/flate"
 	"compress/gzip"
@@ -9,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
@@ -87,7 +87,7 @@ func buildTranslatedCandidateURL(r *http.Request, targetProto, model string, isS
 			action = ":streamGenerateContent"
 			rawQuery = "alt=sse"
 		}
-		effPath := "/v1beta/models/" + url.PathEscape(cleanModel) + action
+		effPath := "/v1beta/models/" + cleanModel + action
 		return buildGeminiProxyURL(base, effPath, rawQuery)
 	default:
 		return "", fmt.Errorf("不支持的跨协议目标: %s", targetProto)
@@ -204,6 +204,10 @@ func prepareCrossProtocolRequestHeaders(dst, src http.Header, incomingReq *http.
 	dst.Del("Anthropic-Beta")
 	dst.Del("Anthropic-Dangerous-Direct-Browser-Access")
 	dst.Del("X-Goog-Api-Client")
+	dst.Del("X-Goog-User-Project")
+	dst.Del("OpenAI-Organization")
+	dst.Del("OpenAI-Project")
+	dst.Del("OpenAI-Beta")
 
 	dst.Set("Content-Type", "application/json")
 	// Always request uncompressed identity responses so Babel can decode and translate cleanly.
@@ -240,6 +244,10 @@ func proxyUpstreamUsageFromCanonical(u protocol.CanonicalUsage) proxyUpstreamUsa
 	}
 }
 
+func isZlibHeader(cmf, flg byte) bool {
+	return cmf&0x0f == 8 && (cmf>>4) <= 7 && (flg&0x20) == 0 && (int(cmf)*256+int(flg))%31 == 0
+}
+
 func decompressReaderForTranslation(r io.Reader, contentEncoding string) (io.Reader, func(), error) {
 	switch strings.ToLower(strings.TrimSpace(contentEncoding)) {
 	case "", "identity":
@@ -251,17 +259,19 @@ func decompressReaderForTranslation(r io.Reader, contentEncoding string) (io.Rea
 		}
 		return gr, func() { _ = gr.Close() }, nil
 	case "deflate":
-		raw, err := io.ReadAll(io.LimitReader(r, maxTranslatedResponseBytes+1))
-		if err != nil {
-			return nil, func() {}, err
+		br := bufio.NewReader(r)
+		hdr, peekErr := br.Peek(2)
+		if peekErr != nil && !errors.Is(peekErr, io.EOF) {
+			return nil, func() {}, peekErr
 		}
-		if len(raw) > maxTranslatedResponseBytes {
-			return nil, func() {}, fmt.Errorf("上游响应正文超过 %d 字节上限", maxTranslatedResponseBytes)
-		}
-		if zr, zErr := zlib.NewReader(bytes.NewReader(raw)); zErr == nil {
+		if len(hdr) == 2 && isZlibHeader(hdr[0], hdr[1]) {
+			zr, zErr := zlib.NewReader(br)
+			if zErr != nil {
+				return nil, func() {}, zErr
+			}
 			return zr, func() { _ = zr.Close() }, nil
 		}
-		fr := flate.NewReader(bytes.NewReader(raw))
+		fr := flate.NewReader(br)
 		return fr, func() { _ = fr.Close() }, nil
 	default:
 		return nil, func() {}, fmt.Errorf("不支持的上游 Content-Encoding: %s", contentEncoding)
@@ -427,7 +437,7 @@ func handleTranslatedProxyResponse(
 			perfMetrics.sseForwardDelayUS.Record(time.Since(chunkStart).Microseconds())
 			if feedErr != nil {
 				failMidStream("upstream_error", "跨协议 SSE 流转换错误："+feedErr.Error(), true)
-				return
+				panic(http.ErrAbortHandler)
 			}
 		}
 		if readErr != nil {
@@ -443,20 +453,29 @@ func handleTranslatedProxyResponse(
 		}
 	}
 
-	if tail, flushErr := translator.Flush(); flushErr == nil && len(tail) > 0 {
+	tail, flushErr := translator.Flush()
+	if len(tail) > 0 {
 		if writeErr := pw.WriteAndFlush(tail); writeErr != nil {
 			failMidStream("canceled", "客户端提前断开，流式响应未完成", false)
 			return
 		}
+	}
+	if flushErr != nil {
+		failMidStream("upstream_error", "跨协议 SSE 流转换错误："+flushErr.Error(), true)
+		panic(http.ErrAbortHandler)
 	}
 
 	if translator.HasError() {
 		failMidStream("upstream_error", "上游 SSE 流内返回错误帧，未计入有效节省", true)
 		return
 	}
-	if translator.SawEvents() && !translator.IsComplete() {
+	if !translator.IsComplete() {
+		if r.Context().Err() != nil {
+			failMidStream("canceled", "客户端提前断开，流式响应未完成", false)
+			return
+		}
 		failMidStream("upstream_error", "上游 SSE 流未收到协议结束标记即提前结束，未计入有效节省", true)
-		return
+		panic(http.ErrAbortHandler)
 	}
 
 	realUsage := proxyUpstreamUsageFromCanonical(translator.Usage())

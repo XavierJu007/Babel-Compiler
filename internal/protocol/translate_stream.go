@@ -8,6 +8,11 @@ import (
 	"time"
 )
 
+const (
+	maxStreamBufferBytes  = 4 * 1024 * 1024 // 4 MiB hard cap on line, pending, and cumulative content buffers
+	maxStreamTrackedTools = 256             // max distinct tracked tool indices per stream
+)
+
 type streamEventKind int
 
 const (
@@ -57,9 +62,10 @@ type StreamTranslator struct {
 	created  int64
 
 	// Line / SSE framing buffers
-	lineBuf      []byte
-	currentEvent string
-	pendingData  []byte
+	lineBuf       []byte
+	currentEvent  string
+	pendingData   []byte
+	bufferedBytes int
 
 	// Upstream parser state
 	sawEvents       bool
@@ -86,9 +92,13 @@ type StreamTranslator struct {
 	anthBlockType  string // "thinking" | "text" | "tool_use"
 	anthActiveTool int
 	anthNextBlock  int
+	anthToolQueue  []int
+	anthTools      map[int]*streamToolState
 
 	// OpenAI emitter state
-	openAISentRole bool
+	openAISentRole    bool
+	openAIToolOrder   []int
+	openAIToolHasArgs map[int]bool
 
 	// Gemini emitter state (buffers incremental tool args into full functionCall objects)
 	geminiToolOrder []int
@@ -96,12 +106,12 @@ type StreamTranslator struct {
 
 	// Responses emitter state
 	respNextOutIdx  int
-	respActiveKind  string // "" | "reasoning" | "message" | "function_call"
+	respActiveKind  string // "" | "reasoning" | "message"
 	respActiveIdx   int
 	respActiveItem  string
 	respActiveText  strings.Builder
 	respActiveThink strings.Builder
-	respActiveTool  int
+	respToolOrder   []int
 	respTools       map[int]*streamToolState
 	respOutputItems []any
 }
@@ -124,14 +134,16 @@ func NewStreamTranslator(srcProto, dstProto, model string) (*StreamTranslator, e
 	}
 	now := time.Now()
 	return &StreamTranslator{
-		srcProto:        src,
-		dstProto:        dst,
-		model:           strings.TrimSpace(model),
-		created:         now.Unix(),
-		openAIToolsSeen: make(map[int]*streamToolState),
-		anthBlockToTool: make(map[int]int),
-		geminiTools:     make(map[int]*streamToolState),
-		respTools:       make(map[int]*streamToolState),
+		srcProto:          src,
+		dstProto:          dst,
+		model:             strings.TrimSpace(model),
+		created:           now.Unix(),
+		openAIToolsSeen:   make(map[int]*streamToolState),
+		anthBlockToTool:   make(map[int]int),
+		anthTools:         make(map[int]*streamToolState),
+		openAIToolHasArgs: make(map[int]bool),
+		geminiTools:       make(map[int]*streamToolState),
+		respTools:         make(map[int]*streamToolState),
 	}, nil
 }
 
@@ -173,6 +185,47 @@ func (t *StreamTranslator) IsComplete() bool {
 	return t.sawTerminal
 }
 
+func (t *StreamTranslator) failLimit(msg string) error {
+	t.hasError = true
+	t.errMessage = msg
+	return fmt.Errorf("%s", msg)
+}
+
+func (t *StreamTranslator) reserveBufferBytes(n int) error {
+	if n <= 0 {
+		return nil
+	}
+	if n > maxStreamBufferBytes-t.bufferedBytes {
+		return t.failLimit(fmt.Sprintf("stream content buffer exceeded %d bytes limit", maxStreamBufferBytes))
+	}
+	t.bufferedBytes += n
+	return nil
+}
+
+func validJSONPayload(raw []byte, allowTrailingComma bool) ([]byte, bool) {
+	if json.Valid(raw) {
+		return raw, true
+	}
+	if allowTrailingComma {
+		cand := bytes.TrimSpace(raw)
+		if len(cand) > 0 && cand[len(cand)-1] == ',' {
+			cand = cand[:len(cand)-1]
+			if json.Valid(cand) {
+				return cand, true
+			}
+		}
+	}
+	return nil, false
+}
+
+func (t *StreamTranslator) resetPendingData() {
+	if cap(t.pendingData) > 64*1024 {
+		t.pendingData = nil
+	} else {
+		t.pendingData = t.pendingData[:0]
+	}
+}
+
 // Feed consumes an arbitrary chunk of upstream SSE/NDJSON bytes (safe across split
 // lines or multi-byte UTF-8 boundaries) and returns all emitted downstream SSE bytes.
 func (t *StreamTranslator) Feed(chunk []byte) ([]byte, error) {
@@ -180,14 +233,29 @@ func (t *StreamTranslator) Feed(chunk []byte) ([]byte, error) {
 		return nil, nil
 	}
 	var out bytes.Buffer
-	t.lineBuf = append(t.lineBuf, chunk...)
-	for {
-		nl := bytes.IndexByte(t.lineBuf, '\n')
+	for len(chunk) > 0 {
+		nl := bytes.IndexByte(chunk, '\n')
 		if nl < 0 {
+			if len(t.lineBuf)+len(chunk) > maxStreamBufferBytes {
+				t.lineBuf = nil
+				return out.Bytes(), t.failLimit(fmt.Sprintf("stream line buffer exceeded %d bytes limit", maxStreamBufferBytes))
+			}
+			t.lineBuf = append(t.lineBuf, chunk...)
 			break
 		}
-		line := string(t.lineBuf[:nl])
-		t.lineBuf = t.lineBuf[nl+1:]
+		if len(t.lineBuf)+nl > maxStreamBufferBytes {
+			t.lineBuf = nil
+			return out.Bytes(), t.failLimit(fmt.Sprintf("stream line buffer exceeded %d bytes limit", maxStreamBufferBytes))
+		}
+		var line string
+		if len(t.lineBuf) > 0 {
+			t.lineBuf = append(t.lineBuf, chunk[:nl]...)
+			line = string(t.lineBuf)
+			t.lineBuf = t.lineBuf[:0]
+		} else {
+			line = string(chunk[:nl])
+		}
+		chunk = chunk[nl+1:]
 		emitted, err := t.FeedLine(line)
 		if len(emitted) > 0 {
 			out.Write(emitted)
@@ -196,8 +264,14 @@ func (t *StreamTranslator) Feed(chunk []byte) ([]byte, error) {
 			return out.Bytes(), err
 		}
 	}
-	if len(t.lineBuf) == 0 && cap(t.lineBuf) > 64*1024 {
-		t.lineBuf = nil
+	if len(t.lineBuf) == 0 {
+		if cap(t.lineBuf) > 64*1024 {
+			t.lineBuf = nil
+		}
+	} else if cap(t.lineBuf) > 64*1024 && len(t.lineBuf)*4 < cap(t.lineBuf) {
+		compacted := make([]byte, len(t.lineBuf))
+		copy(compacted, t.lineBuf)
+		t.lineBuf = compacted
 	}
 	return out.Bytes(), nil
 }
@@ -208,22 +282,26 @@ func (t *StreamTranslator) FeedLine(rawLine string) ([]byte, error) {
 	if t == nil {
 		return nil, nil
 	}
+	if len(rawLine) > maxStreamBufferBytes {
+		return nil, t.failLimit(fmt.Sprintf("stream line buffer exceeded %d bytes limit", maxStreamBufferBytes))
+	}
 	line := strings.TrimRight(rawLine, "\r\n")
 	trimmed := strings.TrimSpace(line)
 
 	// Blank line ends an SSE event block.
 	if trimmed == "" {
-		var out []byte
 		if len(t.pendingData) > 0 {
 			payload := append([]byte(nil), t.pendingData...)
 			evName := t.currentEvent
-			t.pendingData = t.pendingData[:0]
+			t.resetPendingData()
 			t.currentEvent = ""
-			out = t.dispatchPayload(evName, payload)
-		} else {
-			t.currentEvent = ""
+			if cand, ok := validJSONPayload(payload, true); ok {
+				payload = cand
+			}
+			return t.dispatchPayload(evName, payload)
 		}
-		return out, nil
+		t.currentEvent = ""
+		return nil, nil
 	}
 
 	// SSE comment or framing-only fields.
@@ -231,7 +309,7 @@ func (t *StreamTranslator) FeedLine(rawLine string) ([]byte, error) {
 		return nil, nil
 	}
 	// JSON array framing characters occasionally produced by Gemini streaming without ?alt=sse.
-	if trimmed == "[" || trimmed == "]" || trimmed == "," {
+	if len(t.pendingData) == 0 && (trimmed == "[" || trimmed == "]" || trimmed == ",") {
 		return nil, nil
 	}
 
@@ -241,40 +319,54 @@ func (t *StreamTranslator) FeedLine(rawLine string) ([]byte, error) {
 	}
 
 	var dataPart []byte
+	fromSSEData := false
 	if strings.HasPrefix(trimmed, "data:") {
+		fromSSEData = true
 		dataPart = bytes.TrimSpace([]byte(trimmed[len("data:"):]))
-	} else if strings.HasPrefix(trimmed, "{") || (len(t.pendingData) > 0) {
-		// NDJSON line or continuation
-		clean := strings.TrimSuffix(trimmed, ",")
-		dataPart = []byte(clean)
+	} else if strings.HasPrefix(trimmed, "{") || len(t.pendingData) > 0 {
+		// NDJSON / multi-line JSON array element: keep verbatim so internal JSON commas are preserved.
+		dataPart = []byte(trimmed)
 	} else {
 		return nil, nil
 	}
 
 	if len(t.pendingData) == 0 {
-		if bytes.Equal(dataPart, []byte("[DONE]")) || json.Valid(dataPart) {
+		if bytes.Equal(dataPart, []byte("[DONE]")) {
 			evName := t.currentEvent
 			t.currentEvent = ""
-			return t.dispatchPayload(evName, dataPart), nil
+			return t.dispatchPayload(evName, dataPart)
+		}
+		if validPayload, ok := validJSONPayload(dataPart, !fromSSEData); ok {
+			evName := t.currentEvent
+			t.currentEvent = ""
+			return t.dispatchPayload(evName, validPayload)
+		}
+		if len(dataPart) > maxStreamBufferBytes {
+			return nil, t.failLimit(fmt.Sprintf("stream pending data exceeded %d bytes limit", maxStreamBufferBytes))
 		}
 		t.pendingData = append(t.pendingData[:0], dataPart...)
 		return nil, nil
 	}
 
+	if len(t.pendingData)+1+len(dataPart) > maxStreamBufferBytes {
+		t.pendingData = nil
+		return nil, t.failLimit(fmt.Sprintf("stream pending data exceeded %d bytes limit", maxStreamBufferBytes))
+	}
 	t.pendingData = append(t.pendingData, '\n')
 	t.pendingData = append(t.pendingData, dataPart...)
-	if json.Valid(t.pendingData) {
-		payload := append([]byte(nil), t.pendingData...)
+	if validPayload, ok := validJSONPayload(t.pendingData, !fromSSEData); ok {
+		payload := append([]byte(nil), validPayload...)
 		evName := t.currentEvent
-		t.pendingData = t.pendingData[:0]
+		t.resetPendingData()
 		t.currentEvent = ""
-		return t.dispatchPayload(evName, payload), nil
+		return t.dispatchPayload(evName, payload)
 	}
 	return nil, nil
 }
 
 // Flush drains any remaining buffered line/event and emits terminal downstream SSE
-// events if the stream has not yet been finalized. Safe to call multiple times.
+// events ONLY if the upstream stream reached a genuine protocol terminal marker.
+// Safe to call multiple times.
 func (t *StreamTranslator) Flush() ([]byte, error) {
 	if t == nil {
 		return nil, nil
@@ -283,8 +375,12 @@ func (t *StreamTranslator) Flush() ([]byte, error) {
 	if len(t.lineBuf) > 0 {
 		rem := string(t.lineBuf)
 		t.lineBuf = nil
-		if b, _ := t.FeedLine(rem); len(b) > 0 {
+		b, err := t.FeedLine(rem)
+		if len(b) > 0 {
 			out.Write(b)
+		}
+		if err != nil {
+			return out.Bytes(), err
 		}
 	}
 	if len(t.pendingData) > 0 {
@@ -292,14 +388,25 @@ func (t *StreamTranslator) Flush() ([]byte, error) {
 		evName := t.currentEvent
 		t.pendingData = nil
 		t.currentEvent = ""
-		if b := t.dispatchPayload(evName, payload); len(b) > 0 {
+		if cand, ok := validJSONPayload(payload, true); ok {
+			payload = cand
+		}
+		b, err := t.dispatchPayload(evName, payload)
+		if len(b) > 0 {
 			out.Write(b)
 		}
+		if err != nil {
+			return out.Bytes(), err
+		}
 	}
-	if !t.finished && !t.hasError && (t.sawEvents || t.started) {
+	if !t.finished && !t.hasError && t.sawTerminal {
 		stop := t.effectiveStopReason()
-		if b := t.emitEvents([]streamEvent{{Kind: streamEventFinish, StopReason: stop}}); len(b) > 0 {
+		b, err := t.emitEvents([]streamEvent{{Kind: streamEventFinish, StopReason: stop}})
+		if len(b) > 0 {
 			out.Write(b)
+		}
+		if err != nil {
+			return out.Bytes(), err
 		}
 	}
 	return out.Bytes(), nil
@@ -318,43 +425,49 @@ func (t *StreamTranslator) effectiveStopReason() string {
 	return "end_turn"
 }
 
-func (t *StreamTranslator) dispatchPayload(evName string, data []byte) []byte {
+func (t *StreamTranslator) dispatchPayload(evName string, data []byte) ([]byte, error) {
 	t.sawEvents = true
-	var events []streamEvent
+	var (
+		events []streamEvent
+		err    error
+	)
 	switch t.srcProto {
 	case KindOpenAI:
-		events = t.parseOpenAIEvent(evName, data)
+		events, err = t.parseOpenAIEvent(evName, data)
 	case KindAnthropic:
-		events = t.parseAnthropicEvent(evName, data)
+		events, err = t.parseAnthropicEvent(evName, data)
 	case KindGemini:
-		events = t.parseGeminiEvent(evName, data)
+		events, err = t.parseGeminiEvent(evName, data)
+	}
+	if err != nil {
+		return nil, err
 	}
 	if len(events) == 0 {
-		return nil
+		return nil, nil
 	}
 	return t.emitEvents(events)
 }
 
 // ==================== Upstream Stream Parsers ====================
 
-func (t *StreamTranslator) parseOpenAIEvent(evName string, data []byte) []streamEvent {
+func (t *StreamTranslator) parseOpenAIEvent(evName string, data []byte) ([]streamEvent, error) {
 	if strings.EqualFold(evName, "error") {
 		t.hasError = true
 		t.errMessage = ExtractErrorMessage(KindOpenAI, data)
-		return []streamEvent{{Kind: streamEventError, ErrorMsg: t.errMessage}}
+		return []streamEvent{{Kind: streamEventError, ErrorMsg: t.errMessage}}, nil
 	}
 	if bytes.Equal(bytes.TrimSpace(data), []byte("[DONE]")) {
 		t.sawTerminal = true
-		return []streamEvent{{Kind: streamEventFinish, StopReason: t.effectiveStopReason()}}
+		return []streamEvent{{Kind: streamEventFinish, StopReason: t.effectiveStopReason()}}, nil
 	}
 	obj, err := decodeJSONObjectWithNumbers(data)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	if obj["error"] != nil {
 		t.hasError = true
 		t.errMessage = ExtractErrorMessage(KindOpenAI, data)
-		return []streamEvent{{Kind: streamEventError, ErrorMsg: t.errMessage}}
+		return []streamEvent{{Kind: streamEventError, ErrorMsg: t.errMessage}}, nil
 	}
 	if id := strings.TrimSpace(asString(obj["id"])); id != "" && t.respID == "" {
 		t.respID = id
@@ -417,6 +530,9 @@ func (t *StreamTranslator) parseOpenAIEvent(evName string, data []byte) []stream
 
 						st, exists := t.openAIToolsSeen[idx]
 						if !exists {
+							if len(t.openAIToolsSeen) >= maxStreamTrackedTools {
+								return nil, t.failLimit(fmt.Sprintf("stream tracked tool count exceeded %d limit", maxStreamTrackedTools))
+							}
 							t.sawToolCall = true
 							t.sawContentData = true
 							if id == "" {
@@ -459,18 +575,18 @@ func (t *StreamTranslator) parseOpenAIEvent(evName string, data []byte) []stream
 			}
 		}
 	}
-	return events
+	return events, nil
 }
 
-func (t *StreamTranslator) parseAnthropicEvent(evName string, data []byte) []streamEvent {
+func (t *StreamTranslator) parseAnthropicEvent(evName string, data []byte) ([]streamEvent, error) {
 	obj, err := decodeJSONObjectWithNumbers(data)
 	if err != nil {
 		if strings.EqualFold(evName, "error") {
 			t.hasError = true
 			t.errMessage = string(bytes.TrimSpace(data))
-			return []streamEvent{{Kind: streamEventError, ErrorMsg: t.errMessage}}
+			return []streamEvent{{Kind: streamEventError, ErrorMsg: t.errMessage}}, nil
 		}
-		return nil
+		return nil, nil
 	}
 	evType := strings.ToLower(strings.TrimSpace(asString(obj["type"])))
 	if evType == "" {
@@ -481,9 +597,9 @@ func (t *StreamTranslator) parseAnthropicEvent(evName string, data []byte) []str
 	case "error":
 		t.hasError = true
 		t.errMessage = ExtractErrorMessage(KindAnthropic, data)
-		return []streamEvent{{Kind: streamEventError, ErrorMsg: t.errMessage}}
+		return []streamEvent{{Kind: streamEventError, ErrorMsg: t.errMessage}}, nil
 	case "ping":
-		return nil
+		return nil, nil
 	case "message_start":
 		if msg, ok := obj["message"].(map[string]any); ok {
 			if id := strings.TrimSpace(asString(msg["id"])); id != "" && t.respID == "" {
@@ -509,19 +625,22 @@ func (t *StreamTranslator) parseAnthropicEvent(evName string, data []byte) []str
 				t.usage = normalizeCanonicalUsage(t.usage)
 				t.sawUsage = true
 				u := t.usage
-				return []streamEvent{{Kind: streamEventUsage, Usage: &u}}
+				return []streamEvent{{Kind: streamEventUsage, Usage: &u}}, nil
 			}
 		}
-		return nil
+		return nil, nil
 	case "content_block_start":
 		idx, _ := asInt(obj["index"])
 		cb, ok := obj["content_block"].(map[string]any)
 		if !ok {
-			return nil
+			return nil, nil
 		}
 		cbType := strings.ToLower(strings.TrimSpace(asString(cb["type"])))
 		switch cbType {
 		case "tool_use":
+			if _, exists := t.anthBlockToTool[idx]; !exists && (len(t.anthBlockToTool) >= maxStreamTrackedTools || t.nextToolIdx >= maxStreamTrackedTools) {
+				return nil, t.failLimit(fmt.Sprintf("stream tracked tool count exceeded %d limit", maxStreamTrackedTools))
+			}
 			toolIdx := t.nextToolIdx
 			t.nextToolIdx++
 			t.anthBlockToTool[idx] = toolIdx
@@ -537,35 +656,35 @@ func (t *StreamTranslator) parseAnthropicEvent(evName string, data []byte) []str
 				ToolIndex: toolIdx,
 				ToolID:    id,
 				ToolName:  name,
-			}}
+			}}, nil
 		case "text":
 			if txt := asString(cb["text"]); txt != "" {
 				t.sawContentData = true
-				return []streamEvent{{Kind: streamEventTextDelta, Text: txt}}
+				return []streamEvent{{Kind: streamEventTextDelta, Text: txt}}, nil
 			}
 		case "thinking":
 			if th := asString(cb["thinking"]); th != "" {
 				t.sawContentData = true
-				return []streamEvent{{Kind: streamEventThinkingDelta, Thinking: th}}
+				return []streamEvent{{Kind: streamEventThinkingDelta, Thinking: th}}, nil
 			}
 		}
-		return nil
+		return nil, nil
 	case "content_block_delta":
 		idx, _ := asInt(obj["index"])
 		delta, ok := obj["delta"].(map[string]any)
 		if !ok {
-			return nil
+			return nil, nil
 		}
 		switch strings.ToLower(strings.TrimSpace(asString(delta["type"]))) {
 		case "text_delta":
 			if txt := asString(delta["text"]); txt != "" {
 				t.sawContentData = true
-				return []streamEvent{{Kind: streamEventTextDelta, Text: txt}}
+				return []streamEvent{{Kind: streamEventTextDelta, Text: txt}}, nil
 			}
 		case "thinking_delta":
 			if th := asString(delta["thinking"]); th != "" {
 				t.sawContentData = true
-				return []streamEvent{{Kind: streamEventThinkingDelta, Thinking: th}}
+				return []streamEvent{{Kind: streamEventThinkingDelta, Thinking: th}}, nil
 			}
 		case "input_json_delta":
 			if partial := asString(delta["partial_json"]); partial != "" {
@@ -578,10 +697,10 @@ func (t *StreamTranslator) parseAnthropicEvent(evName string, data []byte) []str
 					Kind:      streamEventToolCallDelta,
 					ToolIndex: toolIdx,
 					ToolArgs:  partial,
-				}}
+				}}, nil
 			}
 		}
-		return nil
+		return nil, nil
 	case "message_delta":
 		if delta, ok := obj["delta"].(map[string]any); ok {
 			if sr := strings.TrimSpace(asString(delta["stop_reason"])); sr != "" {
@@ -592,42 +711,43 @@ func (t *StreamTranslator) parseAnthropicEvent(evName string, data []byte) []str
 			if outTok, okO := asInt(uObj["output_tokens"]); okO && outTok >= 0 {
 				t.usage.CompletionTokens = outTok
 			}
-			inTok, hasIn := asInt(uObj["input_tokens"])
+			inTok, _ := asInt(uObj["input_tokens"])
 			cacheCreate, _ := asInt(uObj["cache_creation_input_tokens"])
 			cacheRead, _ := asInt(uObj["cache_read_input_tokens"])
-			if hasIn && inTok > 0 && t.usage.PromptTokens == 0 {
-				t.usage.PromptTokens = safeAddInt(safeAddInt(inTok, max(0, cacheCreate)), max(0, cacheRead))
+			totalIn := safeAddInt(safeAddInt(max(0, inTok), max(0, cacheCreate)), max(0, cacheRead))
+			if totalIn > 0 && t.usage.PromptTokens == 0 {
+				t.usage.PromptTokens = totalIn
 				t.usage.CachedTokens = max(0, cacheRead)
 				t.usage.CacheCreationTokens = max(0, cacheCreate)
 			}
 			t.usage.TotalTokens = safeAddInt(t.usage.PromptTokens, t.usage.CompletionTokens)
 			t.sawUsage = true
 			u := t.usage
-			return []streamEvent{{Kind: streamEventUsage, Usage: &u}}
+			return []streamEvent{{Kind: streamEventUsage, Usage: &u}}, nil
 		}
-		return nil
+		return nil, nil
 	case "message_stop":
 		t.sawTerminal = true
-		return []streamEvent{{Kind: streamEventFinish, StopReason: t.effectiveStopReason()}}
+		return []streamEvent{{Kind: streamEventFinish, StopReason: t.effectiveStopReason()}}, nil
 	default:
-		return nil
+		return nil, nil
 	}
 }
 
-func (t *StreamTranslator) parseGeminiEvent(evName string, data []byte) []streamEvent {
+func (t *StreamTranslator) parseGeminiEvent(evName string, data []byte) ([]streamEvent, error) {
 	if strings.EqualFold(evName, "error") {
 		t.hasError = true
 		t.errMessage = ExtractErrorMessage(KindGemini, data)
-		return []streamEvent{{Kind: streamEventError, ErrorMsg: t.errMessage}}
+		return []streamEvent{{Kind: streamEventError, ErrorMsg: t.errMessage}}, nil
 	}
 	obj, err := decodeJSONObjectWithNumbers(data)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	if obj["error"] != nil {
 		t.hasError = true
 		t.errMessage = ExtractErrorMessage(KindGemini, data)
-		return []streamEvent{{Kind: streamEventError, ErrorMsg: t.errMessage}}
+		return []streamEvent{{Kind: streamEventError, ErrorMsg: t.errMessage}}, nil
 	}
 	if id := strings.TrimSpace(asString(obj["responseId"])); id != "" && t.respID == "" {
 		t.respID = id
@@ -674,6 +794,9 @@ func (t *StreamTranslator) parseGeminiEvent(evName string, data []byte) []stream
 							continue
 						}
 						if fc := firstMap(pm, "functionCall", "function_call"); fc != nil {
+							if t.nextToolIdx >= maxStreamTrackedTools {
+								return nil, t.failLimit(fmt.Sprintf("stream tracked tool count exceeded %d limit", maxStreamTrackedTools))
+							}
 							toolIdx := t.nextToolIdx
 							t.nextToolIdx++
 							t.sawToolCall = true
@@ -716,28 +839,42 @@ func (t *StreamTranslator) parseGeminiEvent(evName string, data []byte) []stream
 				}
 			}
 		}
+	} else if pf := firstMap(obj, "promptFeedback", "prompt_feedback"); pf != nil {
+		if br := strings.TrimSpace(asString(firstAny(pf, "blockReason", "block_reason"))); br != "" {
+			t.pendingStop = "content_filter"
+			t.sawTerminal = true
+			t.geminiHasFinish = true
+			if hasUsageInChunk {
+				events = append(events, streamEvent{Kind: streamEventFinish, StopReason: t.effectiveStopReason()})
+			}
+		} else if t.geminiHasFinish && hasUsageInChunk && !t.finished {
+			events = append(events, streamEvent{Kind: streamEventFinish, StopReason: t.effectiveStopReason()})
+		}
 	} else if t.geminiHasFinish && hasUsageInChunk && !t.finished {
 		// Trailing usageMetadata-only chunk after finishReason.
 		events = append(events, streamEvent{Kind: streamEventFinish, StopReason: t.effectiveStopReason()})
 	}
-	return events
+	return events, nil
 }
 
 // ==================== Downstream Stream Emitters ====================
 
-func (t *StreamTranslator) emitEvents(events []streamEvent) []byte {
-	var buf bytes.Buffer
+func (t *StreamTranslator) emitEvents(events []streamEvent) ([]byte, error) {
+	var (
+		buf bytes.Buffer
+		err error
+	)
 	switch t.dstProto {
 	case KindAnthropic:
-		t.emitAnthropic(&buf, events)
+		err = t.emitAnthropic(&buf, events)
 	case KindOpenAI:
-		t.emitOpenAI(&buf, events)
+		err = t.emitOpenAI(&buf, events)
 	case KindGemini:
-		t.emitGemini(&buf, events)
+		err = t.emitGemini(&buf, events)
 	case KindResponses:
-		t.emitResponses(&buf, events)
+		err = t.emitResponses(&buf, events)
 	}
-	return buf.Bytes()
+	return buf.Bytes(), err
 }
 
 func writeNamedSSE(buf *bytes.Buffer, eventName string, payload any) {
@@ -817,13 +954,57 @@ func (t *StreamTranslator) openAnthropicBlock(buf *bytes.Buffer, blockType strin
 	return idx
 }
 
-func (t *StreamTranslator) emitAnthropic(buf *bytes.Buffer, events []streamEvent) {
+func (t *StreamTranslator) flushAnthropicTools(buf *bytes.Buffer) {
+	if t.anthBlockOpen && t.anthBlockType == "tool_use" {
+		if st := t.anthTools[t.anthActiveTool]; st != nil {
+			st.closed = true
+		}
+		t.closeAnthropicBlock(buf)
+	}
+	for _, idx := range t.anthToolQueue {
+		st := t.anthTools[idx]
+		if st == nil || st.closed || st.started {
+			continue
+		}
+		callID := sanitizeToolCallID(st.id)
+		if st.id == "" {
+			callID = fmt.Sprintf("call_%d", idx+1)
+		}
+		t.openAnthropicBlock(buf, "tool_use", map[string]any{
+			"type":  "tool_use",
+			"id":    callID,
+			"name":  st.name,
+			"input": map[string]any{},
+		})
+		t.anthActiveTool = idx
+		st.started = true
+		if args := st.args.String(); args != "" {
+			writeNamedSSE(buf, "content_block_delta", map[string]any{
+				"type":  "content_block_delta",
+				"index": t.anthBlockIdx,
+				"delta": map[string]any{
+					"type":         "input_json_delta",
+					"partial_json": args,
+				},
+			})
+		}
+		st.args.Reset()
+		st.closed = true
+		t.closeAnthropicBlock(buf)
+	}
+	t.anthToolQueue = nil
+}
+
+func (t *StreamTranslator) emitAnthropic(buf *bytes.Buffer, events []streamEvent) error {
 	for _, ev := range events {
 		if t.finished && ev.Kind != streamEventError {
 			continue
 		}
 		switch ev.Kind {
 		case streamEventThinkingDelta:
+			if t.anthBlockType == "tool_use" || len(t.anthToolQueue) > 0 {
+				t.flushAnthropicTools(buf)
+			}
 			if !t.anthBlockOpen || t.anthBlockType != "thinking" {
 				t.openAnthropicBlock(buf, "thinking", map[string]any{
 					"type":     "thinking",
@@ -839,6 +1020,9 @@ func (t *StreamTranslator) emitAnthropic(buf *bytes.Buffer, events []streamEvent
 				},
 			})
 		case streamEventTextDelta:
+			if t.anthBlockType == "tool_use" || len(t.anthToolQueue) > 0 {
+				t.flushAnthropicTools(buf)
+			}
 			if !t.anthBlockOpen || t.anthBlockType != "text" {
 				t.openAnthropicBlock(buf, "text", map[string]any{
 					"type": "text",
@@ -855,19 +1039,25 @@ func (t *StreamTranslator) emitAnthropic(buf *bytes.Buffer, events []streamEvent
 			})
 		case streamEventToolCallStart:
 			callID := sanitizeToolCallID(ev.ToolID)
-			t.openAnthropicBlock(buf, "tool_use", map[string]any{
-				"type":  "tool_use",
-				"id":    callID,
-				"name":  ev.ToolName,
-				"input": map[string]any{},
-			})
-			t.anthActiveTool = ev.ToolIndex
-		case streamEventToolCallDelta:
-			if !t.anthBlockOpen || t.anthBlockType != "tool_use" || t.anthActiveTool != ev.ToolIndex {
-				callID := sanitizeToolCallID(ev.ToolID)
-				if ev.ToolID == "" {
-					callID = fmt.Sprintf("call_%d", ev.ToolIndex+1)
+			if ev.ToolID == "" {
+				callID = fmt.Sprintf("call_%d", ev.ToolIndex+1)
+			}
+			st, exists := t.anthTools[ev.ToolIndex]
+			if exists {
+				if st.id == "" {
+					st.id = callID
 				}
+				if st.name == "" && ev.ToolName != "" {
+					st.name = ev.ToolName
+				}
+				continue
+			}
+			if len(t.anthTools) >= maxStreamTrackedTools {
+				return t.failLimit(fmt.Sprintf("stream tracked tool count exceeded %d limit", maxStreamTrackedTools))
+			}
+			st = &streamToolState{id: callID, name: ev.ToolName}
+			t.anthTools[ev.ToolIndex] = st
+			if !t.anthBlockOpen || t.anthBlockType != "tool_use" {
 				t.openAnthropicBlock(buf, "tool_use", map[string]any{
 					"type":  "tool_use",
 					"id":    callID,
@@ -875,19 +1065,80 @@ func (t *StreamTranslator) emitAnthropic(buf *bytes.Buffer, events []streamEvent
 					"input": map[string]any{},
 				})
 				t.anthActiveTool = ev.ToolIndex
+				st.started = true
+			} else {
+				t.anthToolQueue = append(t.anthToolQueue, ev.ToolIndex)
 			}
-			if ev.ToolArgs != "" {
-				writeNamedSSE(buf, "content_block_delta", map[string]any{
-					"type":  "content_block_delta",
-					"index": t.anthBlockIdx,
-					"delta": map[string]any{
-						"type":         "input_json_delta",
-						"partial_json": ev.ToolArgs,
-					},
-				})
+		case streamEventToolCallDelta:
+			st, exists := t.anthTools[ev.ToolIndex]
+			if !exists {
+				if len(t.anthTools) >= maxStreamTrackedTools {
+					return t.failLimit(fmt.Sprintf("stream tracked tool count exceeded %d limit", maxStreamTrackedTools))
+				}
+				callID := sanitizeToolCallID(ev.ToolID)
+				if ev.ToolID == "" {
+					callID = fmt.Sprintf("call_%d", ev.ToolIndex+1)
+				}
+				st = &streamToolState{id: callID, name: ev.ToolName}
+				t.anthTools[ev.ToolIndex] = st
+				if !t.anthBlockOpen || t.anthBlockType != "tool_use" {
+					t.openAnthropicBlock(buf, "tool_use", map[string]any{
+						"type":  "tool_use",
+						"id":    callID,
+						"name":  ev.ToolName,
+						"input": map[string]any{},
+					})
+					t.anthActiveTool = ev.ToolIndex
+					st.started = true
+				} else {
+					t.anthToolQueue = append(t.anthToolQueue, ev.ToolIndex)
+				}
+			} else {
+				if st.id == "" && ev.ToolID != "" {
+					st.id = sanitizeToolCallID(ev.ToolID)
+				}
+				if st.name == "" && ev.ToolName != "" {
+					st.name = ev.ToolName
+				}
+			}
+			if ev.ToolArgs != "" && !st.closed {
+				if t.anthBlockOpen && t.anthBlockType == "tool_use" && t.anthActiveTool == ev.ToolIndex {
+					writeNamedSSE(buf, "content_block_delta", map[string]any{
+						"type":  "content_block_delta",
+						"index": t.anthBlockIdx,
+						"delta": map[string]any{
+							"type":         "input_json_delta",
+							"partial_json": ev.ToolArgs,
+						},
+					})
+				} else {
+					if err := t.reserveBufferBytes(len(ev.ToolArgs)); err != nil {
+						return err
+					}
+					st.args.WriteString(ev.ToolArgs)
+				}
 			}
 		case streamEventToolCallComplete:
 			callID := sanitizeToolCallID(ev.ToolID)
+			if ev.ToolID == "" {
+				callID = fmt.Sprintf("call_%d", ev.ToolIndex+1)
+			}
+			if _, exists := t.anthTools[ev.ToolIndex]; !exists && len(t.anthTools) >= maxStreamTrackedTools {
+				return t.failLimit(fmt.Sprintf("stream tracked tool count exceeded %d limit", maxStreamTrackedTools))
+			}
+			if t.anthBlockOpen && t.anthBlockType == "tool_use" {
+				st := &streamToolState{id: callID, name: ev.ToolName}
+				if ev.ToolArgs != "" {
+					if err := t.reserveBufferBytes(len(ev.ToolArgs)); err != nil {
+						return err
+					}
+					st.args.WriteString(ev.ToolArgs)
+				}
+				t.anthTools[ev.ToolIndex] = st
+				t.anthToolQueue = append(t.anthToolQueue, ev.ToolIndex)
+				continue
+			}
+			t.anthTools[ev.ToolIndex] = &streamToolState{id: callID, name: ev.ToolName, started: true, closed: true}
 			t.openAnthropicBlock(buf, "tool_use", map[string]any{
 				"type":  "tool_use",
 				"id":    callID,
@@ -908,6 +1159,7 @@ func (t *StreamTranslator) emitAnthropic(buf *bytes.Buffer, events []streamEvent
 			t.closeAnthropicBlock(buf)
 		case streamEventFinish:
 			t.ensureAnthropicStart(buf)
+			t.flushAnthropicTools(buf)
 			t.closeAnthropicBlock(buf)
 			writeNamedSSE(buf, "message_delta", map[string]any{
 				"type": "message_delta",
@@ -936,6 +1188,7 @@ func (t *StreamTranslator) emitAnthropic(buf *bytes.Buffer, events []streamEvent
 			t.finished = true
 		}
 	}
+	return nil
 }
 
 // --- 2. OpenAI Chat SSE Emitter ---
@@ -953,7 +1206,23 @@ func (t *StreamTranslator) openAIChunkBase() map[string]any {
 	}
 }
 
-func (t *StreamTranslator) emitOpenAI(buf *bytes.Buffer, events []streamEvent) {
+func (t *StreamTranslator) trackOpenAIToolIndex(idx int, hasArgs bool) error {
+	prev, exists := t.openAIToolHasArgs[idx]
+	if !exists {
+		if len(t.openAIToolHasArgs) >= maxStreamTrackedTools {
+			return t.failLimit(fmt.Sprintf("stream tracked tool count exceeded %d limit", maxStreamTrackedTools))
+		}
+		t.openAIToolHasArgs[idx] = hasArgs
+		t.openAIToolOrder = append(t.openAIToolOrder, idx)
+		return nil
+	}
+	if hasArgs && !prev {
+		t.openAIToolHasArgs[idx] = true
+	}
+	return nil
+}
+
+func (t *StreamTranslator) emitOpenAI(buf *bytes.Buffer, events []streamEvent) error {
 	for _, ev := range events {
 		if t.finished && ev.Kind != streamEventError {
 			continue
@@ -980,6 +1249,9 @@ func (t *StreamTranslator) emitOpenAI(buf *bytes.Buffer, events []streamEvent) {
 			chunk["choices"] = []any{map[string]any{"index": 0, "delta": delta, "finish_reason": nil}}
 			writeNamedSSE(buf, "", chunk)
 		case streamEventToolCallStart:
+			if err := t.trackOpenAIToolIndex(ev.ToolIndex, false); err != nil {
+				return err
+			}
 			t.started = true
 			delta := map[string]any{
 				"tool_calls": []any{
@@ -1002,6 +1274,9 @@ func (t *StreamTranslator) emitOpenAI(buf *bytes.Buffer, events []streamEvent) {
 			chunk["choices"] = []any{map[string]any{"index": 0, "delta": delta, "finish_reason": nil}}
 			writeNamedSSE(buf, "", chunk)
 		case streamEventToolCallDelta:
+			if err := t.trackOpenAIToolIndex(ev.ToolIndex, strings.TrimSpace(ev.ToolArgs) != ""); err != nil {
+				return err
+			}
 			t.started = true
 			delta := map[string]any{
 				"tool_calls": []any{
@@ -1017,6 +1292,9 @@ func (t *StreamTranslator) emitOpenAI(buf *bytes.Buffer, events []streamEvent) {
 			chunk["choices"] = []any{map[string]any{"index": 0, "delta": delta, "finish_reason": nil}}
 			writeNamedSSE(buf, "", chunk)
 		case streamEventToolCallComplete:
+			if err := t.trackOpenAIToolIndex(ev.ToolIndex, true); err != nil {
+				return err
+			}
 			t.started = true
 			delta := map[string]any{
 				"tool_calls": []any{
@@ -1040,6 +1318,24 @@ func (t *StreamTranslator) emitOpenAI(buf *bytes.Buffer, events []streamEvent) {
 			writeNamedSSE(buf, "", chunk)
 		case streamEventFinish:
 			t.started = true
+			for _, idx := range t.openAIToolOrder {
+				if !t.openAIToolHasArgs[idx] {
+					t.openAIToolHasArgs[idx] = true
+					argDelta := map[string]any{
+						"tool_calls": []any{
+							map[string]any{
+								"index": idx,
+								"function": map[string]any{
+									"arguments": "{}",
+								},
+							},
+						},
+					}
+					argChunk := t.openAIChunkBase()
+					argChunk["choices"] = []any{map[string]any{"index": 0, "delta": argDelta, "finish_reason": nil}}
+					writeNamedSSE(buf, "", argChunk)
+				}
+			}
 			finChunk := t.openAIChunkBase()
 			finChunk["choices"] = []any{
 				map[string]any{
@@ -1071,6 +1367,7 @@ func (t *StreamTranslator) emitOpenAI(buf *bytes.Buffer, events []streamEvent) {
 			t.finished = true
 		}
 	}
+	return nil
 }
 
 // --- 3. Gemini SSE Emitter ---
@@ -1112,7 +1409,7 @@ func (t *StreamTranslator) flushGeminiPendingTools(buf *bytes.Buffer) {
 	}
 }
 
-func (t *StreamTranslator) emitGemini(buf *bytes.Buffer, events []streamEvent) {
+func (t *StreamTranslator) emitGemini(buf *bytes.Buffer, events []streamEvent) error {
 	for _, ev := range events {
 		if t.finished && ev.Kind != streamEventError {
 			continue
@@ -1147,6 +1444,9 @@ func (t *StreamTranslator) emitGemini(buf *bytes.Buffer, events []streamEvent) {
 		case streamEventToolCallStart:
 			st, exists := t.geminiTools[ev.ToolIndex]
 			if !exists {
+				if len(t.geminiTools) >= maxStreamTrackedTools {
+					return t.failLimit(fmt.Sprintf("stream tracked tool count exceeded %d limit", maxStreamTrackedTools))
+				}
 				st = &streamToolState{id: ev.ToolID, name: ev.ToolName}
 				t.geminiTools[ev.ToolIndex] = st
 				t.geminiToolOrder = append(t.geminiToolOrder, ev.ToolIndex)
@@ -1161,11 +1461,17 @@ func (t *StreamTranslator) emitGemini(buf *bytes.Buffer, events []streamEvent) {
 		case streamEventToolCallDelta:
 			st, exists := t.geminiTools[ev.ToolIndex]
 			if !exists {
+				if len(t.geminiTools) >= maxStreamTrackedTools {
+					return t.failLimit(fmt.Sprintf("stream tracked tool count exceeded %d limit", maxStreamTrackedTools))
+				}
 				st = &streamToolState{id: ev.ToolID, name: ev.ToolName}
 				t.geminiTools[ev.ToolIndex] = st
 				t.geminiToolOrder = append(t.geminiToolOrder, ev.ToolIndex)
 			}
 			if ev.ToolArgs != "" {
+				if err := t.reserveBufferBytes(len(ev.ToolArgs)); err != nil {
+					return err
+				}
 				st.args.WriteString(ev.ToolArgs)
 			}
 		case streamEventToolCallComplete:
@@ -1224,6 +1530,7 @@ func (t *StreamTranslator) emitGemini(buf *bytes.Buffer, events []streamEvent) {
 			t.finished = true
 		}
 	}
+	return nil
 }
 
 // --- 4. OpenAI Responses SSE Emitter ---
@@ -1257,6 +1564,16 @@ func (t *StreamTranslator) ensureResponsesCreated(buf *bytes.Buffer) {
 	})
 }
 
+func (t *StreamTranslator) setResponsesOutputItem(idx int, item any) {
+	if idx < 0 {
+		return
+	}
+	for len(t.respOutputItems) <= idx {
+		t.respOutputItems = append(t.respOutputItems, nil)
+	}
+	t.respOutputItems[idx] = item
+}
+
 func (t *StreamTranslator) closeResponsesActiveItem(buf *bytes.Buffer) {
 	switch t.respActiveKind {
 	case "reasoning":
@@ -1269,7 +1586,7 @@ func (t *StreamTranslator) closeResponsesActiveItem(buf *bytes.Buffer) {
 				map[string]any{"type": "summary_text", "text": txt},
 			},
 		}
-		t.respOutputItems = append(t.respOutputItems, item)
+		t.setResponsesOutputItem(t.respActiveIdx, item)
 		writeNamedSSE(buf, "response.output_item.done", map[string]any{
 			"type":         "response.output_item.done",
 			"output_index": t.respActiveIdx,
@@ -1298,45 +1615,53 @@ func (t *StreamTranslator) closeResponsesActiveItem(buf *bytes.Buffer) {
 				},
 			},
 		}
-		t.respOutputItems = append(t.respOutputItems, item)
+		t.setResponsesOutputItem(t.respActiveIdx, item)
 		writeNamedSSE(buf, "response.output_item.done", map[string]any{
 			"type":         "response.output_item.done",
 			"output_index": t.respActiveIdx,
 			"item":         item,
 		})
-	case "function_call":
-		st := t.respTools[t.respActiveTool]
-		if st != nil && !st.closed {
-			st.closed = true
-			args := ensureJSONObjectString(st.args.String())
-			writeNamedSSE(buf, "response.function_call_arguments.done", map[string]any{
-				"type":         "response.function_call_arguments.done",
-				"item_id":      st.itemID,
-				"output_index": st.outputIndex,
-				"call_id":      st.id,
-				"arguments":    args,
-			})
-			item := map[string]any{
-				"id":        st.itemID,
-				"type":      "function_call",
-				"status":    "completed",
-				"call_id":   st.id,
-				"name":      st.name,
-				"arguments": args,
-			}
-			t.respOutputItems = append(t.respOutputItems, item)
-			writeNamedSSE(buf, "response.output_item.done", map[string]any{
-				"type":         "response.output_item.done",
-				"output_index": st.outputIndex,
-				"item":         item,
-			})
-		}
 	}
 	t.respActiveKind = ""
 	t.respActiveItem = ""
 }
 
-func (t *StreamTranslator) emitResponses(buf *bytes.Buffer, events []streamEvent) {
+func (t *StreamTranslator) closeResponsesToolItem(buf *bytes.Buffer, st *streamToolState) {
+	if st == nil || st.closed {
+		return
+	}
+	st.closed = true
+	args := ensureJSONObjectString(st.args.String())
+	writeNamedSSE(buf, "response.function_call_arguments.done", map[string]any{
+		"type":         "response.function_call_arguments.done",
+		"item_id":      st.itemID,
+		"output_index": st.outputIndex,
+		"call_id":      st.id,
+		"arguments":    args,
+	})
+	item := map[string]any{
+		"id":        st.itemID,
+		"type":      "function_call",
+		"status":    "completed",
+		"call_id":   st.id,
+		"name":      st.name,
+		"arguments": args,
+	}
+	t.setResponsesOutputItem(st.outputIndex, item)
+	writeNamedSSE(buf, "response.output_item.done", map[string]any{
+		"type":         "response.output_item.done",
+		"output_index": st.outputIndex,
+		"item":         item,
+	})
+}
+
+func (t *StreamTranslator) closeResponsesOpenTools(buf *bytes.Buffer) {
+	for _, toolIdx := range t.respToolOrder {
+		t.closeResponsesToolItem(buf, t.respTools[toolIdx])
+	}
+}
+
+func (t *StreamTranslator) emitResponses(buf *bytes.Buffer, events []streamEvent) error {
 	for _, ev := range events {
 		if t.finished && ev.Kind != streamEventError {
 			continue
@@ -1360,6 +1685,9 @@ func (t *StreamTranslator) emitResponses(buf *bytes.Buffer, events []streamEvent
 						"summary": []any{},
 					},
 				})
+			}
+			if err := t.reserveBufferBytes(len(ev.Thinking)); err != nil {
+				return err
 			}
 			t.respActiveThink.WriteString(ev.Thinking)
 			writeNamedSSE(buf, "response.reasoning_summary_text.delta", map[string]any{
@@ -1390,6 +1718,9 @@ func (t *StreamTranslator) emitResponses(buf *bytes.Buffer, events []streamEvent
 					},
 				})
 			}
+			if err := t.reserveBufferBytes(len(ev.Text)); err != nil {
+				return err
+			}
 			t.respActiveText.WriteString(ev.Text)
 			writeNamedSSE(buf, "response.output_text.delta", map[string]any{
 				"type":          "response.output_text.delta",
@@ -1401,6 +1732,18 @@ func (t *StreamTranslator) emitResponses(buf *bytes.Buffer, events []streamEvent
 		case streamEventToolCallStart:
 			t.ensureResponsesCreated(buf)
 			t.closeResponsesActiveItem(buf)
+			if st, exists := t.respTools[ev.ToolIndex]; exists {
+				if st.id == "" && ev.ToolID != "" {
+					st.id = ev.ToolID
+				}
+				if st.name == "" && ev.ToolName != "" {
+					st.name = ev.ToolName
+				}
+				continue
+			}
+			if len(t.respTools) >= maxStreamTrackedTools {
+				return t.failLimit(fmt.Sprintf("stream tracked tool count exceeded %d limit", maxStreamTrackedTools))
+			}
 			idx := t.respNextOutIdx
 			t.respNextOutIdx++
 			callID := ev.ToolID
@@ -1416,10 +1759,7 @@ func (t *StreamTranslator) emitResponses(buf *bytes.Buffer, events []streamEvent
 				started:     true,
 			}
 			t.respTools[ev.ToolIndex] = st
-			t.respActiveKind = "function_call"
-			t.respActiveIdx = idx
-			t.respActiveItem = itemID
-			t.respActiveTool = ev.ToolIndex
+			t.respToolOrder = append(t.respToolOrder, ev.ToolIndex)
 			writeNamedSSE(buf, "response.output_item.added", map[string]any{
 				"type":         "response.output_item.added",
 				"output_index": idx,
@@ -1436,6 +1776,9 @@ func (t *StreamTranslator) emitResponses(buf *bytes.Buffer, events []streamEvent
 			t.ensureResponsesCreated(buf)
 			st, exists := t.respTools[ev.ToolIndex]
 			if !exists {
+				if len(t.respTools) >= maxStreamTrackedTools {
+					return t.failLimit(fmt.Sprintf("stream tracked tool count exceeded %d limit", maxStreamTrackedTools))
+				}
 				t.closeResponsesActiveItem(buf)
 				idx := t.respNextOutIdx
 				t.respNextOutIdx++
@@ -1452,10 +1795,7 @@ func (t *StreamTranslator) emitResponses(buf *bytes.Buffer, events []streamEvent
 					started:     true,
 				}
 				t.respTools[ev.ToolIndex] = st
-				t.respActiveKind = "function_call"
-				t.respActiveIdx = idx
-				t.respActiveItem = itemID
-				t.respActiveTool = ev.ToolIndex
+				t.respToolOrder = append(t.respToolOrder, ev.ToolIndex)
 				writeNamedSSE(buf, "response.output_item.added", map[string]any{
 					"type":         "response.output_item.added",
 					"output_index": idx,
@@ -1469,7 +1809,10 @@ func (t *StreamTranslator) emitResponses(buf *bytes.Buffer, events []streamEvent
 					},
 				})
 			}
-			if ev.ToolArgs != "" {
+			if ev.ToolArgs != "" && !st.closed {
+				if err := t.reserveBufferBytes(len(ev.ToolArgs)); err != nil {
+					return err
+				}
 				st.args.WriteString(ev.ToolArgs)
 				writeNamedSSE(buf, "response.function_call_arguments.delta", map[string]any{
 					"type":         "response.function_call_arguments.delta",
@@ -1482,6 +1825,9 @@ func (t *StreamTranslator) emitResponses(buf *bytes.Buffer, events []streamEvent
 		case streamEventToolCallComplete:
 			t.ensureResponsesCreated(buf)
 			t.closeResponsesActiveItem(buf)
+			if _, exists := t.respTools[ev.ToolIndex]; !exists && len(t.respTools) >= maxStreamTrackedTools {
+				return t.failLimit(fmt.Sprintf("stream tracked tool count exceeded %d limit", maxStreamTrackedTools))
+			}
 			idx := t.respNextOutIdx
 			t.respNextOutIdx++
 			callID := ev.ToolID
@@ -1490,6 +1836,9 @@ func (t *StreamTranslator) emitResponses(buf *bytes.Buffer, events []streamEvent
 			}
 			itemID := fmt.Sprintf("fc_%d", idx+1)
 			args := ensureJSONObjectString(ev.ToolArgs)
+			if err := t.reserveBufferBytes(len(args)); err != nil {
+				return err
+			}
 			st := &streamToolState{
 				id:          callID,
 				name:        ev.ToolName,
@@ -1499,10 +1848,7 @@ func (t *StreamTranslator) emitResponses(buf *bytes.Buffer, events []streamEvent
 			}
 			st.args.WriteString(args)
 			t.respTools[ev.ToolIndex] = st
-			t.respActiveKind = "function_call"
-			t.respActiveIdx = idx
-			t.respActiveItem = itemID
-			t.respActiveTool = ev.ToolIndex
+			t.respToolOrder = append(t.respToolOrder, ev.ToolIndex)
 			writeNamedSSE(buf, "response.output_item.added", map[string]any{
 				"type":         "response.output_item.added",
 				"output_index": idx,
@@ -1522,13 +1868,16 @@ func (t *StreamTranslator) emitResponses(buf *bytes.Buffer, events []streamEvent
 				"call_id":      callID,
 				"delta":        args,
 			})
-			t.closeResponsesActiveItem(buf)
+			t.closeResponsesToolItem(buf, st)
 		case streamEventFinish:
 			t.ensureResponsesCreated(buf)
 			t.closeResponsesActiveItem(buf)
-			output := t.respOutputItems
-			if output == nil {
-				output = []any{}
+			t.closeResponsesOpenTools(buf)
+			output := make([]any, 0, len(t.respOutputItems))
+			for _, item := range t.respOutputItems {
+				if item != nil {
+					output = append(output, item)
+				}
 			}
 			writeNamedSSE(buf, "response.completed", map[string]any{
 				"type": "response.completed",
@@ -1564,4 +1913,5 @@ func (t *StreamTranslator) emitResponses(buf *bytes.Buffer, events []streamEvent
 			t.finished = true
 		}
 	}
+	return nil
 }

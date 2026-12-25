@@ -198,7 +198,7 @@ func normalizeGeminiModelRewrite(raw string) (string, error) {
 		return "", nil
 	}
 	m = strings.TrimPrefix(m, "models/")
-	if m == "" || strings.Contains(m, "..") || strings.ContainsAny(m, "/:?# \t\r\n") || containsControlChars(m) {
+	if m == "" || strings.Contains(m, "..") || strings.ContainsAny(m, "/\\:?#% \t\r\n") || containsControlChars(m) {
 		return "", fmt.Errorf("Gemini 模型重写值 %q 非法（只能为单个模型名，不能包含路径分隔符或控制字符）", raw)
 	}
 	return m, nil
@@ -857,6 +857,7 @@ func executeStructuredCandidates(
 ) (resp *http.Response, failovers int, winningTargetProto string, winningModel string, finalErr error, errHTTPStatus int) {
 	client := newProxyForwardHTTPClient()
 	errHTTPStatus = http.StatusBadGateway
+	allTranslationValidationErrs := true
 
 	for idx, cand := range candidates {
 		hasMore := idx < len(candidates)-1
@@ -881,9 +882,10 @@ func executeStructuredCandidates(
 					errHTTPStatus = http.StatusBadRequest
 				} else {
 					finalErr = fmt.Errorf("跨协议请求转换失败: %v", err)
-					errHTTPStatus = http.StatusBadGateway
-					if len(candidates) == 1 {
+					if allTranslationValidationErrs {
 						errHTTPStatus = http.StatusBadRequest
+					} else {
+						errHTTPStatus = http.StatusBadGateway
 					}
 				}
 				if hasMore {
@@ -892,6 +894,7 @@ func executeStructuredCandidates(
 				}
 				return nil, failovers, "", "", finalErr, errHTTPStatus
 			}
+			allTranslationValidationErrs = false
 			bodyCopy := translatedBody
 			reqBody = io.NopCloser(bytes.NewReader(bodyCopy))
 			contentLength = int64(len(bodyCopy))
@@ -899,6 +902,7 @@ func executeStructuredCandidates(
 				return io.NopCloser(bytes.NewReader(bodyCopy)), nil
 			}
 		} else {
+			allTranslationValidationErrs = false
 			targetURL, err = buildCandidateTargetURL(r, routeProto, cand)
 			if err != nil {
 				finalErr = fmt.Errorf("上游地址无效: %v", err)
