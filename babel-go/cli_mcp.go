@@ -16,6 +16,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/XavierJu007/Babel-Compiler/internal/compression"
 )
 
 const (
@@ -35,7 +37,7 @@ const (
 		"Read resources babel://domains and babel://config/summary to inspect loaded domain dictionaries and active configuration. " +
 		"Use babel_analyze (zero LLM cost) first to inspect token composition and pick a strategy; " +
 		"use babel_compile (strategy=local for <1ms lossless compaction without an LLM, or auto/deep for semantic compilation); " +
-		"use babel_preview_compaction to preview <1ms local + tool_result distillation on messages[]; " +
+		"use babel_preview_compaction to preview <1ms local compaction, cross-turn code-block dedup, and tool_result distillation on text, multimodal content[], or multi-turn messages[]; " +
 		"use babel_validate to check semantic fidelity between original and compiled text; " +
 		"use babel_doctor to run local health/config/NO_PROXY diagnostics; " +
 		"use babel_proxy_status and babel_proxy_ledger to inspect the local transparent proxy health and token-savings ROI."
@@ -679,20 +681,30 @@ func mcpToolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "babel_preview_compaction",
-			"description": "Preview Babel's <1ms deterministic local compaction and tool_result distillation on a messages[] array without calling any upstream or compiler LLM.",
+			"description": "Preview Babel's <1ms deterministic local compaction, cross-turn code-block deduplication, and tool_result distillation on text, multimodal content[], or multi-turn messages[] without calling any upstream or compiler LLM (strictly read-only).",
 			"inputSchema": map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
-				"required":             []string{"messages"},
 				"properties": map[string]any{
+					"text": map[string]any{"type": "string", "description": "Single prompt or tool-output string to preview"},
+					"role": map[string]any{"type": "string", "description": "Optional role for text or content input (default: user)"},
+					"content": map[string]any{
+						"description": "String or array of OpenAI/Anthropic/Responses/Gemini content blocks (non-text/image/thinking blocks preserved untouched)",
+					},
 					"messages": map[string]any{
-						"type": "array",
+						"type":        "array",
+						"description": "Multi-turn array of {role, content} (string or multimodal content[]), Gemini {role, parts}, or Responses function_call_output items",
 						"items": map[string]any{
-							"type":     "object",
-							"required": []string{"role", "content"},
+							"type": "object",
 							"properties": map[string]any{
-								"role":    map[string]any{"type": "string"},
-								"content": map[string]any{"type": "string"},
+								"role":         map[string]any{"type": "string"},
+								"type":         map[string]any{"type": "string"},
+								"content":      map[string]any{"description": "String or array of multimodal content blocks"},
+								"parts":        map[string]any{"type": "array", "description": "Optional Gemini parts array"},
+								"output":       map[string]any{"type": "string"},
+								"call_id":      map[string]any{"type": "string"},
+								"tool_call_id": map[string]any{"type": "string"},
+								"name":         map[string]any{"type": "string"},
 							},
 						},
 					},
@@ -1319,20 +1331,45 @@ func handleMCPToolsCallWithTimeout(rawParams json.RawMessage, defaultProfile, de
 
 	case "babel_preview_compaction":
 		var a struct {
-			Messages              []mcpPreviewMessage `json:"messages"`
-			TokenEncoding         string              `json:"token_encoding"`
-			ToolResultDistill     string              `json:"tool_result_distill"`
-			KeepRecentToolResults *int                `json:"keep_recent_tool_results"`
-			RequiredKeywords      []string            `json:"required_keywords"`
+			Text                  *string           `json:"text"`
+			Role                  string            `json:"role"`
+			Content               json.RawMessage   `json:"content"`
+			Messages              []json.RawMessage `json:"messages"`
+			TokenEncoding         string            `json:"token_encoding"`
+			ToolResultDistill     string            `json:"tool_result_distill"`
+			KeepRecentToolResults *int              `json:"keep_recent_tool_results"`
+			RequiredKeywords      []string          `json:"required_keywords"`
 		}
 		if err := decodeMCPToolArgs(params.Arguments, &a); err != nil {
 			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_preview_compaction: %s", sanitizeMCPError(err))}
 		}
-		if len(a.Messages) == 0 {
+		hasText := a.Text != nil
+		hasContent := len(bytes.TrimSpace(a.Content)) > 0 && !bytes.Equal(bytes.TrimSpace(a.Content), []byte("null"))
+		hasMessages := a.Messages != nil
+		inputModes := 0
+		if hasText {
+			inputModes++
+		}
+		if hasContent {
+			inputModes++
+		}
+		if hasMessages {
+			inputModes++
+		}
+		if inputModes == 0 {
+			return nil, &mcpRPCError{Code: -32602, Message: "invalid arguments for babel_preview_compaction: one of text, content, or messages is required"}
+		}
+		if inputModes > 1 {
+			return nil, &mcpRPCError{Code: -32602, Message: "invalid arguments for babel_preview_compaction: specify only one of text, content, or messages"}
+		}
+		if hasMessages && len(a.Messages) == 0 {
 			return nil, &mcpRPCError{Code: -32602, Message: "invalid arguments for babel_preview_compaction: messages must be a non-empty array"}
 		}
 		if len(a.Messages) > 512 {
 			return nil, &mcpRPCError{Code: -32602, Message: "invalid arguments for babel_preview_compaction: messages exceeds 512 items"}
+		}
+		if err := validateMCPIdentifier("role", a.Role, maxMCPIdentifierBytes); err != nil {
+			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_preview_compaction: %s", sanitizeMCPError(err))}
 		}
 		if err := validateMCPIdentifier("token_encoding", a.TokenEncoding, maxMCPIdentifierBytes); err != nil {
 			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_preview_compaction: %s", sanitizeMCPError(err))}
@@ -1361,166 +1398,896 @@ func handleMCPToolsCallWithTimeout(rawParams json.RawMessage, defaultProfile, de
 			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_preview_compaction: unsupported tool_result_distill %q", sanitizeMCPText(distillMode, 32))}
 		}
 		keepRecent := 2
+		if !hasMessages {
+			keepRecent = 0
+		}
 		if a.KeepRecentToolResults != nil {
 			if *a.KeepRecentToolResults < 0 || *a.KeepRecentToolResults > 100 {
 				return nil, &mcpRPCError{Code: -32602, Message: "invalid arguments for babel_preview_compaction: keep_recent_tool_results must be between 0 and 100"}
 			}
 			keepRecent = *a.KeepRecentToolResults
 		}
-		totalBytes := 0
-		for i, m := range a.Messages {
-			if strings.TrimSpace(m.Role) == "" {
-				return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_preview_compaction: messages[%d].role must be non-empty", i)}
-			}
-			if !utf8.ValidString(m.Content) {
-				return makeMCPToolResult(map[string]any{"error": fmt.Sprintf("messages[%d].content must be valid UTF-8", i)}, true), nil
-			}
-			totalBytes += len(m.Content)
-			if totalBytes > maxMCPTextBytes {
-				return makeMCPToolResult(map[string]any{"error": fmt.Sprintf("total message content exceeds %d bytes", maxMCPTextBytes)}, true), nil
-			}
+
+		parsedInput, rpcErr, toolErr := parseMCPPreviewInput(a.Text, a.Role, a.Content, a.Messages)
+		if rpcErr != nil {
+			return nil, rpcErr
 		}
-		return makeMCPToolResult(runMCPPreviewCompaction(a.Messages, enc, distillMode, keepRecent, a.RequiredKeywords), false), nil
+		if toolErr != "" {
+			return makeMCPToolResult(map[string]any{"error": sanitizeMCPText(toolErr, maxMCPErrorRunes)}, true), nil
+		}
+		return makeMCPToolResult(runMCPPreviewCompactionInput(parsedInput, enc, distillMode, keepRecent, a.RequiredKeywords), false), nil
 
 	default:
 		return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("unknown tool: %s", sanitizeMCPText(params.Name, 80))}
 	}
 }
 
-type mcpPreviewMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+const maxMCPPreviewBlocks = 2048
+
+type mcpPreviewInputMode string
+
+const (
+	mcpPreviewModeText     mcpPreviewInputMode = "text"
+	mcpPreviewModeContent  mcpPreviewInputMode = "content"
+	mcpPreviewModeMessages mcpPreviewInputMode = "messages"
+)
+
+type mcpPreviewParsedMessage struct {
+	Index      int
+	Role       string
+	CallID     string
+	ToolName   string
+	RawType    string // e.g. "function_call_output"
+	HasContent bool
+	ContentVal any // string or []any (cloned)
+	HasParts   bool
+	PartsVal   []any // cloned Gemini parts
+	HasOutput  bool
+	OutputVal  string
+	Blocks     []*mcpPreviewBlock
+}
+
+type mcpPreviewBlock struct {
+	GlobalIdx        int
+	MsgIdx           int
+	BlockIdx         int
+	SubBlockIdx      int
+	Role             string
+	BlockType        string
+	IsToolResult     bool
+	PreservedNonText bool
+	CallID           string
+	ToolName         string
+	OrigText         string
+	CompText         string
+	OrigTokens       int
+	CompTokens       int
+	Changed          bool
+	Method           string
+	applyCompacted   func(compacted string)
+}
+
+type mcpPreviewParsedInput struct {
+	Mode     mcpPreviewInputMode
+	Messages []*mcpPreviewParsedMessage
+	Blocks   []*mcpPreviewBlock
+}
+
+func isMCPToolRole(role string) bool {
+	r := strings.TrimSpace(role)
+	return strings.EqualFold(r, "tool") || strings.EqualFold(r, "tool_result")
+}
+
+func sanitizeMCPMultilineText(raw string) string {
+	cleaned := redactSecrets(redactURLQuerySecret(raw))
+	var b strings.Builder
+	b.Grow(len(cleaned))
+	for _, r := range cleaned {
+		if r < 0x20 || r == 0x7f {
+			if r == '\n' || r == '\t' {
+				b.WriteRune(r)
+			}
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func redactMCPJSONValue(v any) any {
+	switch x := v.(type) {
+	case string:
+		return sanitizeMCPMultilineText(x)
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = redactMCPJSONValue(item)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[k] = redactMCPJSONValue(val)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func parseMCPPreviewInput(textPtr *string, role string, rawContent json.RawMessage, rawMessages []json.RawMessage) (*mcpPreviewParsedInput, *mcpRPCError, string) {
+	parsed := &mcpPreviewParsedInput{}
+	totalBytes := 0
+
+	addTextCheck := func(label, s string) string {
+		if !utf8.ValidString(s) {
+			return fmt.Sprintf("%s must be valid UTF-8", label)
+		}
+		totalBytes += len(s)
+		if totalBytes > maxMCPTextBytes {
+			return fmt.Sprintf("total preview content exceeds %d bytes", maxMCPTextBytes)
+		}
+		return ""
+	}
+	addBlock := func(msg *mcpPreviewParsedMessage, blk *mcpPreviewBlock) *mcpRPCError {
+		if len(parsed.Blocks) >= maxMCPPreviewBlocks {
+			return &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_preview_compaction: content exceeds %d blocks", maxMCPPreviewBlocks)}
+		}
+		blk.GlobalIdx = len(parsed.Blocks)
+		parsed.Blocks = append(parsed.Blocks, blk)
+		msg.Blocks = append(msg.Blocks, blk)
+		return nil
+	}
+
+	addPreserved := func(msg *mcpPreviewParsedMessage, bIdx, subIdx int, blkRole, blkType string) *mcpRPCError {
+		return addBlock(msg, &mcpPreviewBlock{
+			MsgIdx:           msg.Index,
+			BlockIdx:         bIdx,
+			SubBlockIdx:      subIdx,
+			Role:             blkRole,
+			BlockType:        blkType,
+			PreservedNonText: true,
+			Method:           "preserved_non_text",
+		})
+	}
+	addTextSlot := func(msg *mcpPreviewParsedMessage, bIdx, subIdx int, blkRole, blkType string, isTool bool, callID, toolName, label, txt string, apply func(string)) (*mcpRPCError, string) {
+		if tErr := addTextCheck(label, txt); tErr != "" {
+			return nil, tErr
+		}
+		return addBlock(msg, &mcpPreviewBlock{
+			MsgIdx:         msg.Index,
+			BlockIdx:       bIdx,
+			SubBlockIdx:    subIdx,
+			Role:           blkRole,
+			BlockType:      blkType,
+			IsToolResult:   isTool,
+			CallID:         strings.TrimSpace(callID),
+			ToolName:       strings.TrimSpace(toolName),
+			OrigText:       txt,
+			applyCompacted: apply,
+		}), ""
+	}
+
+	parseBlocksArray := func(msg *mcpPreviewParsedMessage, items []any, labelPrefix string) (*mcpRPCError, string) {
+		msgRoleIsTool := isMCPToolRole(msg.Role)
+		for bIdx, rawItem := range items {
+			partMap, ok := rawItem.(map[string]any)
+			if !ok {
+				return &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_preview_compaction: %s[%d] must be a JSON object", labelPrefix, bIdx)}, ""
+			}
+			lowerType := strings.ToLower(strings.TrimSpace(fmt.Sprintf("%v", partMap["type"])))
+			if partMap["type"] == nil {
+				lowerType = ""
+			}
+
+			// 1. Explicit non-text / image / thinking / tool-call blocks are preserved untouched.
+			if thoughtFlag, ok := partMap["thought"].(bool); ok && thoughtFlag {
+				if rpcErr := addPreserved(msg, bIdx, -1, msg.Role, "thought"); rpcErr != nil {
+					return rpcErr, ""
+				}
+				continue
+			}
+			preservedGeminiKey := ""
+			for _, k := range []string{"inlineData", "fileData", "functionCall"} {
+				if _, exists := partMap[k]; exists {
+					preservedGeminiKey = k
+					break
+				}
+			}
+			if preservedGeminiKey != "" {
+				if rpcErr := addPreserved(msg, bIdx, -1, msg.Role, preservedGeminiKey); rpcErr != nil {
+					return rpcErr, ""
+				}
+				continue
+			}
+
+			// 2. Gemini functionResponse part: {"functionResponse": {"name": "...", "response": {"output": "..."}}}
+			if fnResp, ok := partMap["functionResponse"].(map[string]any); ok {
+				fnName, _ := fnResp["name"].(string)
+				if respMap, ok := fnResp["response"].(map[string]any); ok {
+					matchedField := false
+					for _, fieldKey := range []string{"output", "result", "content"} {
+						if txt, ok := respMap[fieldKey].(string); ok {
+							matchedField = true
+							targetMap, k := respMap, fieldKey
+							if rpcErr, tErr := addTextSlot(msg, bIdx, -1, "tool_result", "functionResponse", true, "", fnName, fmt.Sprintf("%s[%d].functionResponse.response.%s", labelPrefix, bIdx, fieldKey), txt, func(c string) {
+								targetMap[k] = c
+							}); rpcErr != nil || tErr != "" {
+								return rpcErr, tErr
+							}
+						}
+					}
+					if matchedField {
+						continue
+					}
+				}
+				if rpcErr := addPreserved(msg, bIdx, -1, msg.Role, "functionResponse"); rpcErr != nil {
+					return rpcErr, ""
+				}
+				continue
+			}
+
+			// 3. OpenAI / Anthropic / Responses typed blocks.
+			switch lowerType {
+			case "text", "input_text", "output_text":
+				txt, ok := partMap["text"].(string)
+				if !ok {
+					if rpcErr := addPreserved(msg, bIdx, -1, msg.Role, lowerType); rpcErr != nil {
+						return rpcErr, ""
+					}
+					continue
+				}
+				target := partMap
+				if rpcErr, tErr := addTextSlot(msg, bIdx, -1, msg.Role, lowerType, msgRoleIsTool, msg.CallID, msg.ToolName, fmt.Sprintf("%s[%d].text", labelPrefix, bIdx), txt, func(c string) {
+					target["text"] = c
+				}); rpcErr != nil || tErr != "" {
+					return rpcErr, tErr
+				}
+
+			case "tool_result":
+				callID, _ := partMap["tool_use_id"].(string)
+				if callID == "" {
+					callID, _ = partMap["call_id"].(string)
+				}
+				toolName, _ := partMap["name"].(string)
+				switch tc := partMap["content"].(type) {
+				case string:
+					target := partMap
+					if rpcErr, tErr := addTextSlot(msg, bIdx, -1, "tool_result", "tool_result", true, callID, toolName, fmt.Sprintf("%s[%d].content", labelPrefix, bIdx), tc, func(c string) {
+						target["content"] = c
+					}); rpcErr != nil || tErr != "" {
+						return rpcErr, tErr
+					}
+				case []any:
+					for subIdx, rawSub := range tc {
+						subMap, ok := rawSub.(map[string]any)
+						if !ok {
+							continue
+						}
+						subType := strings.ToLower(strings.TrimSpace(fmt.Sprintf("%v", subMap["type"])))
+						if (subType == "text" || subType == "input_text" || subType == "output_text") && subMap["text"] != nil {
+							if txt, ok := subMap["text"].(string); ok {
+								targetSub := subMap
+								if rpcErr, tErr := addTextSlot(msg, bIdx, subIdx, "tool_result", "tool_result:"+subType, true, callID, toolName, fmt.Sprintf("%s[%d].content[%d].text", labelPrefix, bIdx, subIdx), txt, func(c string) {
+									targetSub["text"] = c
+								}); rpcErr != nil || tErr != "" {
+									return rpcErr, tErr
+								}
+								continue
+							}
+						}
+						if subType == "" || subType == "<nil>" {
+							subType = "non_text"
+						}
+						if rpcErr := addPreserved(msg, bIdx, subIdx, "tool_result", "tool_result:"+subType); rpcErr != nil {
+							return rpcErr, ""
+						}
+					}
+				default:
+					if rpcErr := addPreserved(msg, bIdx, -1, "tool_result", "tool_result"); rpcErr != nil {
+						return rpcErr, ""
+					}
+				}
+
+			case "function_call_output":
+				callID, _ := partMap["call_id"].(string)
+				toolName, _ := partMap["name"].(string)
+				if outStr, ok := partMap["output"].(string); ok {
+					target := partMap
+					if rpcErr, tErr := addTextSlot(msg, bIdx, -1, "tool_result", "function_call_output", true, callID, toolName, fmt.Sprintf("%s[%d].output", labelPrefix, bIdx), outStr, func(c string) {
+						target["output"] = c
+					}); rpcErr != nil || tErr != "" {
+						return rpcErr, tErr
+					}
+				} else if rpcErr := addPreserved(msg, bIdx, -1, "tool_result", "function_call_output"); rpcErr != nil {
+					return rpcErr, ""
+				}
+
+			case "":
+				// Gemini plain text part: {"text": "..."}
+				if txt, ok := partMap["text"].(string); ok {
+					target := partMap
+					if rpcErr, tErr := addTextSlot(msg, bIdx, -1, msg.Role, "text", msgRoleIsTool, msg.CallID, msg.ToolName, fmt.Sprintf("%s[%d].text", labelPrefix, bIdx), txt, func(c string) {
+						target["text"] = c
+					}); rpcErr != nil || tErr != "" {
+						return rpcErr, tErr
+					}
+				} else if rpcErr := addPreserved(msg, bIdx, -1, msg.Role, "non_text"); rpcErr != nil {
+					return rpcErr, ""
+				}
+
+			default:
+				// image, image_url, input_image, document, thinking, redacted_thinking, tool_use, audio, video, etc.
+				if rpcErr := addPreserved(msg, bIdx, -1, msg.Role, lowerType); rpcErr != nil {
+					return rpcErr, ""
+				}
+			}
+		}
+		return nil, ""
+	}
+
+	if textPtr != nil {
+		parsed.Mode = mcpPreviewModeText
+		r := firstNonEmpty(strings.TrimSpace(role), "user")
+		txt := *textPtr
+		if tErr := addTextCheck("text", txt); tErr != "" {
+			return nil, nil, tErr
+		}
+		msg := &mcpPreviewParsedMessage{
+			Index:      0,
+			Role:       r,
+			HasContent: true,
+			ContentVal: txt,
+		}
+		parsed.Messages = append(parsed.Messages, msg)
+		if rpcErr := addBlock(msg, &mcpPreviewBlock{
+			MsgIdx:       0,
+			BlockIdx:     0,
+			SubBlockIdx:  -1,
+			Role:         r,
+			BlockType:    "text",
+			IsToolResult: isMCPToolRole(r),
+			OrigText:     txt,
+			applyCompacted: func(c string) {
+				msg.ContentVal = c
+			},
+		}); rpcErr != nil {
+			return nil, rpcErr, ""
+		}
+		return parsed, nil, ""
+	}
+
+	if len(bytes.TrimSpace(rawContent)) > 0 && !bytes.Equal(bytes.TrimSpace(rawContent), []byte("null")) {
+		parsed.Mode = mcpPreviewModeContent
+		r := firstNonEmpty(strings.TrimSpace(role), "user")
+		trimmed := bytes.TrimSpace(rawContent)
+		msg := &mcpPreviewParsedMessage{
+			Index:      0,
+			Role:       r,
+			HasContent: true,
+		}
+		parsed.Messages = append(parsed.Messages, msg)
+		if trimmed[0] == '"' {
+			var s string
+			if err := json.Unmarshal(trimmed, &s); err != nil {
+				return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_preview_compaction: invalid content string: %s", sanitizeMCPError(err))}, ""
+			}
+			if tErr := addTextCheck("content", s); tErr != "" {
+				return nil, nil, tErr
+			}
+			msg.ContentVal = s
+			if rpcErr := addBlock(msg, &mcpPreviewBlock{
+				MsgIdx:       0,
+				BlockIdx:     0,
+				SubBlockIdx:  -1,
+				Role:         r,
+				BlockType:    "text",
+				IsToolResult: isMCPToolRole(r),
+				OrigText:     s,
+				applyCompacted: func(c string) {
+					msg.ContentVal = c
+				},
+			}); rpcErr != nil {
+				return nil, rpcErr, ""
+			}
+			return parsed, nil, ""
+		}
+		if trimmed[0] == '[' {
+			var arr []any
+			if err := json.Unmarshal(trimmed, &arr); err != nil {
+				return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_preview_compaction: invalid content array: %s", sanitizeMCPError(err))}, ""
+			}
+			msg.ContentVal = arr
+			if rpcErr, tErr := parseBlocksArray(msg, arr, "content"); rpcErr != nil || tErr != "" {
+				return nil, rpcErr, tErr
+			}
+			return parsed, nil, ""
+		}
+		return nil, &mcpRPCError{Code: -32602, Message: "invalid arguments for babel_preview_compaction: content must be a string or an array of content blocks"}, ""
+	}
+
+	parsed.Mode = mcpPreviewModeMessages
+	for i, rawMsg := range rawMessages {
+		trimmed := bytes.TrimSpace(rawMsg)
+		if len(trimmed) == 0 || trimmed[0] != '{' {
+			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_preview_compaction: messages[%d] must be a JSON object", i)}, ""
+		}
+		var mObj map[string]json.RawMessage
+		if err := json.Unmarshal(trimmed, &mObj); err != nil {
+			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_preview_compaction: messages[%d] decode failed: %s", i, sanitizeMCPError(err))}, ""
+		}
+		var msgRole, msgType, callID, toolCallID, name string
+		if raw, ok := mObj["role"]; ok {
+			_ = json.Unmarshal(raw, &msgRole)
+		}
+		if raw, ok := mObj["type"]; ok {
+			_ = json.Unmarshal(raw, &msgType)
+		}
+		if raw, ok := mObj["call_id"]; ok {
+			_ = json.Unmarshal(raw, &callID)
+		}
+		if raw, ok := mObj["tool_call_id"]; ok {
+			_ = json.Unmarshal(raw, &toolCallID)
+		}
+		if raw, ok := mObj["name"]; ok {
+			_ = json.Unmarshal(raw, &name)
+		}
+		msgRole = strings.TrimSpace(msgRole)
+		msgType = strings.TrimSpace(msgType)
+		effectiveCallID := firstNonEmpty(strings.TrimSpace(callID), strings.TrimSpace(toolCallID))
+		if msgRole == "" && strings.EqualFold(msgType, "function_call_output") {
+			msgRole = "tool"
+		}
+		if msgRole == "" {
+			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_preview_compaction: messages[%d].role must be non-empty", i)}, ""
+		}
+		if err := validateMCPIdentifier(fmt.Sprintf("messages[%d].role", i), msgRole, maxMCPIdentifierBytes); err != nil {
+			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_preview_compaction: %s", sanitizeMCPError(err))}, ""
+		}
+
+		msg := &mcpPreviewParsedMessage{
+			Index:    i,
+			Role:     msgRole,
+			CallID:   effectiveCallID,
+			ToolName: strings.TrimSpace(name),
+			RawType:  msgType,
+		}
+		parsed.Messages = append(parsed.Messages, msg)
+
+		// OpenAI Responses top-level function_call_output item
+		if strings.EqualFold(msgType, "function_call_output") {
+			if rawOut, ok := mObj["output"]; ok {
+				var outStr string
+				if err := json.Unmarshal(rawOut, &outStr); err != nil {
+					return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_preview_compaction: messages[%d].output must be a string", i)}, ""
+				}
+				if tErr := addTextCheck(fmt.Sprintf("messages[%d].output", i), outStr); tErr != "" {
+					return nil, nil, tErr
+				}
+				msg.HasOutput = true
+				msg.OutputVal = outStr
+				targetMsg := msg
+				if rpcErr := addBlock(msg, &mcpPreviewBlock{
+					MsgIdx:       i,
+					BlockIdx:     0,
+					SubBlockIdx:  -1,
+					Role:         msgRole,
+					BlockType:    "function_call_output",
+					IsToolResult: true,
+					CallID:       effectiveCallID,
+					ToolName:     msg.ToolName,
+					OrigText:     outStr,
+					applyCompacted: func(c string) {
+						targetMsg.OutputVal = c
+					},
+				}); rpcErr != nil {
+					return nil, rpcErr, ""
+				}
+				continue
+			}
+		}
+
+		// Gemini parts[] message
+		if rawParts, ok := mObj["parts"]; ok && len(bytes.TrimSpace(rawParts)) > 0 && !bytes.Equal(bytes.TrimSpace(rawParts), []byte("null")) {
+			var parts []any
+			if err := json.Unmarshal(rawParts, &parts); err != nil {
+				return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_preview_compaction: messages[%d].parts must be an array", i)}, ""
+			}
+			msg.HasParts = true
+			msg.PartsVal = parts
+			if rpcErr, tErr := parseBlocksArray(msg, parts, fmt.Sprintf("messages[%d].parts", i)); rpcErr != nil || tErr != "" {
+				return nil, rpcErr, tErr
+			}
+			continue
+		}
+
+		// Standard OpenAI / Anthropic content (string or array of blocks)
+		rawMsgContent, hasMsgContent := mObj["content"]
+		if !hasMsgContent || len(bytes.TrimSpace(rawMsgContent)) == 0 || bytes.Equal(bytes.TrimSpace(rawMsgContent), []byte("null")) {
+			msg.HasContent = true
+			msg.ContentVal = ""
+			targetMsg := msg
+			if rpcErr := addBlock(msg, &mcpPreviewBlock{
+				MsgIdx:       i,
+				BlockIdx:     0,
+				SubBlockIdx:  -1,
+				Role:         msgRole,
+				BlockType:    "text",
+				IsToolResult: isMCPToolRole(msgRole),
+				CallID:       effectiveCallID,
+				ToolName:     msg.ToolName,
+				OrigText:     "",
+				applyCompacted: func(c string) {
+					targetMsg.ContentVal = c
+				},
+			}); rpcErr != nil {
+				return nil, rpcErr, ""
+			}
+			continue
+		}
+		cTrim := bytes.TrimSpace(rawMsgContent)
+		msg.HasContent = true
+		if cTrim[0] == '"' {
+			var s string
+			if err := json.Unmarshal(cTrim, &s); err != nil {
+				return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_preview_compaction: messages[%d].content invalid string: %s", i, sanitizeMCPError(err))}, ""
+			}
+			if tErr := addTextCheck(fmt.Sprintf("messages[%d].content", i), s); tErr != "" {
+				return nil, nil, tErr
+			}
+			msg.ContentVal = s
+			targetMsg := msg
+			if rpcErr := addBlock(msg, &mcpPreviewBlock{
+				MsgIdx:       i,
+				BlockIdx:     0,
+				SubBlockIdx:  -1,
+				Role:         msgRole,
+				BlockType:    "text",
+				IsToolResult: isMCPToolRole(msgRole),
+				CallID:       effectiveCallID,
+				ToolName:     msg.ToolName,
+				OrigText:     s,
+				applyCompacted: func(c string) {
+					targetMsg.ContentVal = c
+				},
+			}); rpcErr != nil {
+				return nil, rpcErr, ""
+			}
+			continue
+		}
+		if cTrim[0] == '[' {
+			var arr []any
+			if err := json.Unmarshal(cTrim, &arr); err != nil {
+				return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_preview_compaction: messages[%d].content invalid array: %s", i, sanitizeMCPError(err))}, ""
+			}
+			msg.ContentVal = arr
+			if rpcErr, tErr := parseBlocksArray(msg, arr, fmt.Sprintf("messages[%d].content", i)); rpcErr != nil || tErr != "" {
+				return nil, rpcErr, tErr
+			}
+			continue
+		}
+		return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_preview_compaction: messages[%d].content must be a string or an array", i)}, ""
+	}
+	return parsed, nil, ""
 }
 
 func fetchVerifiedProxyLedger(verifiedAddr, rng string, limit int) (map[string]any, int, error) {
-	u := fmt.Sprintf("http://%s/api/ledger?range=%s", verifiedAddr, rng)
-	if limit > 0 {
-		u += fmt.Sprintf("&limit=%d", limit)
-	}
-	req, err := http.NewRequest(http.MethodGet, u, nil)
+	bodyBytes, statusCode, err := fetchVerifiedProxyLedgerRaw(verifiedAddr, rng, limit)
 	if err != nil {
-		return nil, 0, err
-	}
-	if authTok := strings.TrimSpace(os.Getenv("BABEL_AUTH_TOKEN")); authTok != "" {
-		req.Header.Set("X-Babel-Auth-Token", authTok)
-		req.Header.Set("Authorization", "Bearer "+authTok)
-	}
-	client := newLocalProbeHTTPClient(verifiedAddr, 5*time.Second)
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer resp.Body.Close()
-	bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	if readErr != nil {
-		return nil, resp.StatusCode, readErr
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, resp.StatusCode, fmt.Errorf("/api/ledger returned HTTP %d: %s", resp.StatusCode, sanitizeMCPText(string(bodyBytes), 200))
+		return nil, statusCode, err
 	}
 	var doc map[string]any
 	if err := json.Unmarshal(bodyBytes, &doc); err != nil {
-		return nil, resp.StatusCode, err
+		return nil, statusCode, err
 	}
-	return doc, resp.StatusCode, nil
+	return doc, statusCode, nil
 }
 
-func runMCPPreviewCompaction(messages []mcpPreviewMessage, encoding, distillMode string, keepRecent int, requiredKeywords []string) map[string]any {
+func mcpPreviewMethodRank(method string) int {
+	switch method {
+	case "code_block_dedup":
+		return 6
+	case "distill_tool_result":
+		return 5
+	case "local_fast":
+		return 4
+	case "kept_recent_tool_result":
+		return 3
+	case "code_block_anchor":
+		return 2
+	case "preserved_non_text":
+		return 1
+	default:
+		return 0
+	}
+}
+
+func runMCPPreviewCompactionInput(parsed *mcpPreviewParsedInput, encoding, distillMode string, keepRecent int, requiredKeywords []string) map[string]any {
 	startedAt := time.Now()
-	var toolIndices []int
-	for i, m := range messages {
-		if strings.EqualFold(strings.TrimSpace(m.Role), "tool") || strings.EqualFold(strings.TrimSpace(m.Role), "tool_result") {
-			toolIndices = append(toolIndices, i)
+
+	// 1. Identify logical tool-result message turns to protect the newest keepRecent turns.
+	var toolMsgIndices []int
+	for _, msg := range parsed.Messages {
+		hasToolBlk := false
+		for _, blk := range msg.Blocks {
+			if blk.IsToolResult {
+				hasToolBlk = true
+				break
+			}
+		}
+		if hasToolBlk {
+			toolMsgIndices = append(toolMsgIndices, msg.Index)
 		}
 	}
 	keepSet := make(map[int]bool, keepRecent)
-	if keepRecent > 0 && len(toolIndices) > 0 {
-		start := len(toolIndices) - keepRecent
+	if keepRecent > 0 && len(toolMsgIndices) > 0 {
+		start := len(toolMsgIndices) - keepRecent
 		if start < 0 {
 			start = 0
 		}
-		for _, idx := range toolIndices[start:] {
+		for _, idx := range toolMsgIndices[start:] {
 			keepSet[idx] = true
 		}
 	}
 
-	outMsgs := make([]map[string]any, 0, len(messages))
+	// 2. Run cross-turn code-block deduplication (matching live proxy compression.DeduplicateCodeBlocksAcrossTurns).
+	codeDedupRewritten := make(map[*mcpPreviewBlock]string)
+	codeDedupAnchors := make(map[*mcpPreviewBlock]bool)
+	codeDedupFolds := 0
+	if len(parsed.Messages) >= 2 || len(parsed.Blocks) >= 2 {
+		dedupBlocks := make([]*mcpPreviewBlock, 0, len(parsed.Blocks))
+		turns := make([]compression.CodeBlockTurn, 0, len(parsed.Blocks))
+		for _, blk := range parsed.Blocks {
+			if blk.PreservedNonText || blk.OrigText == "" {
+				continue
+			}
+			roleLower := strings.ToLower(strings.TrimSpace(blk.Role))
+			isSystemAnchor := roleLower == "system" || roleLower == "developer"
+			mutable := !isSystemAnchor && !(blk.IsToolResult && keepSet[blk.MsgIdx])
+			slotGroup := len(turns) + 1
+			dedupBlocks = append(dedupBlocks, blk)
+			turns = append(turns, compression.CodeBlockTurn{
+				Text:                blk.OrigText,
+				TurnIndex:           blk.MsgIdx + 1,
+				SlotGroup:           slotGroup,
+				CallID:              blk.CallID,
+				ToolName:            blk.ToolName,
+				Mutable:             mutable,
+				ImmutableAnchorOnly: isSystemAnchor,
+			})
+		}
+		if len(turns) >= 2 {
+			dedupRes := compression.DeduplicateCodeBlocksAcrossTurns(turns, false)
+			adoptedVictims := make(map[int]bool, len(dedupRes.Rewritten))
+			for k, rewritten := range dedupRes.Rewritten {
+				if k < 0 || k >= len(dedupBlocks) {
+					continue
+				}
+				blk := dedupBlocks[k]
+				if len(rewritten) >= len(blk.OrigText) {
+					continue
+				}
+				origTok := countProxyTokens(blk.OrigText, encoding)
+				compTok := countProxyTokens(rewritten, encoding)
+				if origTok > 0 && compTok < origTok {
+					codeDedupRewritten[blk] = rewritten
+					adoptedVictims[k] = true
+				}
+			}
+			for _, fold := range dedupRes.Folds {
+				if adoptedVictims[fold.TurnIdx] {
+					codeDedupFolds++
+					if fold.AnchorTurnIdx >= 0 && fold.AnchorTurnIdx < len(dedupBlocks) {
+						codeDedupAnchors[dedupBlocks[fold.AnchorTurnIdx]] = true
+					}
+				}
+			}
+		}
+	}
+
+	// 3. Compact each block deterministically (<1ms, zero LLM, strictly read-only) and redact secrets.
+	outBlocks := make([]map[string]any, 0, len(parsed.Blocks))
 	totalOrig := 0
 	totalComp := 0
-	for i, m := range messages {
-		isTool := strings.EqualFold(strings.TrimSpace(m.Role), "tool") || strings.EqualFold(strings.TrimSpace(m.Role), "tool_result")
-		comp := m.Content
+
+	for _, blk := range parsed.Blocks {
+		if blk.PreservedNonText {
+			blk.Method = "preserved_non_text"
+			outBlocks = append(outBlocks, map[string]any{
+				"index":              blk.GlobalIdx,
+				"message_index":      blk.MsgIdx,
+				"block_index":        blk.BlockIdx,
+				"role":               sanitizeMCPText(blk.Role, 64),
+				"block_type":         sanitizeMCPText(blk.BlockType, 64),
+				"preserved_non_text": true,
+				"orig_tokens":        0,
+				"comp_tokens":        0,
+				"saved_tokens":       0,
+				"saved_pct":          0.0,
+				"changed":            false,
+				"method":             blk.Method,
+			})
+			continue
+		}
+
+		comp := blk.OrigText
 		origTok, compTok := 0, 0
 		changed := false
 		method := "passthrough"
 
-		if isTool && keepSet[i] {
-			origTok = countProxyTokens(m.Content, encoding)
+		if blk.IsToolResult && keepSet[blk.MsgIdx] {
+			origTok = countProxyTokens(blk.OrigText, encoding)
 			compTok = origTok
 			method = "kept_recent_tool_result"
-		} else if isTool && distillMode != "off" {
-			dOut, dOrig, dComp, dChanged := distillToolResultDeterministic(m.Content, encoding, distillMode)
+		} else if rewritten, ok := codeDedupRewritten[blk]; ok {
+			origTok = countProxyTokens(blk.OrigText, encoding)
+			compTok = countProxyTokens(rewritten, encoding)
+			comp = rewritten
+			changed = true
+			method = "code_block_dedup"
+		} else if codeDedupAnchors[blk] {
+			origTok = countProxyTokens(blk.OrigText, encoding)
+			compTok = origTok
+			method = "code_block_anchor"
+		} else if blk.IsToolResult && distillMode != "off" {
+			dOut, dOrig, dComp, dChanged := distillToolResultDeterministic(blk.OrigText, encoding, distillMode)
 			if dChanged && strings.TrimSpace(dOut) != "" && dComp < dOrig {
 				comp, origTok, compTok, changed = dOut, dOrig, dComp, true
 				method = "distill_tool_result"
 			} else {
-				lOut, lOrig, lComp, lChanged := localCompressToolResult(m.Content, encoding, requiredKeywords)
+				lOut, lOrig, lComp, lChanged := localCompressToolResult(blk.OrigText, encoding, requiredKeywords)
 				if lChanged && strings.TrimSpace(lOut) != "" && lComp < lOrig {
 					comp, origTok, compTok, changed = lOut, lOrig, lComp, true
 					method = "local_fast"
 				} else {
 					origTok = dOrig
 					if origTok <= 0 {
-						origTok = countProxyTokens(m.Content, encoding)
+						origTok = countProxyTokens(blk.OrigText, encoding)
 					}
 					compTok = origTok
 				}
 			}
-		} else {
-			lOut, lOrig, lComp, lChanged := localCompressDeterministic(m.Content, encoding, requiredKeywords)
+		} else if blk.IsToolResult {
+			lOut, lOrig, lComp, lChanged := localCompressToolResult(blk.OrigText, encoding, requiredKeywords)
 			if lChanged && strings.TrimSpace(lOut) != "" && lComp < lOrig {
 				comp, origTok, compTok, changed = lOut, lOrig, lComp, true
 				method = "local_fast"
 			} else {
 				origTok = lOrig
 				if origTok <= 0 {
-					origTok = countProxyTokens(m.Content, encoding)
+					origTok = countProxyTokens(blk.OrigText, encoding)
+				}
+				compTok = origTok
+			}
+		} else {
+			lOut, lOrig, lComp, lChanged := localCompressDeterministic(blk.OrigText, encoding, requiredKeywords)
+			if lChanged && strings.TrimSpace(lOut) != "" && lComp < lOrig {
+				comp, origTok, compTok, changed = lOut, lOrig, lComp, true
+				method = "local_fast"
+			} else {
+				origTok = lOrig
+				if origTok <= 0 {
+					origTok = countProxyTokens(blk.OrigText, encoding)
 				}
 				compTok = origTok
 			}
 		}
-		if isTool && keepSet[i] && !changed {
-			method = "kept_recent_tool_result"
+
+		safeComp := sanitizeMCPMultilineText(comp)
+		blk.CompText = safeComp
+		blk.OrigTokens = origTok
+		blk.CompTokens = compTok
+		blk.Changed = changed
+		blk.Method = method
+		if blk.applyCompacted != nil {
+			blk.applyCompacted(safeComp)
+		}
+
+		savedBlk := origTok - compTok
+		blkPct := 0.0
+		if origTok > 0 {
+			blkPct = math.Round((float64(savedBlk)*100.0/float64(origTok))*100) / 100
 		}
 		totalOrig += origTok
 		totalComp += compTok
-		outMsgs = append(outMsgs, map[string]any{
-			"index":            i,
-			"role":             m.Role,
-			"content":          comp,
-			"original_tokens":  origTok,
-			"compacted_tokens": compTok,
-			"saved_tokens":     origTok - compTok,
-			"changed":          changed,
-			"method":           method,
-		})
+
+		blockEntry := map[string]any{
+			"index":              blk.GlobalIdx,
+			"message_index":      blk.MsgIdx,
+			"block_index":        blk.BlockIdx,
+			"role":               sanitizeMCPText(blk.Role, 64),
+			"block_type":         sanitizeMCPText(blk.BlockType, 64),
+			"preserved_non_text": false,
+			"orig_tokens":        origTok,
+			"comp_tokens":        compTok,
+			"saved_tokens":       savedBlk,
+			"saved_pct":          blkPct,
+			"changed":            changed,
+			"method":             method,
+			"preview":            sanitizeMCPText(safeComp, 240),
+		}
+		if blk.SubBlockIdx >= 0 {
+			blockEntry["sub_block_index"] = blk.SubBlockIdx
+		}
+		outBlocks = append(outBlocks, blockEntry)
 	}
+
+	// 4. Reconstruct redacted message summaries (preserving backward-compatible messages[] shape).
+	outMsgs := make([]map[string]any, 0, len(parsed.Messages))
+	for _, msg := range parsed.Messages {
+		msgOrig, msgComp := 0, 0
+		msgChanged := false
+		msgMethod := "passthrough"
+		for _, blk := range msg.Blocks {
+			msgOrig += blk.OrigTokens
+			msgComp += blk.CompTokens
+			if blk.Changed {
+				msgChanged = true
+			}
+			if mcpPreviewMethodRank(blk.Method) > mcpPreviewMethodRank(msgMethod) {
+				msgMethod = blk.Method
+			}
+		}
+		msgSaved := msgOrig - msgComp
+		msgPct := 0.0
+		if msgOrig > 0 {
+			msgPct = math.Round((float64(msgSaved)*100.0/float64(msgOrig))*100) / 100
+		}
+		mOut := map[string]any{
+			"index":            msg.Index,
+			"role":             sanitizeMCPText(msg.Role, 64),
+			"original_tokens":  msgOrig,
+			"orig_tokens":      msgOrig,
+			"compacted_tokens": msgComp,
+			"comp_tokens":      msgComp,
+			"saved_tokens":     msgSaved,
+			"saved_pct":        msgPct,
+			"changed":          msgChanged,
+			"method":           msgMethod,
+		}
+		if msg.HasOutput {
+			mOut["type"] = sanitizeMCPText(msg.RawType, 64)
+			if msg.CallID != "" {
+				mOut["call_id"] = sanitizeMCPText(msg.CallID, 128)
+			}
+			mOut["output"] = sanitizeMCPMultilineText(msg.OutputVal)
+			mOut["content"] = sanitizeMCPMultilineText(msg.OutputVal)
+		} else if msg.HasParts {
+			mOut["parts"] = redactMCPJSONValue(msg.PartsVal)
+		} else {
+			mOut["content"] = redactMCPJSONValue(msg.ContentVal)
+		}
+		outMsgs = append(outMsgs, mOut)
+	}
+
 	saved := totalOrig - totalComp
 	pct := 0.0
 	if totalOrig > 0 {
-		pct = float64(saved) * 100.0 / float64(totalOrig)
+		pct = math.Round((float64(saved)*100.0/float64(totalOrig))*100) / 100
 	}
-	return map[string]any{
+	res := map[string]any{
 		"token_encoding":           normalizeTokenEncoding(encoding),
 		"tool_result_distill":      distillMode,
 		"keep_recent_tool_results": keepRecent,
+		"orig_tokens":              totalOrig,
 		"original_tokens":          totalOrig,
+		"comp_tokens":              totalComp,
 		"compacted_tokens":         totalComp,
 		"saved_tokens":             saved,
-		"savings_pct":              math.Round(pct*100) / 100,
+		"saved_pct":                pct,
+		"savings_pct":              pct,
+		"code_block_dedup_folds":   codeDedupFolds,
 		"elapsed_ms":               time.Since(startedAt).Milliseconds(),
+		"blocks":                   outBlocks,
 		"messages":                 outMsgs,
 	}
+	if parsed.Mode == mcpPreviewModeText && len(parsed.Messages) == 1 {
+		res["compacted"] = redactMCPJSONValue(parsed.Messages[0].ContentVal)
+	}
+	if parsed.Mode == mcpPreviewModeContent && len(parsed.Messages) == 1 {
+		res["content"] = redactMCPJSONValue(parsed.Messages[0].ContentVal)
+	}
+	return res
 }
 
 func mcpResourceDefinitions() []map[string]any {

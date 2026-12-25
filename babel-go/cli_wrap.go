@@ -486,6 +486,8 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	serveAddr := fs.String("serve", "", cliText("复用运行中的本机代理地址或指定临时代理监听地址（默认自动探测已有 127.0.0.1:8080 或 127.0.0.1:0）", "Reuse a running local proxy address or bind an ephemeral proxy (default: auto-probe 127.0.0.1:8080 or 127.0.0.1:0)"))
 	profileName := fs.String("profile", "", cliText("指定使用的已保存配置方案名称", "Saved profile name to use"))
+	presetFlag := fs.String("preset", "", cliText("临时代理策略预设：local_only | instant | balanced", "Strategy preset for ephemeral proxy: local_only | instant | balanced"))
+	toolResultDistillFlag := fs.String("tool-result-distill", "", cliText("历史工具结果蒸馏模式：off | epoch | aggressive", "Historical tool-result distillation mode: off | epoch | aggressive"))
 	upstreamURL := fs.String("upstream-url", "", cliText("透明代理默认上游基址（会话级覆盖）", "Default proxy upstream base URL (session override)"))
 	upstreamOpenAI := fs.String("upstream-openai", "", cliText("OpenAI (/v1/*) 专属上游基址（会话级覆盖）", "OpenAI (/v1/*) upstream base URL (session override)"))
 	upstreamAnthropic := fs.String("upstream-anthropic", "", cliText("Anthropic (/v1/messages) 专属上游基址（会话级覆盖）", "Anthropic (/v1/messages) upstream base URL (session override)"))
@@ -516,10 +518,9 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	initDiskCache()
-	_, _ = reloadDomains()
-
 	var (
+		presetOverride              *string
+		toolResultDistillOverride   *string
 		upstreamURLOverride         *string
 		upstreamOpenAIOverride      *string
 		upstreamAnthropicOverride   *string
@@ -538,6 +539,10 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	)
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
+		case "preset":
+			presetOverride = presetFlag
+		case "tool-result-distill":
+			toolResultDistillOverride = toolResultDistillFlag
 		case "upstream-url":
 			upstreamURLOverride = upstreamURL
 		case "upstream-openai":
@@ -570,6 +575,27 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			toolResultKeepOverride = toolResultKeepFlag
 		}
 	})
+
+	var normPreset, normDistill string
+	if presetOverride != nil {
+		var err error
+		normPreset, err = validateWrapPreset(*presetOverride)
+		if err != nil {
+			fmt.Fprintf(stderr, "[Error] %v\n", err)
+			return 2
+		}
+	}
+	if toolResultDistillOverride != nil {
+		var err error
+		normDistill, err = validateWrapToolResultDistill(*toolResultDistillOverride)
+		if err != nil {
+			fmt.Fprintf(stderr, "[Error] %v\n", err)
+			return 2
+		}
+	}
+
+	initDiskCache()
+	_, _ = reloadDomains()
 
 	hasSessionOverrides := false
 	fs.Visit(func(f *flag.Flag) {
@@ -607,8 +633,8 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if existingAddr, token, alive := checkRunningBabelProxyWithToken(normalizedServe); alive {
 			if hasSessionOverrides {
 				fmt.Fprintf(stderr, cliText(
-					"[Error] 目标代理 %s 已在运行中，不能同时指定会话覆盖参数（如 -dry-run / -profile / -upstream-*）静默复用；请省略 -serve 以启动隔离临时代理，或移除覆盖参数。\n",
-					"[Error] Target proxy %s is already running and cannot be reused with session override flags (e.g. -dry-run / -profile / -upstream-*); omit -serve to launch an isolated ephemeral proxy, or remove the override flags.\n",
+					"[Error] 目标代理 %s 已在运行中，不能同时指定会话覆盖参数（如 -preset / -tool-result-distill / -dry-run / -profile / -upstream-*）静默复用；请省略 -serve 以启动隔离临时代理，或移除覆盖参数。\n",
+					"[Error] Target proxy %s is already running and cannot be reused with session override flags (e.g. -preset / -tool-result-distill / -dry-run / -profile / -upstream-*); omit -serve to launch an isolated ephemeral proxy, or remove the override flags.\n",
 				), existingAddr)
 				return 2
 			}
@@ -624,6 +650,26 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			proxyAddr = existingAddr
 			reusedToken = token
 			reused = true
+		}
+	} else if (normPreset != "" || normDistill != "") && !*quiet {
+		var policyParts []string
+		if normPreset != "" {
+			policyParts = append(policyParts, "preset="+normPreset)
+		}
+		if normDistill != "" {
+			policyParts = append(policyParts, "tool_result_distill="+normDistill)
+		}
+		reuseTarget := firstNonEmpty(normalizedEnvServe, defaultWrapReuseAddr)
+		if existingAddr, _, alive := checkRunningBabelProxyWithToken(reuseTarget); alive {
+			fmt.Fprintf(stderr, cliText(
+				"[babel wrap] 提示：已指定策略覆盖 (%s)，将启动独立临时代理（不复用运行中代理 %s）。\n",
+				"[babel wrap] Notice: explicit policy override (%s) active; launching an isolated ephemeral proxy instead of reusing %s.\n",
+			), strings.Join(policyParts, ", "), existingAddr)
+		} else {
+			fmt.Fprintf(stderr, cliText(
+				"[babel wrap] 提示：已为临时代理应用会话策略覆盖 (%s)。\n",
+				"[babel wrap] Notice: applying session policy override (%s) to isolated ephemeral proxy.\n",
+			), strings.Join(policyParts, ", "))
 		}
 	}
 	if proxyAddr == "" {
@@ -671,6 +717,12 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return 1
 		}
 		defer shutdown()
+		if normPreset != "" || normDistill != "" {
+			if err := applyWrapRuntimePolicy(normPreset, normDistill); err != nil {
+				fmt.Fprintf(stderr, "[Error] %s: %v\n", cliText("应用临时代理策略失败", "failed to apply wrap proxy policy"), err)
+				return 1
+			}
+		}
 	}
 
 	if dAddr, _, dErr := localProbeAddress(proxyAddr); dErr == nil {
@@ -712,6 +764,12 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			}
 			if len(beforeStats.ProxySpeed.DefaultDomains) > 0 {
 				statusSuffix += " [domains=" + strings.Join(beforeStats.ProxySpeed.DefaultDomains, ",") + "]"
+			}
+			if normPreset != "" {
+				statusSuffix += " [preset=" + normPreset + "]"
+			}
+			if normDistill != "" {
+				statusSuffix += " [distill=" + firstNonEmpty(beforeStats.ProxySpeed.ToolResultDistill, normDistill) + "]"
 			}
 		}
 		fmt.Fprintf(stderr, "[babel wrap] %s %s%s -> %s\n", modeLabel, proxyURL, statusSuffix, strings.Join(cmdArgs, " "))
@@ -836,9 +894,64 @@ func deriveWrapUpstreams(p Profile, explicit map[string]bool, getenv func(string
 	return out
 }
 
+func validateWrapPreset(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case StrategyPresetLocalOnly:
+		return StrategyPresetLocalOnly, nil
+	case StrategyPresetInstant:
+		return StrategyPresetInstant, nil
+	case StrategyPresetBalanced:
+		return StrategyPresetBalanced, nil
+	default:
+		return "", fmt.Errorf(cliText(
+			"无效的 --preset 值 %q（仅支持 local_only / instant / balanced）",
+			"invalid --preset value %q (expected local_only, instant, or balanced)",
+		), raw)
+	}
+}
+
+func validateWrapToolResultDistill(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "off", "epoch", "aggressive":
+		return strings.ToLower(strings.TrimSpace(raw)), nil
+	default:
+		return "", fmt.Errorf(cliText(
+			"无效的 --tool-result-distill 值 %q（仅支持 off / epoch / aggressive）",
+			"invalid --tool-result-distill value %q (expected off, epoch, or aggressive)",
+		), raw)
+	}
+}
+
+func applyWrapRuntimePolicy(preset, toolResultDistill string) error {
+	var patches []sourcedValidatedPatch
+	var normPreset string
+	if trimmed := strings.TrimSpace(preset); trimmed != "" {
+		norm, vPreset, hasPatch, err := resolveStrategyPresetPatchWithPrecedence(trimmed)
+		if err != nil {
+			return err
+		}
+		normPreset = norm
+		if hasPatch {
+			patches = append(patches, sourcedValidatedPatch{patch: vPreset, source: "preset:" + norm})
+		}
+	}
+	if trimmed := strings.TrimSpace(toolResultDistill); trimmed != "" {
+		vDistill, err := validateProxyPolicyPatch(proxyPolicyPatch{ToolResultDistill: &trimmed})
+		if err != nil {
+			return err
+		}
+		patches = append(patches, sourcedValidatedPatch{patch: vDistill, source: "cli_flag"})
+	}
+	if len(patches) > 0 || normPreset != "" {
+		publishProxyPolicyAtomically(normPreset, patches...)
+	}
+	return nil
+}
+
 type wrapProxyStats struct {
-	ProxyMode string `json:"proxy_mode"`
-	Profile   struct {
+	ProxyMode       string `json:"proxy_mode"`
+	EffectivePreset string `json:"effective_preset"`
+	Profile         struct {
 		Name              string `json:"name"`
 		Model             string `json:"model"`
 		UpstreamURL       string `json:"upstream_url"`
@@ -847,11 +960,12 @@ type wrapProxyStats struct {
 		UpstreamGemini    string `json:"upstream_gemini"`
 	} `json:"profile"`
 	ProxySpeed struct {
-		DryRun           bool     `json:"dry_run"`
-		ProxyMode        string   `json:"proxy_mode"`
-		SkipCacheControl bool     `json:"skip_cache_control"`
-		DefaultDomains   []string `json:"default_domains"`
-		ToolResultKeep   int      `json:"tool_result_keep_recent"`
+		DryRun            bool     `json:"dry_run"`
+		ProxyMode         string   `json:"proxy_mode"`
+		SkipCacheControl  bool     `json:"skip_cache_control"`
+		DefaultDomains    []string `json:"default_domains"`
+		ToolResultKeep    int      `json:"tool_result_keep_recent"`
+		ToolResultDistill string   `json:"tool_result_distill"`
 	} `json:"proxy_speed"`
 	PersistenceHealth struct {
 		Status    string `json:"status"`

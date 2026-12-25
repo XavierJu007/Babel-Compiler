@@ -192,6 +192,8 @@ var cliKnownSubcommands = []string{
 	"upgrade",
 	"daemon",
 	"status",
+	"ledger",
+	"stats",
 	"serve",
 	"config",
 	"cache",
@@ -341,6 +343,8 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 		return runDaemonCommand(rest[1:], stdin, stdout, stderr)
 	case "status":
 		return runStatusCommand(rest[1:], stdout, stderr)
+	case "ledger", "stats":
+		return runCLILedger(rest[1:], stdout, stderr)
 	case "serve":
 		return runCLIServe(rest[1:], stdout, stderr)
 	case "config":
@@ -1690,6 +1694,7 @@ func printRootHelp(stdout, stderr io.Writer) {
 			enTitle: "Proxy & Runtime",
 			entries: []helpEntry{
 				{"status", "查看代理运行状态、指标、ROI 与版本更新提示", "Show running proxy status, metrics, ROI & update notice"},
+				{"ledger", "查看代理成本与节省账本（别名 stats；支持 --range/--json/--csv 与离线回退）", "Show proxy cost ledger & savings ROI (alias stats; --range/--json/--csv, offline fallback)"},
 				{"daemon", "列出或停止本机运行中的 Babel 代理实例（list / stop）", "List or stop running local Babel proxy daemons (list / stop)"},
 				{"service", "生成、安装或卸载用户级系统后台服务（print / install / uninstall）", "Print, install, or uninstall OS background service unit"},
 			},
@@ -1823,6 +1828,20 @@ func printSubcommandHelp(topic string, stdout, stderr io.Writer) bool {
 			[]string{"babel status", "babel status --json"},
 		)
 		return true
+	case "ledger", "stats":
+		printTopic(
+			"babel ledger [--range 1h|24h|7d] [--serve addr] [--json | --csv]",
+			"查看代理成本账本、Token 实际节省、净美元 ROI、Top 客户端/模型/协议与未压缩原因分布（别名: babel stats；代理离线时自动只读回退到本地账本）。",
+			"Inspect proxy cost ledger, actual token savings, net USD ROI, top clients/models/protocols, and why-not-compressed breakdown (alias: babel stats; falls back read-only to local ledger file when proxy is offline).",
+			[][2]string{
+				{"--range <1h|24h|7d>", cliText("统计时间窗口（默认 24h）", "Time window (default 24h)")},
+				{"--serve <addr>", cliText("本地环回代理地址（默认 BABEL_SERVE_ADDR 或 127.0.0.1:8080）", "Loopback proxy address (default BABEL_SERVE_ADDR or 127.0.0.1:8080)")},
+				{"--json", cliText("输出与 /api/ledger 对齐的结构化 JSON", "Output structured JSON matching /api/ledger")},
+				{"--csv", cliText("输出带 UTF-8 BOM 与公式注入防护的 CSV", "Output UTF-8 BOM CSV with formula-injection protection")},
+			},
+			[]string{"babel ledger", "babel stats --range 7d", "babel ledger --json", "babel ledger --range 1h --csv > ledger.csv"},
+		)
+		return true
 	case "daemon", "daemons":
 		printTopic(
 			"babel daemon [list | stop <pid|addr|all>] [--json]",
@@ -1922,9 +1941,15 @@ func printSubcommandHelp(topic string, stdout, stderr io.Writer) bool {
 			[][2]string{
 				{"-serve <addr>", cliText("指定已有代理地址（默认 127.0.0.1:8080）", "Target running proxy address (default 127.0.0.1:8080)")},
 				{"-profile <name>", cliText("临时代理使用的模型方案", "Profile for ephemeral proxy")},
+				{"--preset <name>", cliText("临时代理策略预设：local_only | instant | balanced（启动隔离临时代理）", "Strategy preset for ephemeral proxy: local_only | instant | balanced (forces isolated ephemeral proxy)")},
+				{"--tool-result-distill <m>", cliText("历史工具输出蒸馏模式：off | epoch | aggressive（启动隔离临时代理）", "Historical tool-result distillation: off | epoch | aggressive (forces isolated ephemeral proxy)")},
 				{"-dry-run", cliText("以 Dry-Run 模式运行临时代理", "Start ephemeral proxy in Dry-Run mode")},
 			},
-			[]string{"babel wrap -- claude", "babel wrap -serve 127.0.0.1:8081 -- codex"},
+			[]string{
+				"babel wrap -- claude",
+				"babel wrap --preset local_only --tool-result-distill off -- claude",
+				"babel wrap -serve 127.0.0.1:8081 -- codex",
+			},
 		)
 		return true
 	case "doctor":

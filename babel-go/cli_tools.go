@@ -445,6 +445,8 @@ func renderCLICompletion(shell string) (string, error) {
 		{"init", "Interactive or --yes setup wizard for upstreams, preset, and compiler"},
 		{"serve", "Start local transparent proxy and Web console"},
 		{"status", "Show running proxy status, metrics, ROI, and update notice"},
+		{"ledger", "Show proxy cost ledger, token savings, and USD ROI (alias: stats)"},
+		{"stats", "Alias for ledger"},
 		{"upgrade", "Self-update Babel binary to the latest release"},
 		{"update", "Alias for upgrade"},
 		{"install", "Wire Babel proxy or MCP server into coding agents"},
@@ -535,11 +537,13 @@ func renderCLICompletion(shell string) (string, error) {
 	uninstallFlags := []string{"--target", "--yes", "-y", "--keep-cli", "--json"}
 	upgradeFlags := []string{"--check", "--force", "-f", "--no-refresh", "--json"}
 	statusFlags := []string{"-serve", "--json"}
+	ledgerFlags := []string{"--range", "--serve", "--json", "--csv"}
 	doctorFlags := []string{"-profile", "-serve", "-probe", "-json"}
 	analyzeFlags := []string{"-f", "-glob", "-encoding", "-profile", "-json"}
 	mcpFlags := []string{"-profile", "-strategy", "-timeout", "--stdio"}
 	wrapFlags := []string{
-		"-serve", "-profile", "-upstream-url", "-upstream-openai", "-upstream-anthropic",
+		"-serve", "-profile", "--preset", "--tool-result-distill",
+		"-upstream-url", "-upstream-openai", "-upstream-anthropic",
 		"-upstream-gemini", "-disable-thinking", "-reasoning-effort", "-dry-run",
 		"-compile-budget", "-async-warmup", "-local-fast", "-skip-cache-control",
 		"-compress-developer", "-compress-tool-results", "-proxy-domains",
@@ -597,6 +601,14 @@ _babel_complete() {
       ;;
     --config)
       COMPREPLY=( $(compgen -f -- "$cur") )
+      return
+      ;;
+    --range|-range)
+      COMPREPLY=( $(compgen -W "1h 24h 7d" -- "$cur") )
+      return
+      ;;
+    --tool-result-distill|-tool-result-distill)
+      COMPREPLY=( $(compgen -W "off epoch aggressive" -- "$cur") )
       return
       ;;
   esac
@@ -675,6 +687,7 @@ _babel_complete() {
     uninstall) COMPREPLY=( $(compgen -W "%s" -- "$cur") ); return ;;
     upgrade|update) COMPREPLY=( $(compgen -W "%s" -- "$cur") ); return ;;
     status) COMPREPLY=( $(compgen -W "%s" -- "$cur") ); return ;;
+    ledger|stats) COMPREPLY=( $(compgen -W "%s" -- "$cur") ); return ;;
     doctor) COMPREPLY=( $(compgen -W "%s" -- "$cur") ); return ;;
     analyze) COMPREPLY=( $(compgen -W "%s" -- "$cur") ); return ;;
     mcp) COMPREPLY=( $(compgen -W "%s" -- "$cur") ); return ;;
@@ -696,7 +709,7 @@ complete -F _babel_complete babel babel.exe
 			join(serviceActions), join(serviceFlags),
 			join(helpTopics),
 			join(serveFlags), join(initFlags), join(installFlags), join(uninstallFlags),
-			join(upgradeFlags), join(statusFlags), join(doctorFlags), join(analyzeFlags),
+			join(upgradeFlags), join(statusFlags), join(ledgerFlags), join(doctorFlags), join(analyzeFlags),
 			join(mcpFlags), join(wrapFlags), join(versionFlags),
 			flagList), nil
 	case "zsh":
@@ -749,6 +762,8 @@ _babel() {
   case "$prev" in
     --lang) _values 'lang' zh en; return ;;
     --config) _files; return ;;
+    --range|-range) _values 'range' 1h 24h 7d; return ;;
+    --tool-result-distill|-tool-result-distill) _values 'mode' off epoch aggressive; return ;;
   esac
   if [[ -z "$cmd" ]]; then
     if [[ "${words[$CURRENT]}" == -* ]]; then
@@ -810,6 +825,7 @@ _babel() {
     uninstall) _values 'flags' %s; return ;;
     upgrade|update) _values 'flags' %s; return ;;
     status) _values 'flags' %s; return ;;
+    ledger|stats) _values 'flags' %s; return ;;
     doctor) _values 'flags' %s; return ;;
     analyze) _values 'flags' %s; return ;;
     mcp) _values 'flags' %s; return ;;
@@ -828,7 +844,7 @@ compdef _babel babel
 			join(serviceActions), join(serviceFlags),
 			join(helpTopics),
 			join(serveFlags), join(initFlags), join(installFlags), join(uninstallFlags),
-			join(upgradeFlags), join(statusFlags), join(doctorFlags), join(analyzeFlags),
+			join(upgradeFlags), join(statusFlags), join(ledgerFlags), join(doctorFlags), join(analyzeFlags),
 			join(mcpFlags), join(wrapFlags), join(versionFlags)), nil
 	case "fish":
 		var b strings.Builder
@@ -861,7 +877,15 @@ compdef _babel babel
 				extra := ""
 				switch f {
 				case "--preset":
-					extra = "-x -a 'local_only instant balanced custom'"
+					if cond == "__fish_seen_subcommand_from wrap" {
+						extra = "-x -a 'local_only instant balanced'"
+					} else {
+						extra = "-x -a 'local_only instant balanced custom'"
+					}
+				case "--range":
+					extra = "-x -a '1h 24h 7d'"
+				case "--tool-result-distill":
+					extra = "-x -a 'off epoch aggressive'"
 				case "-encoding":
 					extra = "-x -a 'estimate cl100k_base o200k_base'"
 				case "-strategy":
@@ -909,6 +933,7 @@ compdef _babel babel
 		emitFishFlagList("__fish_seen_subcommand_from uninstall", uninstallFlags)
 		emitFishFlagList("__fish_seen_subcommand_from upgrade update", upgradeFlags)
 		emitFishFlagList("__fish_seen_subcommand_from status", statusFlags)
+		emitFishFlagList("__fish_seen_subcommand_from ledger stats", ledgerFlags)
 		emitFishFlagList("__fish_seen_subcommand_from doctor", doctorFlags)
 		emitFishFlagList("__fish_seen_subcommand_from analyze", analyzeFlags)
 		emitFishFlagList("__fish_seen_subcommand_from mcp", mcpFlags)
@@ -946,6 +971,8 @@ Register-ArgumentCompleter -Native -CommandName @('babel', 'babel.exe') -ScriptB
     'upgrade'    = @(%s)
     'update'     = @(%s)
     'status'     = @(%s)
+    'ledger'     = @(%s)
+    'stats'      = @(%s)
     'doctor'     = @(%s)
     'analyze'    = @(%s)
     'mcp'        = @(%s)
@@ -1016,7 +1043,7 @@ Register-ArgumentCompleter -Native -CommandName @('babel', 'babel.exe') -ScriptB
 			psArray(daemonActions), psArray(daemonActions), psArray(serviceActions),
 			psArray(helpTopics), psArray(serveFlags), psArray(initFlags), psArray(installFlags),
 			psArray(uninstallFlags), psArray(upgradeFlags), psArray(upgradeFlags),
-			psArray(statusFlags), psArray(doctorFlags), psArray(analyzeFlags),
+			psArray(statusFlags), psArray(ledgerFlags), psArray(ledgerFlags), psArray(doctorFlags), psArray(analyzeFlags),
 			psArray(mcpFlags), psArray(wrapFlags), psArray(versionFlags),
 			psArray(configShowFlags), psArray(configJSONFlags), psArray(configJSONFlags),
 			psArray(configJSONFlags), psArray(configSetFlags),

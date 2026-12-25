@@ -1545,3 +1545,268 @@ func TestMCPDoctorEnforcesLoopbackAndRedactsSecrets(t *testing.T) {
 		}
 	}
 }
+
+func TestMCPPreviewCompactionTextMultimodalMultiTurnDedupAndRedaction(t *testing.T) {
+	isolateProxyState(t)
+
+	const (
+		secretSK  = "sk-ant-api03-supersecretpreview1234567890"
+		secretKey = "AIzaSySecretPreviewKey1234567890123"
+		secretJWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc1234567890xyz"
+	)
+
+	revBefore := costLedger.Revision()
+	reqsBefore := proxyMetrics.requestsTotal.Load()
+	cacheMutex.RLock()
+	cacheBefore := len(diskCache)
+	cacheMutex.RUnlock()
+
+	prettyJSON := "{\n  \"service\": \"billing-api\",\n  \"retries\": 3,\n  \"token\": \"" + secretSK + "\",\n  \"endpoints\": [\n    \"/v1/charges\",\n    \"/v1/refunds\"\n  ]\n}"
+
+	var testLog strings.Builder
+	for i := 0; i < 60; i++ {
+		fmt.Fprintf(&testLog, "=== RUN   TestWorker%02d\n--- PASS: TestWorker%02d (0.01s)\n", i, i)
+	}
+	testLog.WriteString("PASS\nok  \texample.com/worker\t0.650s\n")
+
+	repeatedCodeBlock := strings.Join([]string{
+		"```go",
+		"package worker",
+		"",
+		"func ProcessBatch(items []string) int {",
+		"    total := 0",
+		"    for _, item := range items {",
+		"        if len(item) > 0 {",
+		"            total += len(item)",
+		"        }",
+		"    }",
+		"    return total",
+		"}",
+		"```",
+	}, "\n")
+
+	requests := []string{
+		// 1. Backward-compatible `text` string input with secret redaction.
+		mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "babel_preview_compaction",
+				"arguments": map[string]any{
+					"text":           prettyJSON,
+					"token_encoding": "o200k_base",
+				},
+			},
+		}),
+		// 2. Multimodal `content` array (OpenAI text + image_url, Anthropic thinking + tool_result [string & nested], Gemini thought + inlineData + functionResponse).
+		mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      2,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "babel_preview_compaction",
+				"arguments": map[string]any{
+					"tool_result_distill": "epoch",
+					"content": []any{
+						map[string]any{"type": "text", "text": "Please note that   refund requests >= 500 CNY require `audit_id`.\n\n\n\nKeep Authorization: Bearer " + secretJWT + " safe."},
+						map[string]any{"type": "image_url", "image_url": map[string]any{"url": "https://example.com/architecture.png", "detail": "high"}},
+						map[string]any{"type": "thinking", "thinking": "Internal reasoning trace must remain completely untouched."},
+						map[string]any{"type": "tool_result", "tool_use_id": "tu_1", "content": testLog.String()},
+						map[string]any{
+							"type":        "tool_result",
+							"tool_use_id": "tu_2",
+							"content": []any{
+								map[string]any{"type": "text", "text": testLog.String()},
+								map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}},
+							},
+						},
+						map[string]any{"thought": true, "text": "Gemini internal thought stays untouched."},
+						map[string]any{"inlineData": map[string]any{"mimeType": "image/png", "data": "iVBORw0KGgo="}},
+						map[string]any{"functionResponse": map[string]any{"name": "run_tests", "response": map[string]any{"output": testLog.String()}}},
+					},
+				},
+			},
+		}),
+		// 3. Multi-turn `messages` with cross-turn code-block dedup + secret redaction on kept_recent turn.
+		mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      3,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "babel_preview_compaction",
+				"arguments": map[string]any{
+					"keep_recent_tool_results": 1,
+					"tool_result_distill":      "off",
+					"messages": []any{
+						map[string]any{"role": "system", "content": "You are a code reviewer.\n\n\n\nPreserve all symbols."},
+						map[string]any{
+							"role": "user",
+							"content": []any{
+								map[string]any{"type": "tool_result", "tool_use_id": "call_old", "content": "File: worker.go\n" + repeatedCodeBlock},
+							},
+						},
+						map[string]any{
+							"role": "user",
+							"content": []any{
+								map[string]any{"type": "tool_result", "tool_use_id": "call_new", "content": "File: worker.go (url=https://api.example.com?key=" + secretKey + ")\n" + repeatedCodeBlock},
+							},
+						},
+					},
+				},
+			},
+		}),
+		// 4. Invalid arguments: missing all input fields -> -32602.
+		mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      4,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      "babel_preview_compaction",
+				"arguments": map[string]any{"tool_result_distill": "epoch"},
+			},
+		}),
+		// 5. Invalid arguments: mutually exclusive `text` + `messages` -> -32602.
+		mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      5,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "babel_preview_compaction",
+				"arguments": map[string]any{
+					"text":     "hello",
+					"messages": []any{map[string]any{"role": "user", "content": "world"}},
+				},
+			},
+		}),
+	}
+
+	lines, errStr, code := runMCPConversation(t, nil, requests...)
+	if code != 0 || len(lines) != len(requests) {
+		t.Fatalf("runMCPConversation failed: code=%d lines=%d err=%s", code, len(lines), errStr)
+	}
+
+	// Secret redaction check across ALL responses.
+	for i, line := range lines {
+		for _, sec := range []string{secretSK, secretKey, secretJWT} {
+			if strings.Contains(line, sec) {
+				t.Fatalf("response[%d] leaked raw secret %q:\n%s", i, sec, line)
+			}
+		}
+	}
+
+	decodeToolPayload := func(line string) map[string]any {
+		t.Helper()
+		var env struct {
+			Result struct {
+				IsError bool `json:"isError"`
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"result"`
+			Error *mcpRPCError `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(line), &env); err != nil || env.Error != nil || env.Result.IsError {
+			t.Fatalf("unexpected MCP response: err=%v rpcErr=%+v line=%s", err, env.Error, line)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal([]byte(env.Result.Content[0].Text), &doc); err != nil {
+			t.Fatalf("decode payload JSON: %v", err)
+		}
+		return doc
+	}
+
+	// Verify 1: `text` string input.
+	p1 := decodeToolPayload(lines[0])
+	if p1["orig_tokens"].(float64) <= p1["comp_tokens"].(float64) || p1["saved_tokens"].(float64) <= 0 || p1["saved_pct"].(float64) <= 0 {
+		t.Fatalf("expected positive token savings on text input, got %+v", p1)
+	}
+	if blks, ok := p1["blocks"].([]any); !ok || len(blks) != 1 {
+		t.Fatalf("expected 1 block for text input, got %+v", p1["blocks"])
+	}
+	if compStr, _ := p1["compacted"].(string); !strings.Contains(compStr, "sk-***[REDACTED]") {
+		t.Fatalf("expected redacted secret in compacted text, got %q", compStr)
+	}
+
+	// Verify 2: Multimodal `content` array preserves non-text/image/thinking blocks untouched while compacting text/tool blocks.
+	p2 := decodeToolPayload(lines[1])
+	if p2["saved_tokens"].(float64) <= 0 {
+		t.Fatalf("expected positive saved_tokens on multimodal content[], got %+v", p2)
+	}
+	contentOut, ok := p2["content"].([]any)
+	if !ok || len(contentOut) != 8 {
+		t.Fatalf("expected 8 content items preserved in output, got %+v", p2["content"])
+	}
+	imgBlock := contentOut[1].(map[string]any)
+	if imgBlock["type"] != "image_url" || imgBlock["image_url"].(map[string]any)["url"] != "https://example.com/architecture.png" {
+		t.Fatalf("image_url block was altered: %+v", imgBlock)
+	}
+	thinkBlock := contentOut[2].(map[string]any)
+	if thinkBlock["type"] != "thinking" || thinkBlock["thinking"] != "Internal reasoning trace must remain completely untouched." {
+		t.Fatalf("thinking block was altered: %+v", thinkBlock)
+	}
+	nestedTool := contentOut[4].(map[string]any)["content"].([]any)
+	nestedImg := nestedTool[1].(map[string]any)
+	if nestedImg["type"] != "image" || nestedImg["source"].(map[string]any)["data"] != "iVBORw0KGgo=" {
+		t.Fatalf("nested tool_result image block was altered: %+v", nestedImg)
+	}
+	gemThought := contentOut[5].(map[string]any)
+	if gemThought["thought"] != true || gemThought["text"] != "Gemini internal thought stays untouched." {
+		t.Fatalf("Gemini thought block was altered: %+v", gemThought)
+	}
+	gemInline := contentOut[6].(map[string]any)
+	if gemInline["inlineData"].(map[string]any)["data"] != "iVBORw0KGgo=" {
+		t.Fatalf("Gemini inlineData block was altered: %+v", gemInline)
+	}
+	blks2 := p2["blocks"].([]any)
+	preservedCount := 0
+	for _, rawBlk := range blks2 {
+		b := rawBlk.(map[string]any)
+		if b["preserved_non_text"] == true {
+			preservedCount++
+			if b["method"] != "preserved_non_text" || b["changed"] != false {
+				t.Fatalf("unexpected preserved non-text block metadata: %+v", b)
+			}
+		}
+	}
+	if preservedCount < 5 {
+		t.Fatalf("expected >=5 preserved_non_text blocks (image_url, thinking, nested image, thought, inlineData), got %d", preservedCount)
+	}
+
+	// Verify 3: Multi-turn `messages` with cross-turn code-block dedup.
+	p3 := decodeToolPayload(lines[2])
+	if p3["code_block_dedup_folds"].(float64) < 1 || p3["saved_tokens"].(float64) <= 0 {
+		t.Fatalf("expected cross-turn code_block_dedup fold & positive savings, got %+v", p3)
+	}
+	msgs3 := p3["messages"].([]any)
+	if len(msgs3) != 3 {
+		t.Fatalf("expected 3 messages, got %d", len(msgs3))
+	}
+	if msgs3[1].(map[string]any)["method"] != "code_block_dedup" {
+		t.Fatalf("expected older repeated tool_result message folded via code_block_dedup, got %+v", msgs3[1])
+	}
+	if msgs3[2].(map[string]any)["method"] != "kept_recent_tool_result" {
+		t.Fatalf("expected newest tool_result kept verbatim as kept_recent_tool_result, got %+v", msgs3[2])
+	}
+
+	// Verify 4 & 5: Invalid arguments return JSON-RPC -32602.
+	for _, idx := range []int{3, 4} {
+		var rpcResp struct {
+			Error *mcpRPCError `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(lines[idx]), &rpcResp); err != nil || rpcResp.Error == nil || rpcResp.Error.Code != -32602 {
+			t.Fatalf("response[%d] expected -32602 error, got %s", idx, lines[idx])
+		}
+	}
+
+	// Verify strictly read-only: zero server/cache/ledger state mutation.
+	if costLedger.Revision() != revBefore || proxyMetrics.requestsTotal.Load() != reqsBefore {
+		t.Fatalf("babel_preview_compaction mutated server telemetry state")
+	}
+	cacheMutex.RLock()
+	cacheAfter := len(diskCache)
+	cacheMutex.RUnlock()
+	if cacheAfter != cacheBefore {
+		t.Fatalf("babel_preview_compaction mutated diskCache (%d -> %d)", cacheBefore, cacheAfter)
+	}
+}

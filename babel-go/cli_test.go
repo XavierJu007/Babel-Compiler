@@ -1002,7 +1002,7 @@ func TestCLICompletionFlagParity(t *testing.T) {
 		"-os", "-bin", "-home",
 	}
 	expectedSubcommands := []string{
-		"init", "serve", "status", "upgrade", "update", "install", "uninstall",
+		"init", "serve", "status", "ledger", "stats", "upgrade", "update", "install", "uninstall",
 		"daemon", "config", "cache", "wrap", "doctor", "analyze", "service",
 		"mcp", "version", "help", "completion",
 	}
@@ -1652,7 +1652,8 @@ func TestCLIUnknownSubcommandAndTypoSuggestions(t *testing.T) {
 		wantSug    string
 		noSuggests bool
 	}{
-		{args: []string{"stats"}, wantSug: "Did you mean 'status'?"},
+		{args: []string{"statu"}, wantSug: "Did you mean 'status'?"},
+		{args: []string{"ledgr"}, wantSug: "Did you mean 'ledger'?"},
 		{args: []string{"doctr"}, wantSug: "Did you mean 'doctor'?"},
 		{args: []string{"serv"}, wantSug: "Did you mean 'serve'?"},
 		{args: []string{"instal"}, wantSug: "Did you mean 'install'?"},
@@ -1680,9 +1681,9 @@ func TestCLIUnknownSubcommandAndTypoSuggestions(t *testing.T) {
 
 	// Chinese mode typo suggestion.
 	var stdout, stderr bytes.Buffer
-	code := runCLI([]string{"--lang", "zh", "stats"}, strings.NewReader(""), true, &stdout, &stderr)
+	code := runCLI([]string{"--lang", "zh", "statu"}, strings.NewReader(""), true, &stdout, &stderr)
 	if code != 2 || !strings.Contains(stderr.String(), "未知命令") || !strings.Contains(stderr.String(), "status") {
-		t.Fatalf("--lang zh stats unexpected: code=%d stderr=%q", code, stderr.String())
+		t.Fatalf("--lang zh statu unexpected: code=%d stderr=%q", code, stderr.String())
 	}
 
 	// Legacy multi-word prompt, stdin, and `-- stats` escape hatch remain intact!
@@ -2318,5 +2319,161 @@ func TestCLIWrapOccupiedServePortDiagnostic(t *testing.T) {
 	}
 	if !strings.Contains(errStr, "non-Babel") && !strings.Contains(errStr, "非 Babel") {
 		t.Fatalf("expected non-Babel port-conflict diagnostic, got: %s", errStr)
+	}
+}
+
+func TestCLIWrapPolicyHelperProcess(t *testing.T) {
+	if os.Getenv("BABEL_WRAP_POLICY_HELPER") != "1" {
+		return
+	}
+	proxyURL := strings.TrimSpace(os.Getenv("BABEL_PROXY_URL"))
+	if proxyURL == "" {
+		os.Exit(11)
+	}
+	resp, err := http.Get(proxyURL + "/healthz")
+	if err != nil {
+		os.Exit(12)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		os.Exit(13)
+	}
+	_, _ = os.Stdout.Write(body)
+	os.Exit(0)
+}
+
+func TestCLIWrapPresetAndToolResultDistillFlagsAndCompletions(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+
+	// 1. Flag validation rejects invalid --preset and --tool-result-distill cleanly with exit code 2.
+	for _, badArgs := range [][]string{
+		{"--lang", "en", "wrap", "--preset", "bogus", "--", "true"},
+		{"--lang", "en", "wrap", "--preset", "custom", "--", "true"},
+		{"--lang", "en", "wrap", "--tool-result-distill", "invalid", "--", "true"},
+	} {
+		var stdout, stderr bytes.Buffer
+		code := runCLI(badArgs, strings.NewReader(""), true, &stdout, &stderr)
+		if code != 2 {
+			t.Fatalf("%v exit=%d; want 2 (stderr=%q)", badArgs, code, stderr.String())
+		}
+		if containsHanRune(stdout.String() + stderr.String()) {
+			t.Fatalf("%v leaked Chinese under --lang en: %q", badArgs, stderr.String())
+		}
+	}
+
+	// 2. Start a running daemon on BABEL_SERVE_ADDR, then run
+	// `babel wrap --preset local_only --tool-result-distill off` and verify it launches
+	// an isolated ephemeral proxy instead of silently reusing the running daemon!
+	t.Setenv("BABEL_PROXY_TOOL_RESULT_DISTILL", "aggressive") // CLI flag --tool-result-distill off must override env!
+	daemonAddr, shutdownDaemon, _, err := startEmbeddedProxyServer(serverStartOpts{
+		PreferredAddr: "127.0.0.1:0",
+		Quiet:         true,
+		Ephemeral:     true,
+	})
+	if err != nil {
+		t.Fatalf("startEmbeddedProxyServer(daemon): %v", err)
+	}
+	defer shutdownDaemon()
+	t.Setenv("BABEL_SERVE_ADDR", daemonAddr)
+	t.Setenv("BABEL_WRAP_POLICY_HELPER", "1")
+
+	testBin, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{
+		"--lang", "en",
+		"wrap", "--preset", "local_only", "--tool-result-distill", "off",
+		"--", testBin, "-test.run=^TestCLIWrapPolicyHelperProcess$",
+	}, strings.NewReader(""), true, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("babel wrap --preset local_only --tool-result-distill off exit=%d stderr=%q stdout=%q", code, stderr.String(), stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "isolated ephemeral proxy") || !strings.Contains(stderr.String(), daemonAddr) {
+		t.Fatalf("expected stderr notice about isolated ephemeral proxy instead of reusing %s, got:\n%s", daemonAddr, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "[preset=local_only]") || !strings.Contains(stderr.String(), "[distill=off]") {
+		t.Fatalf("expected preset/distill badges in wrap banner, got:\n%s", stderr.String())
+	}
+	if strings.Contains(stderr.String(), "reusing proxy") {
+		t.Fatalf("wrap must NOT reuse running daemon when --preset / --tool-result-distill is set:\n%s", stderr.String())
+	}
+
+	var hz struct {
+		EffectivePreset string            `json:"effective_preset"`
+		OverrideSources map[string]string `json:"override_sources"`
+		ProxySpeed      struct {
+			LocalFastPath     bool   `json:"local_fast_path"`
+			AsyncWarmup       bool   `json:"async_warmup"`
+			ToolResultDistill string `json:"tool_result_distill"`
+			CompileBudget     string `json:"compile_budget"`
+		} `json:"proxy_speed"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &hz); err != nil {
+		t.Fatalf("unmarshal ephemeral /healthz from helper: %v\n%s", err, stdout.String())
+	}
+	if !hz.ProxySpeed.LocalFastPath || hz.ProxySpeed.AsyncWarmup || hz.ProxySpeed.ToolResultDistill != "off" {
+		t.Fatalf("ephemeral proxy did not enforce local_only + tool_result_distill=off: %+v", hz.ProxySpeed)
+	}
+	if hz.OverrideSources["tool_result_distill"] != "cli_flag" {
+		t.Fatalf("expected tool_result_distill override source=cli_flag, got %+v", hz.OverrideSources)
+	}
+
+	// 3. Test `--preset instant` without env override sets 250ms budget & epoch distill.
+	t.Setenv("BABEL_PROXY_TOOL_RESULT_DISTILL", "")
+	_ = os.Unsetenv("BABEL_PROXY_TOOL_RESULT_DISTILL")
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{
+		"--lang", "en",
+		"wrap", "--preset", "instant",
+		"--", testBin, "-test.run=^TestCLIWrapPolicyHelperProcess$",
+	}, strings.NewReader(""), true, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("babel wrap --preset instant exit=%d stderr=%q", code, stderr.String())
+	}
+	hz = struct {
+		EffectivePreset string            `json:"effective_preset"`
+		OverrideSources map[string]string `json:"override_sources"`
+		ProxySpeed      struct {
+			LocalFastPath     bool   `json:"local_fast_path"`
+			AsyncWarmup       bool   `json:"async_warmup"`
+			ToolResultDistill string `json:"tool_result_distill"`
+			CompileBudget     string `json:"compile_budget"`
+		} `json:"proxy_speed"`
+	}{}
+	if err := json.Unmarshal(stdout.Bytes(), &hz); err != nil {
+		t.Fatalf("unmarshal instant /healthz: %v\n%s", err, stdout.String())
+	}
+	if hz.EffectivePreset != "instant" || hz.ProxySpeed.CompileBudget != "250ms" || hz.ProxySpeed.ToolResultDistill != "epoch" || !hz.ProxySpeed.AsyncWarmup {
+		t.Fatalf("unexpected instant wrap policy: %+v", hz)
+	}
+
+	// 4. Help & completion coverage for wrap policy flags and ledger/stats subcommands across all 4 shells.
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"--lang", "en", "wrap", "--help"}, strings.NewReader(""), true, &stdout, &stderr); code != 0 {
+		t.Fatalf("wrap --help exit=%d stderr=%q", code, stderr.String())
+	}
+	for _, want := range []string{"--preset", "--tool-result-distill", "local_only", "aggressive"} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Fatalf("wrap --help missing %q:\n%s", want, stdout.String())
+		}
+	}
+	for _, shell := range []string{"bash", "zsh", "fish", "powershell"} {
+		script, err := renderCLICompletion(shell)
+		if err != nil {
+			t.Fatalf("renderCLICompletion(%s): %v", shell, err)
+		}
+		for _, needle := range []string{"ledger", "stats", "range", "csv", "preset", "tool-result-distill"} {
+			if !strings.Contains(script, needle) {
+				t.Fatalf("%s completion missing %q", shell, needle)
+			}
+		}
 	}
 }
