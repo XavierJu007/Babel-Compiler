@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -1448,6 +1449,423 @@ public class Tiny {
 `, "\n")
 	if skel, ok := DistillCodeToSkeleton(tinyJava, "Tiny.java"); ok && len(skel)*100 > len(tinyJava)*75 {
 		t.Fatalf("expected >=25%% guardrail enforced, got %d -> %d:\n%s", len(tinyJava), len(skel), skel)
+	}
+}
+
+func TestSplitSkeletonHeaderAndTrailerLinearAdversarial(t *testing.T) {
+	// P0-3 adversarial 20k-line <system-reminder> + trailing non-XML line MUST execute in <5ms!
+	adv := strings.Repeat("<system-reminder>\n", 20000) + "trailing non-xml line\n"
+	rawLines := splitSkeletonLines(adv)
+	start := time.Now()
+	_, bodyLines, xmlTrailer, _ := splitSkeletonHeaderAndTrailer(rawLines, adv)
+	elapsed := time.Since(start)
+	if xmlTrailer != "" || len(bodyLines) != len(rawLines) {
+		t.Fatalf("expected no XML trailer stripped on non-XML tail, got trailer=%q", xmlTrailer)
+	}
+	if elapsed > 5*time.Millisecond {
+		t.Fatalf("P0-3 REGRESSION: splitSkeletonHeaderAndTrailer took %v on 20k lines (want <5ms)", elapsed)
+	}
+}
+
+func TestDistillCodeToSkeletonSQLRedTeamOnConflictLexerAndDefaultDiag(t *testing.T) {
+	// 1) Bulk INSERT with ON CONFLICT (...) DO UPDATE ... RETURNING ...; + VALUES in column/comments + MySQL \' + $$...$$ + block comment!
+	var b strings.Builder
+	b.WriteString("-- Migration with upsert and ALTER TABLE diagnostics\n")
+	b.WriteString("CREATE TABLE \"kv;store\" (\n    id BIGINT PRIMARY KEY,\n    \"values\" TEXT NOT NULL\n);\n\n")
+	b.WriteString("ALTER TABLE \"kv;store\"\n")
+	b.WriteString("    ADD COLUMN c1 TEXT,\n")
+	b.WriteString("    ADD COLUMN c2 TEXT,\n")
+	b.WriteString("    -- SECURITY: enforce tenant_id isolation check\n")
+	b.WriteString("    ADD COLUMN c3 TEXT,\n")
+	b.WriteString("    ADD COLUMN c4 TEXT,\n")
+	b.WriteString("    ADD COLUMN c5 TEXT,\n")
+	b.WriteString("    ADD COLUMN c6 TEXT,\n")
+	b.WriteString("    -- TODO: backfill historical rows before NOT NULL\n")
+	b.WriteString("    ADD COLUMN c7 TEXT;\n\n")
+	b.WriteString("INSERT INTO \"kv;store\" (id, values) -- VALUES in comment\n")
+	b.WriteString("/* VALUES in block comment */\n")
+	b.WriteString("VALUES\n")
+	b.WriteString("  (1, 'it\\'s row 1'),\n")
+	b.WriteString("  (2, $$row 2), (not a tuple$$),\n")
+	for i := 3; i <= 24; i++ {
+		fmt.Fprintf(&b, "  (%d, 'bulk_payload_value_%03d_padding'),\n", i, i)
+	}
+	b.WriteString("  /* (999, 'commented fake tuple') */\n")
+	b.WriteString("  (25, 'final_real_row_25')\n")
+	b.WriteString("ON CONFLICT (id) DO UPDATE SET \"values\" = EXCLUDED.\"values\"\n")
+	b.WriteString("RETURNING id;\n")
+
+	skel, ok := DistillCodeToSkeleton(b.String(), "migrations/upsert.sql")
+	if !ok {
+		t.Fatalf("expected SQL upsert skeletonization to succeed")
+	}
+	for _, want := range []string{
+		`CREATE TABLE "kv;store"`,
+		"SECURITY: enforce tenant_id isolation check",
+		"TODO: backfill historical rows before NOT NULL",
+		`(1, 'it\'s row 1'),`,
+		`(2, $$row 2), (not a tuple$$),`,
+		"[... 22 rows folded ...]",
+		`(25, 'final_real_row_25')`,
+		`ON CONFLICT (id) DO UPDATE SET "values" = EXCLUDED."values"`,
+		"RETURNING id;",
+	} {
+		if !strings.Contains(skel, want) {
+			t.Fatalf("SQL skeleton missing %q:\n%s", want, skel)
+		}
+	}
+	if strings.Contains(skel, "999, 'commented fake tuple'") {
+		t.Fatalf("commented fake tuple should not be emitted as a real row:\n%s", skel)
+	}
+
+	// 2) Fail closed on unclosed SQL quotes, comments, or dollar-quotes!
+	unclosedCases := []string{
+		"CREATE TABLE t (id INT);\nINSERT INTO t VALUES (1, 'unclosed\n" + strings.Repeat("  (2, 'x'),\n", 15),
+		"CREATE TABLE t (id INT);\n/* unclosed block comment\n" + strings.Repeat("INSERT INTO t VALUES (1);\n", 15),
+		"CREATE FUNCTION f() RETURNS void AS $$\nBEGIN\n" + strings.Repeat("  PERFORM 1;\n", 15),
+		"CREATE TABLE \"unclosed_ident (id INT);\n" + strings.Repeat("INSERT INTO t VALUES (1);\n", 15),
+		"CREATE TABLE `unclosed_bt (id INT);\n" + strings.Repeat("INSERT INTO t VALUES (1);\n", 15),
+	}
+	for idx, badSQL := range unclosedCases {
+		if sk, okBad := DistillCodeToSkeleton(badSQL, "bad.sql"); okBad {
+			t.Errorf("case %d: expected unclosed SQL to fail closed, got:\n%s", idx, sk)
+		}
+	}
+}
+
+func TestDistillCodeToSkeletonJSONSchemaRedTeamBusinessAndDefsAndMarkers(t *testing.T) {
+	// 1) Notion-like business JSON payload MUST NEVER be misclassified or modified!
+	notionPage := map[string]any{
+		"object": "page",
+		"id":     "page-123",
+		"properties": map[string]any{
+			"Name":        map[string]any{"id": "title", "type": "title", "title": []any{map[string]any{"plain_text": "Roadmap"}}},
+			"Status":      map[string]any{"id": "st", "type": "select", "select": map[string]any{"name": "In Progress"}},
+			"Notes":       map[string]any{"id": "nt", "type": "rich_text", "description": strings.Repeat("Important business note content preserved verbatim. ", 6)},
+			"example":     map[string]any{"id": "ex", "type": "rich_text", "payload": strings.Repeat("keep me ", 20)},
+			"x-vendor":    map[string]any{"data": strings.Repeat("custom vendor payload ", 15)},
+		},
+		"example":  map[string]any{"keep": strings.Repeat("verbatim business example ", 10)},
+		"x-custom": map[string]any{"blob": strings.Repeat("verbatim business extension ", 10)},
+	}
+	notionRaw, _ := json.MarshalIndent(notionPage, "", "  ")
+	if sk, ok := DistillCodeToSkeleton(string(notionRaw), "notion_page.json"); ok {
+		t.Fatalf("P1-4 REGRESSION: Notion business payload was mutated:\n%s", sk)
+	}
+	if _, _, ok := distillJSONSchemaOrOpenAPIDoc(notionPage, len(notionRaw)); ok {
+		t.Fatalf("P1-4 REGRESSION: distillJSONSchemaOrOpenAPIDoc matched Notion business payload")
+	}
+
+	// 2) Business payload with `properties.field.type = "string"` but NO root schema hint MUST NOT match!
+	noHintBiz := map[string]any{
+		"record_id": "rec_99",
+		"properties": map[string]any{
+			"kind": map[string]any{"type": "string", "description": strings.Repeat("business prose ", 15)},
+		},
+		"example": map[string]any{"payload": strings.Repeat("keep me ", 20)},
+	}
+	noHintRaw, _ := json.MarshalIndent(noHintBiz, "", "  ")
+	if _, ok := DistillCodeToSkeleton(string(noHintRaw), "record.json"); ok {
+		t.Fatalf("P1-4 REGRESSION: rootless business payload with properties.type='string' should NOT match")
+	}
+
+	// 3) OpenAPI spec with schema named "example", header named "x-*", and single-sentence markers past rune 100!
+	longSingleSentence := "This endpoint processes multi-region payment settlements across all tenant clusters and regional failover nodes without any period before the critical guardrail, SECURITY: MUST NOT log raw PAN tokens and WARNING: verify HMAC signature."
+	openAPI := map[string]any{
+		"openapi": "3.1.0",
+		"info":    map[string]any{"title": "Payments", "version": "1.0.0"},
+		"paths": map[string]any{
+			"/v1/pay": map[string]any{
+				"post": map[string]any{
+					"description": longSingleSentence,
+					"x-codeSamples": map[string]any{
+						"curl": strings.Repeat("curl -X POST https://api.example.com/v1/pay ", 8),
+					},
+					"responses": map[string]any{
+						"200": map[string]any{
+							"description": "OK",
+							"headers": map[string]any{
+								"x-rate-limit-remaining": map[string]any{
+									"description": "Remaining quota in current window for tenant client",
+									"schema":      map[string]any{"type": "integer", "minimum": 0, "maximum": 100000, "format": "int64"},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		"components": map[string]any{
+			"schemas": map[string]any{
+				"example": map[string]any{
+					"type":       "object",
+					"properties": map[string]any{"id": map[string]any{"type": "string", "description": strings.Repeat("Verbose field documentation sentence. ", 6)}},
+				},
+			},
+			"headers": map[string]any{
+				"x-trace-id": map[string]any{
+					"description": "Distributed trace identifier header propagated across all internal microservices and gateway proxies.",
+					"schema":      map[string]any{"type": "string", "format": "uuid", "pattern": "^[0-9a-f-]{36}$"},
+				},
+			},
+			"parameters": map[string]any{
+				"x-tenant-id": map[string]any{
+					"name":        "x-tenant-id",
+					"in":          "header",
+					"description": "Tenant isolation header required for multi-tenant request routing and audit logging.",
+					"schema":      map[string]any{"type": "string", "minLength": 4, "maxLength": 64},
+				},
+			},
+		},
+	}
+	oaRaw, _ := json.MarshalIndent(openAPI, "", "  ")
+	oaSkel, ok := DistillCodeToSkeleton(string(oaRaw), "openapi.json")
+	if !ok {
+		t.Fatalf("expected OpenAPI skeletonization to succeed")
+	}
+	for _, want := range []string{
+		`"schemas":{"example":`,
+		`"headers":{"x-trace-id":`,
+		`"parameters":{"x-tenant-id":`,
+		`"x-rate-limit-remaining":`,
+		"SECURITY: MUST NOT log raw PAN tokens",
+	} {
+		if !strings.Contains(oaSkel, want) {
+			t.Fatalf("P1-4 REGRESSION: OpenAPI skeleton dropped %q:\n%s", want, oaSkel)
+		}
+	}
+	if strings.Contains(oaSkel, `"x-codeSamples"`) {
+		t.Fatalf("expected large operation-level x-codeSamples still removed:\n%s", oaSkel)
+	}
+}
+
+func TestDistillCodeToSkeletonCSharpAndCPPRedTeamStringLiterals(t *testing.T) {
+	// C#: @$"..." verbatim interpolated string AND 4-quote """" ... """" raw string containing """ and unmatched '{'.
+	csSrc := strings.TrimLeft(`
+using System;
+using System.Collections.Generic;
+using System.Threading.Tasks;
+
+namespace Acme.Strings;
+
+public sealed class TemplateEngine
+{
+    public string RenderVerbatim(string tenant)
+    {
+        var tmpl = @$"
+{ ""unclosed"": ""{"", ""tenant"": ""{tenant}"" }
+";
+        var a = tmpl.Length + 1;
+        var b = a * 2;
+        var c = b + 3;
+        var d = c + 4;
+        var e = d + 5;
+        return $"{tmpl}:{e}";
+    }
+
+    public string RenderRawFourQuotes()
+    {
+        var raw = """"
+        embedded """ triple quotes with { unmatched brace
+        still inside four-quote raw literal { { {
+        """";
+        var x = raw.Length + 1;
+        var y = x * 2;
+        var z = y + 3;
+        var w = z + 4;
+        return $"{raw}:{w}";
+    }
+}
+`, "\n")
+	csSkel, okCS := DistillCodeToSkeleton(csSrc, "TemplateEngine.cs")
+	if !okCS {
+		t.Fatalf("P1-5 REGRESSION: C# @$\"...\" and 4-quote raw string failed to skeletonize")
+	}
+	for _, want := range []string{"RenderVerbatim(string tenant)", "RenderRawFourQuotes()"} {
+		if !strings.Contains(csSkel, want) {
+			t.Fatalf("C# skeleton missing %q:\n%s", want, csSkel)
+		}
+	}
+
+	// C++: u8R"...", LR"...", uR"...", UR"..." raw strings containing unmatched '{' and '}'.
+	cppSrc := strings.TrimLeft(`
+#pragma once
+#include <string>
+#include <string_view>
+
+namespace codec {
+
+std::string buildPayloads() {
+    const char* s1 = u8R"tok({ "unmatched": "{" )tok";
+    const wchar_t* s2 = LR"({ "unmatched_wide": "{{{" )";
+    const char16_t* s3 = uR"({ "unmatched_u16": "}" )";
+    const char32_t* s4 = UR"delim({ "unmatched_u32": "{{" )delim";
+    // SECURITY: validate raw literal encoding before transmission
+    std::string out;
+    out += s1;
+    (void)s2;
+    (void)s3;
+    (void)s4;
+    return out;
+}
+
+int helperCount(int n) {
+    int sum = 0;
+    for (int i = 0; i < n; ++i) {
+        sum += i * 3;
+        sum ^= (i << 1);
+    }
+    return sum;
+}
+
+} // namespace codec
+`, "\n")
+	cppSkel, okCPP := DistillCodeToSkeleton(cppSrc, "codec.cpp")
+	if !okCPP {
+		t.Fatalf("P1-5 REGRESSION: C++ u8R/LR/uR/UR raw strings failed to skeletonize")
+	}
+	for _, want := range []string{"std::string buildPayloads()", "SECURITY: validate raw literal encoding", "int helperCount(int n)"} {
+		if !strings.Contains(cppSkel, want) {
+			t.Fatalf("C++ skeleton missing %q:\n%s", want, cppSkel)
+		}
+	}
+}
+
+func TestDistillCodeToSkeletonYAMLRedTeamIndicesFailureItemsAndDeepBlockScalar(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("# Red-team YAML fixture\n")
+	b.WriteString("version: \"1.0\"\n")
+	b.WriteString("script: |\n")
+	b.WriteString("\n")
+	b.WriteString("  # SECURITY: verify signature before deploy\n")
+	b.WriteString("  echo starting deploy\n")
+	for i := 1; i <= 10; i++ {
+		fmt.Fprintf(&b, "  echo step_%02d running verbose command output\n", i)
+	}
+	b.WriteString("  # TODO: add rollback hook\n")
+	b.WriteString("services:\n")
+	b.WriteString("  worker:\n")
+	b.WriteString("    image: acme/worker:v4.1\n")
+	b.WriteString("    extra:\n")
+	b.WriteString("      alpha: one\n")
+	b.WriteString("      notes: |\n")
+	b.WriteString("        - bullet inside deep block scalar 1\n")
+	b.WriteString("        - bullet inside deep block scalar 2\n")
+	b.WriteString("        - bullet inside deep block scalar 3\n")
+	b.WriteString("      beta: two\n")
+	b.WriteString("      gamma: three\n")
+	b.WriteString("    checks:\n")
+	// Item 0: huge single item with internal blank lines between skipped non-important lines (tests emitYAMLItemCompact index fix!).
+	b.WriteString("      - name: check_00\n")
+	b.WriteString("        detail:\n")
+	b.WriteString("          skip_a: value_a\n")
+	b.WriteString("\n")
+	b.WriteString("          skip_b: value_b\n")
+	b.WriteString("        port: 8080\n")
+	b.WriteString("        extra_tail:\n")
+	b.WriteString("          tail_a: value_tail_a\n")
+	b.WriteString("\n")
+	b.WriteString("          tail_b: value_tail_b\n")
+	for i := 1; i <= 14; i++ {
+		switch i {
+		case 5:
+			b.WriteString("      - target: shard_05\n        status: failed\n")
+		case 7:
+			b.WriteString("      - target: shard_07\n        severity: critical\n")
+		case 9:
+			b.WriteString("      - target: shard_09\n        level: fatal\n")
+		case 11:
+			b.WriteString("      - target: shard_11\n        reason: panic during boot\n")
+		default:
+			fmt.Fprintf(&b, "      - target: shard_%02d\n        weight: %d\n", i, i*10)
+		}
+	}
+
+	skel, ok := DistillCodeToSkeleton(b.String(), "deploy.yaml")
+	if !ok {
+		t.Fatalf("expected YAML red-team fixture skeletonization to succeed")
+	}
+	// Block scalar leading blank must NOT duplicate the SECURITY line that was already emitted as head line 1!
+	if c := strings.Count(skel, "SECURITY: verify signature before deploy"); c != 1 {
+		t.Fatalf("expected block scalar SECURITY head emitted exactly once, got count=%d:\n%s", c, skel)
+	}
+	for _, want := range []string{
+		"TODO: add rollback hook",
+		"skip_a: value_a",
+		"skip_b: value_b",
+		"tail_a: value_tail_a",
+		"tail_b: value_tail_b",
+		"status: failed",
+		"severity: critical",
+		"level: fatal",
+		"reason: panic during boot",
+	} {
+		if !strings.Contains(skel, want) {
+			t.Fatalf("P1-6 REGRESSION: YAML skeleton missing %q:\n%s", want, skel)
+		}
+	}
+	// Deep block scalar `- bullet` lines must NOT be broken out as top/nested YAML list items!
+	if strings.Contains(skel, "- bullet inside deep block scalar") {
+		t.Fatalf("P1-6 REGRESSION: deep block scalar leaked '- bullet' lines:\n%s", skel)
+	}
+}
+
+func TestDistillCodeToSkeletonMemberCapOmissionMarkerAndDiags(t *testing.T) {
+	// Java: >24 fields -> emits `// ... N more members omitted` + preserves diag line + idempotent!
+	var jb strings.Builder
+	jb.WriteString("package com.acme;\n\npublic class BigConfig {\n")
+	for i := 1; i <= 40; i++ {
+		if i == 35 {
+			jb.WriteString("    private final String secretKey = \"x\"; // SECURITY: rotate quarterly\n")
+		} else {
+			fmt.Fprintf(&jb, "    private final String field_%02d = \"verbose_default_value_%02d\";\n", i, i)
+		}
+	}
+	jb.WriteString("}\n")
+	jSkel, okJ := DistillCodeToSkeleton(jb.String(), "BigConfig.java")
+	if !okJ || !strings.Contains(jSkel, "// ... 16 more members omitted") || !strings.Contains(jSkel, "SECURITY: rotate quarterly") {
+		t.Fatalf("Java member cap omission/diag failed: ok=%v\n%s", okJ, jSkel)
+	}
+	if _, okAgain := DistillCodeToSkeleton(jSkel, "BigConfig.java"); okAgain {
+		t.Fatalf("Java member cap skeleton should be idempotent")
+	}
+
+	// C++: >28 members -> emits `// ... N more members omitted` + preserves diag line + idempotent!
+	var cb strings.Builder
+	cb.WriteString("#pragma once\n#include <cstdint>\n\nstruct BigState {\n")
+	for i := 1; i <= 48; i++ {
+		if i == 40 {
+			cb.WriteString("    uint64_t guard_epoch; // SECURITY: monotonic fence\n")
+		} else {
+			fmt.Fprintf(&cb, "    uint64_t metric_counter_bucket_%02d;\n", i)
+		}
+	}
+	cb.WriteString("};\n")
+	cSkel, okC := DistillCodeToSkeleton(cb.String(), "big_state.hpp")
+	if !okC || !strings.Contains(cSkel, "// ... 20 more members omitted") || !strings.Contains(cSkel, "SECURITY: monotonic fence") {
+		t.Fatalf("C++ member cap omission/diag failed: ok=%v\n%s", okC, cSkel)
+	}
+	if _, okAgain := DistillCodeToSkeleton(cSkel, "big_state.hpp"); okAgain {
+		t.Fatalf("C++ member cap skeleton should be idempotent")
+	}
+
+	// C#: >24 properties -> emits `// ... N more members omitted` + preserves diag line + idempotent!
+	var csb strings.Builder
+	csb.WriteString("using System;\nnamespace Acme;\n\npublic sealed class BigSettings\n{\n")
+	for i := 1; i <= 40; i++ {
+		if i == 35 {
+			csb.WriteString("    public string Token { get; init; } = \"\"; // TODO: load from KeyVault\n")
+		} else {
+			fmt.Fprintf(&csb, "    public string SettingField%02d { get; init; } = \"default_value_%02d\";\n", i, i)
+		}
+	}
+	csb.WriteString("}\n")
+	csSkel, okCS := DistillCodeToSkeleton(csb.String(), "BigSettings.cs")
+	if !okCS || !strings.Contains(csSkel, "// ... 16 more members omitted") || !strings.Contains(csSkel, "TODO: load from KeyVault") {
+		t.Fatalf("C# member cap omission/diag failed: ok=%v\n%s", okCS, csSkel)
+	}
+	if _, okAgain := DistillCodeToSkeleton(csSkel, "BigSettings.cs"); okAgain {
+		t.Fatalf("C# member cap skeleton should be idempotent")
 	}
 }
 

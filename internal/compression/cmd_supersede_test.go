@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
 )
 
 func TestParseShellCommandTargetWhitelistAndSafety(t *testing.T) {
@@ -509,7 +511,8 @@ func TestParseDirListCommandsAndMutatingSafety(t *testing.T) {
 }
 
 func TestResolveCommandSupersedesDirectoryListingsAndOverlapSafety(t *testing.T) {
-	tLsSub, _ := ParseShellCommandTarget("ls -la src/sub", "/repo")
+	tLsSub, _ := ParseShellCommandTarget("ls src/sub", "/repo")
+	tLsLongSub, _ := ParseShellCommandTarget("ls -la src/sub", "/repo")
 	tTreeRoot, _ := ParseShellCommandTarget("tree src", "/repo")
 	tFlatRoot, _ := ParseShellCommandTarget("ls -la src", "/repo")
 	tTruncTree, _ := ParseShellCommandTarget("tree src | head -n 20", "/repo")
@@ -518,7 +521,7 @@ func TestResolveCommandSupersedesDirectoryListingsAndOverlapSafety(t *testing.T)
 	oldSubOut := makeSampleDirListing("src/sub", 22) + "\n<system-reminder>\nKeep me.\n</system-reminder>"
 	newRootOut := makeSampleDirListing("src", 30)
 
-	// 1) Recursive parent `tree src` supersedes older child `ls -la src/sub` cleanly!
+	// 1) Recursive parent `tree src` supersedes older child `ls src/sub` (matching hidden/long parity) cleanly!
 	turns := []CommandTurn{
 		{Text: oldSubOut, Target: tLsSub, TurnIndex: 1, SlotGroup: 1, Mutable: true, Epoch: 1},
 		{Text: newRootOut, Target: tTreeRoot, TurnIndex: 3, SlotGroup: 2, Mutable: true, Epoch: 1},
@@ -540,6 +543,15 @@ func TestResolveCommandSupersedesDirectoryListingsAndOverlapSafety(t *testing.T)
 	}
 	if res2 := ResolveCommandSupersedes(turns2, true); len(res2.Rewritten) != 0 {
 		t.Fatalf("expected dir_list supersession idempotent, got %v", res2.Rewritten)
+	}
+
+	// 1b) Safety: `tree src` (without `-a`, non-long) MUST NOT supersede `ls -la src/sub`!
+	treeOverLsLong := []CommandTurn{
+		{Text: oldSubOut, Target: tLsLongSub, TurnIndex: 1, SlotGroup: 1, Mutable: true},
+		{Text: newRootOut, Target: tTreeRoot, TurnIndex: 2, SlotGroup: 2, Mutable: false},
+	}
+	if r := ResolveCommandSupersedes(treeOverLsLong, false); len(r.Rewritten) != 0 {
+		t.Fatalf("non-hidden short tree must NOT supersede ls -la: %+v", r.Rewritten)
 	}
 
 	// 2) Safety: flat `ls -la src` MUST NOT supersede recursive `tree src`!
@@ -642,7 +654,7 @@ func TestResolveCommandSupersedesOverlappingGitDiffPerFileHunks(t *testing.T) {
 }
 
 func BenchmarkResolveCommandSupersedesDirListAndGitDiff(b *testing.B) {
-	tLs, _ := ParseShellCommandTarget("ls -la src/sub", "/repo")
+	tLs, _ := ParseShellCommandTarget("ls src/sub", "/repo")
 	tTree, _ := ParseShellCommandTarget("tree src", "/repo")
 	tDiff1, _ := ParseShellCommandTarget("git diff", "/repo")
 	tDiff2, _ := ParseShellCommandTarget("git diff pkg/auth.go", "/repo")
@@ -662,5 +674,220 @@ func BenchmarkResolveCommandSupersedesDirListAndGitDiff(b *testing.B) {
 		if len(res.Rewritten) != 2 {
 			b.Fatalf("expected 2 folds, got %d", len(res.Rewritten))
 		}
+	}
+}
+
+func TestSplitCmdXMLTrailerLinearAdversarialAndMultiBlock(t *testing.T) {
+	// P0-3 adversarial 20k-line <system-reminder> + trailing non-XML line MUST execute in <5ms!
+	adv1 := strings.Repeat("<system-reminder>\n", 20000) + "trailing non-xml line\n"
+	start := time.Now()
+	body1, tr1 := splitCmdXMLTrailer(adv1)
+	elapsed1 := time.Since(start)
+	if tr1 != "" || body1 != adv1 {
+		t.Fatalf("expected no trailer stripped on non-XML tail, got trailer len=%d", len(tr1))
+	}
+	if elapsed1 > 5*time.Millisecond {
+		t.Fatalf("P0-3 REGRESSION: 20k-line adversarial <system-reminder> took %v (want <5ms)", elapsed1)
+	}
+
+	// Adversarial variant ending with ']' (passes fast suffix check but no backref prefix).
+	adv2 := strings.Repeat("<system-reminder>a</system-reminder>\n", 20000) + "]\n"
+	start2 := time.Now()
+	body2, tr2 := splitCmdXMLTrailer(adv2)
+	elapsed2 := time.Since(start2)
+	if tr2 != "" || body2 != adv2 {
+		t.Fatalf("expected no trailer stripped on lone ']' tail, got trailer len=%d", len(tr2))
+	}
+	if elapsed2 > 5*time.Millisecond {
+		t.Fatalf("P0-3 REGRESSION: 20k-line adversarial ']' tail took %v (want <5ms)", elapsed2)
+	}
+
+	// Valid multi-block XML trailer stripped accurately.
+	valid := "ok  \tpkg/a\t0.1s\n<system-reminder>\nr1\n</system-reminder>\n<environment_context>\ne1\n</environment_context>\n"
+	vb, vt := splitCmdXMLTrailer(valid)
+	if vb != "ok  \tpkg/a\t0.1s" || !strings.HasPrefix(vt, "<system-reminder>") || !strings.HasSuffix(vt, "</environment_context>") {
+		t.Fatalf("unexpected multi-block XML split: body=%q trailer=%q", vb, vt)
+	}
+}
+
+func TestCmdSupersedeRedTeamP1HardeningAndUTF8Display(t *testing.T) {
+	// 1) Bundled/attached mutating short flags on fd & tree MUST be strictly rejected!
+	bundledMutating := []string{
+		"fd -Hx rm {}",
+		"fd -xrm",
+		"fd -IHX rm {}",
+		"fd -Xrm",
+		"fd -d 2 -Hx echo",
+		"tree -ao out.txt src",
+		"tree -oout.txt src",
+		"tree -aLo 2 out.txt",
+		"tree --output out.txt src",
+	}
+	for _, cmd := range bundledMutating {
+		if tgt, ok := ParseShellCommandTarget(cmd, "/repo"); ok {
+			t.Errorf("SECURITY FAILURE: bundled mutating command %q accepted as %+v", cmd, tgt)
+		}
+	}
+
+	// 2) Repeated -C paths on git diff compose properly instead of overwriting.
+	tComp1, ok1 := ParseShellCommandTarget("git -C a -C b diff", "/work")
+	tComp2, ok2 := ParseShellCommandTarget("git -C /abs -C sub diff", "/work")
+	if !ok1 || tComp1.Root != "/work/a/b" {
+		t.Fatalf("expected repeated -C composed to /work/a/b, got ok=%v tgt=%+v", ok1, tComp1)
+	}
+	if !ok2 || tComp2.Root != "/abs/sub" {
+		t.Fatalf("expected absolute -C + relative -C composed to /abs/sub, got ok=%v tgt=%+v", ok2, tComp2)
+	}
+
+	// 3) Non-plain git diff (revs/ranges/--no-index/-R/-U/MCP base+head) MUST NOT overlap plain working-tree git diff!
+	tPlainDiff, _ := ParseShellCommandTarget("git diff", "/repo")
+	oldDiff := makeMultiFileGitDiff([]string{"pkg/auth.go", "pkg/router.go"}, 2)
+	newDiff := makeMultiFileGitDiff([]string{"pkg/auth.go"}, 1)
+
+	nonPlainDiffCmds := []string{
+		"git diff main..feature -- pkg/auth.go",
+		"git diff HEAD~3 HEAD~2 -- pkg/auth.go",
+		"git diff HEAD -- pkg/auth.go",
+		"git diff main",
+		"git diff origin/main",
+		"git diff --no-index pkg/auth.go pkg/router.go",
+		"git diff -R pkg/auth.go",
+		"git diff -U10 pkg/auth.go",
+		"git diff --unified=10 pkg/auth.go",
+		"git diff -w pkg/auth.go",
+	}
+	for _, cmd := range nonPlainDiffCmds {
+		tgt, ok := ParseShellCommandTarget(cmd, "/repo")
+		if !ok {
+			t.Fatalf("expected read-only git diff %q still parsed for exact-key match", cmd)
+		}
+		if tgt.Root != "" {
+			t.Errorf("non-plain git diff %q MUST have empty Root to disable partial overlap, got %q", cmd, tgt.Root)
+		}
+		turns := []CommandTurn{
+			{Text: oldDiff, Target: tPlainDiff, TurnIndex: 1, SlotGroup: 1, Mutable: true},
+			{Text: newDiff, Target: tgt, TurnIndex: 2, SlotGroup: 2, Mutable: false},
+		}
+		if r := ResolveCommandSupersedes(turns, false); len(r.Rewritten) != 0 {
+			t.Errorf("non-plain %q falsely folded plain working-tree git diff: %+v", cmd, r.Rewritten)
+		}
+	}
+
+	// MCP git_diff with base/head/commit/rev/ref MUST NOT overlap plain working-tree git diff!
+	for _, args := range []map[string]any{
+		{"base": "main", "head": "feature"},
+		{"commit": "abc1234"},
+		{"rev": "HEAD~1"},
+		{"ref": "v1.0.0"},
+	} {
+		mcpDiff, ok := ParseDedicatedGitDiffTarget("mcp__git__git_diff", args)
+		if !ok || mcpDiff.Root != "" {
+			t.Fatalf("expected rev-scoped MCP git_diff %v to have empty Root, got ok=%v tgt=%+v", args, ok, mcpDiff)
+		}
+		turns := []CommandTurn{
+			{Text: oldDiff, Target: tPlainDiff, TurnIndex: 1, SlotGroup: 1, Mutable: true},
+			{Text: newDiff, Target: mcpDiff, TurnIndex: 2, SlotGroup: 2, Mutable: false},
+		}
+		if r := ResolveCommandSupersedes(turns, false); len(r.Rewritten) != 0 {
+			t.Errorf("rev-scoped MCP git_diff %v falsely folded plain working-tree diff: %+v", args, r.Rewritten)
+		}
+	}
+
+	// 4) maxdepth <= 0 MUST NOT act as unlimited recursive overlap!
+	dirOut := makeSampleDirListing("src", 30)
+	tTreeSrc, _ := ParseShellCommandTarget("tree src", "/repo")
+	tFindSrc, _ := ParseShellCommandTarget("find src", "/repo")
+	zeroDepthCmds := []string{
+		"find src -maxdepth 0",
+		"find src -maxdepth -1",
+		"rg --files --max-depth 0 src",
+		"rg --files --max-depth=0 src",
+		"fd -d 0 . src",
+		"fd -d0 . src",
+		"fd --max-depth=0 . src",
+		"tree -L 0 src",
+	}
+	for _, cmd := range zeroDepthCmds {
+		tgt, ok := ParseShellCommandTarget(cmd, "/repo")
+		if ok && tgt.Kind == CmdKindDirList && tgt.Root != "" {
+			t.Errorf("maxdepth<=0 command %q must NOT have non-empty dir overlap Root: %+v", cmd, tgt)
+		}
+		turns := []CommandTurn{
+			{Text: dirOut, Target: tTreeSrc, TurnIndex: 1, SlotGroup: 1, Mutable: true},
+			{Text: dirOut, Target: tgt, TurnIndex: 2, SlotGroup: 2, Mutable: false},
+		}
+		if r := ResolveCommandSupersedes(turns, false); len(r.Rewritten) != 0 {
+			t.Errorf("maxdepth<=0 command %q falsely superseded tree src: %+v", cmd, r.Rewritten)
+		}
+	}
+
+	// 5) Filter/root-shifting flags clear Root (exact-key only); TypeFilter / IncludeHidden / LongFormat parity!
+	filterClearRootCmds := []string{
+		"tree -P '*.go' src",
+		"tree -I node_modules src",
+		"ls -d src",
+		"ls --ignore '*.log' src",
+		"ls -I '*.log' src",
+		"fd --base-directory /other",
+		"fd --search-path src",
+	}
+	for _, cmd := range filterClearRootCmds {
+		tgt, ok := ParseShellCommandTarget(cmd, "/repo")
+		if !ok || tgt.Root != "" {
+			t.Errorf("filtered/root-shifted %q must clear Root for exact-key only, got ok=%v tgt=%+v", cmd, ok, tgt)
+		}
+	}
+	mcpFiltered, okMF := ParseDedicatedDirListTarget("list_dir", map[string]any{"path": "src", "pattern": "*.go"})
+	if !okMF || mcpFiltered.Root != "" {
+		t.Fatalf("filtered MCP list_dir must clear Root, got ok=%v tgt=%+v", okMF, mcpFiltered)
+	}
+
+	tRGFiles, _ := ParseShellCommandTarget("rg --files src", "/repo")
+	if tRGFiles.TypeFilter != "f" {
+		t.Fatalf("expected rg --files TypeFilter='f', got %+v", tRGFiles)
+	}
+	tTreeD, _ := ParseShellCommandTarget("tree -d src", "/repo")
+	if tTreeD.TypeFilter != "d" {
+		t.Fatalf("expected tree -d TypeFilter='d', got %+v", tTreeD)
+	}
+	tFindDirs, _ := ParseShellCommandTarget("find src -type d", "/repo")
+	tLsShort, _ := ParseShellCommandTarget("ls src", "/repo")
+	tLsLA, _ := ParseShellCommandTarget("ls -la src", "/repo")
+	tTreeHidden, _ := ParseShellCommandTarget("tree -a src", "/repo")
+	tLsLARec, _ := ParseShellCommandTarget("ls -laR src", "/repo")
+	tLsLASub, _ := ParseShellCommandTarget("ls -la src/sub", "/repo")
+
+	mustNotSupersede := []struct {
+		name  string
+		older CommandTarget
+		newer CommandTarget
+	}{
+		{"tree without -a over find", tFindSrc, tTreeSrc},
+		{"ls short over ls -la", tLsLA, tLsShort},
+		{"rg --files over find -type d", tFindDirs, tRGFiles},
+		{"rg --files over ls -la", tLsLA, tRGFiles},
+		{"tree -d over tree full", tTreeSrc, tTreeD},
+		{"tree -d over ls full", tLsShort, tTreeD},
+	}
+	for _, tc := range mustNotSupersede {
+		if canDirListSupersede(tc.older, tc.newer) {
+			t.Errorf("FALSE SUPERSESSION (%s): %+v must NOT supersede %+v", tc.name, tc.newer, tc.older)
+		}
+	}
+	if !canDirListSupersede(tFindSrc, tTreeHidden) {
+		t.Errorf("expected tree -a src to supersede find src")
+	}
+	if !canDirListSupersede(tLsLASub, tLsLARec) {
+		t.Errorf("expected ls -laR src to supersede ls -la src/sub")
+	}
+
+	// 6) P2-3: sanitizeCmdDisplay must stay valid UTF-8 on long CJK strings.
+	longCJK := "tree " + strings.Repeat("中文目录路径测试", 25)
+	disp := sanitizeCmdDisplay(longCJK)
+	if !utf8.ValidString(disp) {
+		t.Fatalf("sanitizeCmdDisplay produced invalid UTF-8: %q", disp)
+	}
+	if !strings.HasSuffix(disp, "...") || utf8.RuneCountInString(disp) > maxCmdSupersedeDisplayLen+3 {
+		t.Fatalf("unexpected CJK display truncation: lenRunes=%d disp=%q", utf8.RuneCountInString(disp), disp)
 	}
 }

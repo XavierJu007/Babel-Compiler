@@ -275,23 +275,24 @@ func splitSkeletonHeaderAndTrailer(rawLines []string, fullText string) (headerLi
 
 	end := len(rawLines)
 	// Strip recognized XML trailers (<system-reminder>, <environment_context>, [Babel ... XML ref])
-	// from the bottom so source parsers see clean code while preserving trailers verbatim.
-	if strings.Contains(fullText, "<system-reminder>") ||
-		strings.Contains(fullText, "<environment_context>") ||
-		strings.Contains(fullText, contextXMLBackrefPrefix) {
-		for cut := len(rawLines) - 1; cut > start; cut-- {
-			t := strings.TrimSpace(rawLines[cut])
-			if strings.HasPrefix(t, "<system-reminder>") ||
-				strings.HasPrefix(t, "<environment_context>") ||
-				strings.HasPrefix(t, contextXMLBackrefPrefix) {
-				cand := strings.Join(rawLines[cut:], "\n")
-				if isRecognizedXMLTrailer(cand) {
-					end = cut
-					xmlTrailer = strings.TrimSpace(cand)
-					for end > start && strings.TrimSpace(rawLines[end-1]) == "" {
-						end--
-					}
-					break
+	// from the bottom in O(N) time / O(1) allocs so source parsers see clean code while preserving trailers verbatim.
+	minOffset := 0
+	for nlCount := 0; nlCount <= start; nlCount++ {
+		idx := strings.IndexByte(fullText[minOffset:], '\n')
+		if idx < 0 {
+			minOffset = len(fullText)
+			break
+		}
+		minOffset += idx + 1
+	}
+	if minOffset < len(fullText) {
+		if cut, ok := findRecognizedXMLTrailerOffset(fullText, minOffset); ok {
+			cutLine := strings.Count(fullText[:cut], "\n")
+			if cutLine > start && cutLine < len(rawLines) {
+				end = cutLine
+				xmlTrailer = strings.ReplaceAll(strings.TrimSpace(fullText[cut:]), "\r\n", "\n")
+				for end > start && strings.TrimSpace(rawLines[end-1]) == "" {
+					end--
 				}
 			}
 		}
@@ -1115,6 +1116,24 @@ func isASCIIHexDigit(c byte) bool {
 	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 }
 
+func isCPPRawStringStart(line string, rPos int) bool {
+	if rPos+2 >= len(line) || line[rPos] != 'R' || line[rPos+1] != '"' {
+		return false
+	}
+	if rPos == 0 || !isRE2WordByte(line[rPos-1]) {
+		return true
+	}
+	// Permit C++11/20 encoding prefixes before R": L, u, U, or u8.
+	prev := line[rPos-1]
+	if (prev == 'L' || prev == 'u' || prev == 'U') && (rPos-1 == 0 || !isRE2WordByte(line[rPos-2])) {
+		return true
+	}
+	if rPos >= 2 && line[rPos-2] == 'u' && line[rPos-1] == '8' && (rPos-2 == 0 || !isRE2WordByte(line[rPos-3])) {
+		return true
+	}
+	return false
+}
+
 func scanCStyleStructure(lines []string, mode cStyleScanMode) ([]cStyleLineMeta, bool) {
 	n := len(lines)
 	meta := make([]cStyleLineMeta, n)
@@ -1124,7 +1143,7 @@ func scanCStyleStructure(lines []string, mode cStyleScanMode) ([]cStyleLineMeta,
 	inTemplate := false
 	inRustRawStr := false
 	rustRawHashes := 0
-	inTripleQuote := false
+	tripleQuoteCount := 0
 	inCSharpVerbatim := false
 	inCPPRawStr := false
 	cppRawEnd := ""
@@ -1148,7 +1167,7 @@ func scanCStyleStructure(lines []string, mode cStyleScanMode) ([]cStyleLineMeta,
 		meta[i] = cStyleLineMeta{
 			braceStart:     braceDepth,
 			parenStart:     parenDepth,
-			inCommentStart: blockCommentDepth > 0 || inTemplate || inRustRawStr || inTripleQuote || inCSharpVerbatim || inCPPRawStr,
+			inCommentStart: blockCommentDepth > 0 || inTemplate || inRustRawStr || tripleQuoteCount > 0 || inCSharpVerbatim || inCPPRawStr,
 			isPreprocessor: isPreprocLine,
 			bodyOpenCol:    -1,
 			bodyCloseLine:  -1,
@@ -1200,20 +1219,34 @@ func scanCStyleStructure(lines []string, mode cStyleScanMode) ([]cStyleLineMeta,
 				continue
 			}
 
-			// Inside Java/C# triple-quoted text block / raw string """..."""
-			if inTripleQuote {
-				if mode == cStyleJava && c == '\\' {
-					j++
+			// Inside Java triple-quoted text block """...""" or C# raw string literal """+ ... """+
+			if tripleQuoteCount > 0 {
+				if mode == cStyleJava {
+					if c == '\\' {
+						j++
+						continue
+					}
+					if c == '"' && j+2 < L && line[j+1] == '"' && line[j+2] == '"' {
+						tripleQuoteCount = 0
+						j += 2
+					}
 					continue
 				}
-				if c == '"' && j+2 < L && line[j+1] == '"' && line[j+2] == '"' {
-					inTripleQuote = false
-					j += 2
+				// C# raw string literal closes only on a run of >= tripleQuoteCount quotes.
+				if c == '"' {
+					qEnd := j
+					for qEnd < L && line[qEnd] == '"' {
+						qEnd++
+					}
+					if qEnd-j >= tripleQuoteCount {
+						tripleQuoteCount = 0
+					}
+					j = qEnd - 1
 				}
 				continue
 			}
 
-			// Inside C# verbatim string @"..." ("" escapes a quote)
+			// Inside C# verbatim string @"..." / $@"..." / @$"..." ("" escapes a quote)
 			if inCSharpVerbatim {
 				if c == '"' {
 					if j+1 < L && line[j+1] == '"' {
@@ -1225,7 +1258,7 @@ func scanCStyleStructure(lines []string, mode cStyleScanMode) ([]cStyleLineMeta,
 				continue
 			}
 
-			// Inside C++ raw string R"delim(...)delim"
+			// Inside C++ raw string R"delim(...)delim" (including u8R, LR, uR, UR)
 			if inCPPRawStr {
 				if c == ')' && j+len(cppRawEnd) <= L && line[j:j+len(cppRawEnd)] == cppRawEnd {
 					inCPPRawStr = false
@@ -1303,8 +1336,8 @@ func scanCStyleStructure(lines []string, mode cStyleScanMode) ([]cStyleLineMeta,
 				}
 			}
 
-			// C++ raw strings: R"delim(...)delim"
-			if mode == cStyleCCPP && c == 'R' && j+2 < L && line[j+1] == '"' && (j == 0 || !isRE2WordByte(line[j-1])) {
+			// C++ raw strings: R"delim(...)delim", u8R"...", LR"...", uR"...", UR"..."
+			if mode == cStyleCCPP && c == 'R' && isCPPRawStringStart(line, j) {
 				openP := strings.IndexByte(line[j+2:], '(')
 				if openP >= 0 && openP <= 16 {
 					delim := line[j+2 : j+2+openP]
@@ -1318,18 +1351,35 @@ func scanCStyleStructure(lines []string, mode cStyleScanMode) ([]cStyleLineMeta,
 				}
 			}
 
-			// C# verbatim strings: @"..." or $@"..." / @$"..."
-			if mode == cStyleCSharp && c == '@' && j+1 < L && line[j+1] == '"' {
-				inCSharpVerbatim = true
-				j++
-				prevNonSpace = '"'
-				continue
+			// C# verbatim strings: @"...", $@"...", or @$"..."
+			if mode == cStyleCSharp && c == '@' {
+				if j+1 < L && line[j+1] == '"' {
+					inCSharpVerbatim = true
+					j++
+					prevNonSpace = '"'
+					continue
+				}
+				if j+2 < L && line[j+1] == '$' && line[j+2] == '"' {
+					inCSharpVerbatim = true
+					j += 2
+					prevNonSpace = '"'
+					continue
+				}
 			}
 
-			// Java / C# triple-quoted text block """..."""
+			// Java triple-quoted text block """...""" / C# raw string literal with >= 3 quotes
 			if (mode == cStyleJava || mode == cStyleCSharp) && c == '"' && j+2 < L && line[j+1] == '"' && line[j+2] == '"' {
-				inTripleQuote = true
-				j += 2
+				if mode == cStyleJava {
+					tripleQuoteCount = 3
+					j += 2
+				} else {
+					qEnd := j
+					for qEnd < L && line[qEnd] == '"' {
+						qEnd++
+					}
+					tripleQuoteCount = qEnd - j
+					j = qEnd - 1
+				}
 				prevNonSpace = '"'
 				continue
 			}
@@ -1419,7 +1469,7 @@ func scanCStyleStructure(lines []string, mode cStyleScanMode) ([]cStyleLineMeta,
 		meta[i].parenEnd = parenDepth
 	}
 
-	if braceDepth != 0 || blockCommentDepth != 0 || inTemplate || inRustRawStr || inTripleQuote || inCSharpVerbatim || inCPPRawStr {
+	if braceDepth != 0 || blockCommentDepth != 0 || inTemplate || inRustRawStr || tripleQuoteCount > 0 || inCSharpVerbatim || inCPPRawStr {
 		return nil, false
 	}
 	return meta, true
@@ -3137,7 +3187,9 @@ func looksLikeJSONSchemaOrOpenAPILines(lines []string) bool {
 		!strings.Contains(joined, `"$schema"`) &&
 		!strings.Contains(joined, `"openapi"`) &&
 		!strings.Contains(joined, `"swagger"`) &&
-		!strings.Contains(joined, `"paths"`) {
+		!strings.Contains(joined, `"paths"`) &&
+		!strings.Contains(joined, `"$defs"`) &&
+		!strings.Contains(joined, `"definitions"`) {
 		return false
 	}
 	parsed, ok := parseSingleJSONDocument(joined)
@@ -3149,6 +3201,63 @@ func looksLikeJSONSchemaOrOpenAPILines(lines []string) bool {
 		return false
 	}
 	return looksLikeJSONSchemaOrOpenAPI(root)
+}
+
+func isJSONSchemaPrimitiveTypeName(s string) bool {
+	switch s {
+	case "string", "number", "integer", "boolean", "array", "object", "null":
+		return true
+	default:
+		return false
+	}
+}
+
+func isJSONSchemaTypeValue(v any) bool {
+	if s, ok := v.(string); ok {
+		return isJSONSchemaPrimitiveTypeName(s)
+	}
+	arr, ok := v.([]any)
+	if !ok || len(arr) == 0 {
+		return false
+	}
+	for _, elem := range arr {
+		s, ok := elem.(string)
+		if !ok || !isJSONSchemaPrimitiveTypeName(s) {
+			return false
+		}
+	}
+	return true
+}
+
+func isJSONSchemaObjectNode(m map[string]any) bool {
+	if tVal, hasT := m["type"]; hasT && isJSONSchemaTypeValue(tVal) {
+		return true
+	}
+	if ref, ok := m["$ref"].(string); ok && strings.TrimSpace(ref) != "" {
+		return true
+	}
+	if _, ok := m["properties"].(map[string]any); ok {
+		return true
+	}
+	if _, ok := m["items"].(map[string]any); ok {
+		return true
+	}
+	if _, ok := m["items"].([]any); ok {
+		return true
+	}
+	if _, ok := m["enum"].([]any); ok {
+		return true
+	}
+	if _, ok := m["anyOf"].([]any); ok {
+		return true
+	}
+	if _, ok := m["oneOf"].([]any); ok {
+		return true
+	}
+	if _, ok := m["allOf"].([]any); ok {
+		return true
+	}
+	return false
 }
 
 func looksLikeJSONSchemaOrOpenAPI(root map[string]any) bool {
@@ -3178,31 +3287,38 @@ func looksLikeJSONSchemaOrOpenAPI(root map[string]any) bool {
 		return true
 	}
 	if paths, ok := root["paths"].(map[string]any); ok && len(paths) > 0 {
-		for _, pv := range paths {
-			pm, ok := pv.(map[string]any)
-			if !ok {
-				continue
+		if _, hasComp := root["components"].(map[string]any); hasComp {
+			for _, pv := range paths {
+				pm, ok := pv.(map[string]any)
+				if !ok {
+					continue
+				}
+				for _, m := range []string{"get", "post", "put", "patch", "delete", "head", "options"} {
+					if _, hasM := pm[m].(map[string]any); hasM {
+						return true
+					}
+				}
 			}
-			for _, m := range []string{"get", "post", "put", "patch", "delete", "head", "options"} {
-				if _, hasM := pm[m].(map[string]any); hasM {
+		}
+	}
+	hasDefsRoot := false
+	for _, defsKey := range []string{"$defs", "definitions"} {
+		if defs, ok := root[defsKey].(map[string]any); ok && len(defs) > 0 {
+			hasDefsRoot = true
+			for _, dv := range defs {
+				if dm, ok := dv.(map[string]any); ok && isJSONSchemaObjectNode(dm) {
 					return true
 				}
 			}
 		}
 	}
 	if props, ok := root["properties"].(map[string]any); ok && len(props) > 0 {
-		hasSchemaRootHint := false
+		hasSchemaRootHint := hasDefsRoot
 		if tp, ok := root["type"].(string); ok && tp == "object" {
 			hasSchemaRootHint = true
 		}
-		if _, ok := root["required"].([]any); ok {
-			hasSchemaRootHint = true
-		}
-		if _, ok := root["$defs"].(map[string]any); ok {
-			hasSchemaRootHint = true
-		}
-		if _, ok := root["definitions"].(map[string]any); ok {
-			hasSchemaRootHint = true
+		if !hasSchemaRootHint {
+			return false
 		}
 		schemaProps := 0
 		for _, pv := range props {
@@ -3210,25 +3326,11 @@ func looksLikeJSONSchemaOrOpenAPI(root map[string]any) bool {
 			if !ok {
 				continue
 			}
-			if _, hasT := pm["type"]; hasT {
-				schemaProps++
-			} else if _, hasRef := pm["$ref"]; hasRef {
-				schemaProps++
-			} else if _, hasP := pm["properties"]; hasP {
-				schemaProps++
-			} else if _, hasI := pm["items"]; hasI {
-				schemaProps++
-			} else if _, hasE := pm["enum"]; hasE {
-				schemaProps++
-			} else if _, hasA := pm["anyOf"]; hasA {
-				schemaProps++
-			} else if _, hasO := pm["oneOf"]; hasO {
-				schemaProps++
-			} else if _, hasAll := pm["allOf"]; hasAll {
+			if isJSONSchemaObjectNode(pm) {
 				schemaProps++
 			}
 		}
-		if schemaProps > 0 && (hasSchemaRootHint || schemaProps*2 >= len(props)) {
+		if schemaProps > 0 {
 			return true
 		}
 	}
@@ -3571,6 +3673,9 @@ func skeletonizeJava(lines []string, origLineNums []int) (string, int, bool) {
 	walkJavaScope = func(start, end, depth int) {
 		var pendingAnns []string
 		fieldKept := 0
+		omittedMembers := 0
+		omittedMemberIndent := ""
+		var omittedMemberDiags []string
 		for i := start; i < end; {
 			if depth == 0 && importSkip[i] {
 				if i == firstImportLine {
@@ -3590,7 +3695,9 @@ func skeletonizeJava(lines []string, origLineNums []int) (string, int, bool) {
 				continue
 			}
 			if strings.HasPrefix(t, "//") || strings.HasPrefix(t, "/*") || strings.HasPrefix(t, "*") {
-				if isCodeSkeletonDiagLine(t) && diagBudget > 0 {
+				if strings.HasPrefix(t, "// ... ") && strings.HasSuffix(t, " more members omitted") {
+					out = append(out, strings.TrimRight(lines[i], " \t\r"))
+				} else if isCodeSkeletonDiagLine(t) && diagBudget > 0 {
 					out = append(out, strings.TrimRight(lines[i], " \t\r"))
 					diagBudget--
 				} else {
@@ -3672,8 +3779,25 @@ func skeletonizeJava(lines []string, origLineNums []int) (string, int, bool) {
 			} else {
 				pendingAnns = nil
 				omittedTotal += span
+				indent := lines[i][:len(lines[i])-len(strings.TrimLeft(lines[i], " \t"))]
+				if depth > 0 {
+					if omittedMemberIndent == "" {
+						omittedMemberIndent = indent
+					}
+					omittedMembers++
+				}
+				diags := collectSkeletonDiagLines(lines, origLineNums, i, j+1, codeSkeletonMaxFuncDiags, &diagBudget, indent+"//")
+				if depth > 0 {
+					omittedMemberDiags = append(omittedMemberDiags, diags...)
+				} else {
+					out = append(out, diags...)
+				}
 			}
 			i = j + 1
+		}
+		if omittedMembers > 0 {
+			out = append(out, fmt.Sprintf("%s// ... %d more members omitted", omittedMemberIndent, omittedMembers))
+			out = append(out, omittedMemberDiags...)
 		}
 	}
 
@@ -3765,6 +3889,9 @@ func skeletonizeCCPP(lines []string, origLineNums []int) (string, int, bool) {
 	walkCCPPScope = func(start, end, depth int) {
 		var pendingTemplates []string
 		memberKept := 0
+		omittedMembers := 0
+		omittedMemberIndent := ""
+		var omittedMemberDiags []string
 		for i := start; i < end; {
 			if meta[i].isPreprocessor {
 				// Consume full multi-line macro continuation.
@@ -3826,7 +3953,8 @@ func skeletonizeCCPP(lines []string, origLineNums []int) (string, int, bool) {
 				continue
 			}
 			if strings.HasPrefix(t, "//") || strings.HasPrefix(t, "/*") || strings.HasPrefix(t, "*") {
-				if strings.HasPrefix(t, "// ... +") && strings.Contains(t, "#include") {
+				if (strings.HasPrefix(t, "// ... +") && strings.Contains(t, "#include")) ||
+					(strings.HasPrefix(t, "// ... ") && strings.HasSuffix(t, " more members omitted")) {
 					out = append(out, strings.TrimRight(lines[i], " \t\r"))
 				} else if isCodeSkeletonDiagLine(t) && diagBudget > 0 {
 					out = append(out, strings.TrimRight(lines[i], " \t\r"))
@@ -3926,7 +4054,9 @@ func skeletonizeCCPP(lines []string, origLineNums []int) (string, int, bool) {
 				j++
 			}
 			span := j - i + 1
-			if memberKept < 28 && (strings.HasSuffix(trimTrailingCStyleLineComment(strings.TrimSpace(lines[j])), ";") || strings.HasPrefix(t, "using ") || strings.HasPrefix(t, "typedef ")) {
+			isMemberDecl := strings.HasSuffix(trimTrailingCStyleLineComment(strings.TrimSpace(lines[j])), ";") ||
+				strings.HasPrefix(t, "using ") || strings.HasPrefix(t, "typedef ")
+			if memberKept < 28 && isMemberDecl {
 				out = append(out, pendingTemplates...)
 				pendingTemplates = nil
 				if span <= codeSkeletonTinyFuncLines {
@@ -3942,8 +4072,23 @@ func skeletonizeCCPP(lines []string, origLineNums []int) (string, int, bool) {
 			} else {
 				pendingTemplates = nil
 				omittedTotal += span
+				indent := lines[i][:len(lines[i])-len(strings.TrimLeft(lines[i], " \t"))]
+				diags := collectSkeletonDiagLines(lines, origLineNums, i, j+1, codeSkeletonMaxFuncDiags, &diagBudget, indent+"//")
+				if isMemberDecl {
+					if omittedMemberIndent == "" {
+						omittedMemberIndent = indent
+					}
+					omittedMembers++
+					omittedMemberDiags = append(omittedMemberDiags, diags...)
+				} else {
+					out = append(out, diags...)
+				}
 			}
 			i = j + 1
+		}
+		if omittedMembers > 0 {
+			out = append(out, fmt.Sprintf("%s// ... %d more members omitted", omittedMemberIndent, omittedMembers))
+			out = append(out, omittedMemberDiags...)
 		}
 	}
 
@@ -4065,6 +4210,9 @@ func skeletonizeCSharp(lines []string, origLineNums []int) (string, int, bool) {
 	walkCSharpScope = func(start, end, depth int) {
 		var pendingAttrs []string
 		memberKept := 0
+		omittedMembers := 0
+		omittedMemberIndent := ""
+		var omittedMemberDiags []string
 		for i := start; i < end; {
 			if depth == 0 && usingSkip[i] {
 				if i == firstUsingLine {
@@ -4084,7 +4232,9 @@ func skeletonizeCSharp(lines []string, origLineNums []int) (string, int, bool) {
 				continue
 			}
 			if strings.HasPrefix(t, "//") || strings.HasPrefix(t, "/*") || strings.HasPrefix(t, "*") {
-				if isCodeSkeletonDiagLine(t) && diagBudget > 0 {
+				if strings.HasPrefix(t, "// ... ") && strings.HasSuffix(t, " more members omitted") {
+					out = append(out, strings.TrimRight(lines[i], " \t\r"))
+				} else if isCodeSkeletonDiagLine(t) && diagBudget > 0 {
 					out = append(out, strings.TrimRight(lines[i], " \t\r"))
 					diagBudget--
 				} else {
@@ -4171,8 +4321,19 @@ func skeletonizeCSharp(lines []string, origLineNums []int) (string, int, bool) {
 			} else {
 				pendingAttrs = nil
 				omittedTotal += span
+				indent := lines[i][:len(lines[i])-len(strings.TrimLeft(lines[i], " \t"))]
+				if omittedMemberIndent == "" {
+					omittedMemberIndent = indent
+				}
+				omittedMembers++
+				diags := collectSkeletonDiagLines(lines, origLineNums, i, j+1, codeSkeletonMaxFuncDiags, &diagBudget, indent+"//")
+				omittedMemberDiags = append(omittedMemberDiags, diags...)
 			}
 			i = j + 1
+		}
+		if omittedMembers > 0 {
+			out = append(out, fmt.Sprintf("%s// ... %d more members omitted", omittedMemberIndent, omittedMembers))
+			out = append(out, omittedMemberDiags...)
 		}
 	}
 
@@ -4267,10 +4428,12 @@ func classifySQLStatement(lines []string, start, end int) (kind, tableKey string
 	return "other", ""
 }
 
-func parseSQLStatements(lines []string) []sqlStmtSpan {
+func parseSQLStatements(lines []string) ([]sqlStmtSpan, bool) {
 	n := len(lines)
 	var stmts []sqlStmtSpan
 	inSingle := false
+	inDouble := false
+	inBacktick := false
 	inBlockComment := false
 	dollarTag := ""
 	stmtStart := -1
@@ -4278,7 +4441,6 @@ func parseSQLStatements(lines []string) []sqlStmtSpan {
 	for i := 0; i < n; i++ {
 		line := lines[i]
 		L := len(line)
-		hasCode := false
 		for j := 0; j < L; j++ {
 			c := line[j]
 			if inBlockComment {
@@ -4297,12 +4459,36 @@ func parseSQLStatements(lines []string) []sqlStmtSpan {
 				continue
 			}
 			if inSingle {
+				if c == '\\' && j+1 < L && (line[j+1] == '\'' || line[j+1] == '\\') {
+					j++
+					continue
+				}
 				if c == '\'' {
 					if j+1 < L && line[j+1] == '\'' {
 						j++
 						continue
 					}
 					inSingle = false
+				}
+				continue
+			}
+			if inDouble {
+				if c == '"' {
+					if j+1 < L && line[j+1] == '"' {
+						j++
+						continue
+					}
+					inDouble = false
+				}
+				continue
+			}
+			if inBacktick {
+				if c == '`' {
+					if j+1 < L && line[j+1] == '`' {
+						j++
+						continue
+					}
+					inBacktick = false
 				}
 				continue
 			}
@@ -4317,12 +4503,19 @@ func parseSQLStatements(lines []string) []sqlStmtSpan {
 			if c == ' ' || c == '\t' || c == '\r' {
 				continue
 			}
-			hasCode = true
 			if stmtStart < 0 {
 				stmtStart = i
 			}
 			if c == '\'' {
 				inSingle = true
+				continue
+			}
+			if c == '"' {
+				inDouble = true
+				continue
+			}
+			if c == '`' {
+				inBacktick = true
 				continue
 			}
 			if c == '$' {
@@ -4338,64 +4531,209 @@ func parseSQLStatements(lines []string) []sqlStmtSpan {
 				stmtStart = -1
 			}
 		}
-		_ = hasCode
+	}
+	if inSingle || inDouble || inBacktick || inBlockComment || dollarTag != "" {
+		return nil, false
 	}
 	if stmtStart >= 0 {
 		kind, tbl := classifySQLStatement(lines, stmtStart, n-1)
 		stmts = append(stmts, sqlStmtSpan{startLine: stmtStart, endLine: n - 1, kind: kind, tableKey: tbl})
 	}
-	return stmts
+	return stmts, true
 }
 
-func foldSQLBulkInsertStmt(lines []string, origLineNums []int, start, end int, diagBudget *int) (folded []string, omitted int, didFold bool) {
-	// Locate VALUES keyword line.
-	valuesLine := -1
-	valuesByteEnd := -1
+func findSQLValuesKeyword(lines []string, start, end int) (valuesLine, valuesByteEnd int, ok bool) {
+	inSingle := false
+	inDouble := false
+	inBacktick := false
+	inBlockComment := false
+	dollarTag := ""
+	parenDepth := 0
+
 	for i := start; i <= end; i++ {
-		upper := strings.ToUpper(lines[i])
-		if idx := strings.Index(upper, "VALUES"); idx >= 0 {
-			// Verify VALUES is a keyword boundary.
-			okPre := idx == 0 || !isRE2WordByte(upper[idx-1])
-			after := idx + len("VALUES")
-			okPost := after == len(upper) || !isRE2WordByte(upper[after])
-			if okPre && okPost {
-				valuesLine = i
-				valuesByteEnd = after
+		line := lines[i]
+		L := len(line)
+		for j := 0; j < L; j++ {
+			c := line[j]
+			if inBlockComment {
+				if c == '*' && j+1 < L && line[j+1] == '/' {
+					inBlockComment = false
+					j++
+				}
+				continue
+			}
+			if dollarTag != "" {
+				if c == '$' && j+len(dollarTag) <= L && line[j:j+len(dollarTag)] == dollarTag {
+					tagLen := len(dollarTag)
+					dollarTag = ""
+					j += tagLen - 1
+				}
+				continue
+			}
+			if inSingle {
+				if c == '\\' && j+1 < L && (line[j+1] == '\'' || line[j+1] == '\\') {
+					j++
+					continue
+				}
+				if c == '\'' {
+					if j+1 < L && line[j+1] == '\'' {
+						j++
+						continue
+					}
+					inSingle = false
+				}
+				continue
+			}
+			if inDouble {
+				if c == '"' {
+					if j+1 < L && line[j+1] == '"' {
+						j++
+						continue
+					}
+					inDouble = false
+				}
+				continue
+			}
+			if inBacktick {
+				if c == '`' {
+					if j+1 < L && line[j+1] == '`' {
+						j++
+						continue
+					}
+					inBacktick = false
+				}
+				continue
+			}
+			if c == '-' && j+1 < L && line[j+1] == '-' {
 				break
+			}
+			if c == '/' && j+1 < L && line[j+1] == '*' {
+				inBlockComment = true
+				j++
+				continue
+			}
+			if c == '\'' {
+				inSingle = true
+				continue
+			}
+			if c == '"' {
+				inDouble = true
+				continue
+			}
+			if c == '`' {
+				inBacktick = true
+				continue
+			}
+			if c == '$' {
+				if tag, okTag := scanSQLDollarTag(line, j); okTag {
+					dollarTag = tag
+					j += len(tag) - 1
+					continue
+				}
+			}
+			if c == '(' {
+				parenDepth++
+				continue
+			}
+			if c == ')' {
+				if parenDepth > 0 {
+					parenDepth--
+				}
+				continue
+			}
+			if parenDepth == 0 && (c == 'v' || c == 'V') && j+6 <= L && strings.EqualFold(line[j:j+6], "VALUES") {
+				okPre := j == 0 || !isRE2WordByte(line[j-1])
+				okPost := j+6 == L || !isRE2WordByte(line[j+6])
+				if okPre && okPost {
+					return i, j + 6, true
+				}
 			}
 		}
 	}
-	if valuesLine < 0 {
+	return -1, -1, false
+}
+
+func foldSQLBulkInsertStmt(lines []string, origLineNums []int, start, end int, diagBudget *int) (folded []string, omitted int, didFold bool) {
+	// Locate VALUES keyword outside comments, strings, quoted identifiers, dollar-quotes, and column lists.
+	valuesLine, valuesByteEnd, okVal := findSQLValuesKeyword(lines, start, end)
+	if !okVal {
 		return nil, 0, false
 	}
 
-	// Scan row tuples `( ... )` after VALUES across lines[valuesLine..end].
+	// Scan comma-separated row tuples `( ... )` after VALUES across lines[valuesLine..end],
+	// stopping as soon as the next non-whitespace/non-comment token after a tuple is NOT `,`
+	// so trailing clauses like `ON CONFLICT (...) DO UPDATE ... RETURNING ...;` are preserved verbatim.
 	type tupleSpan struct {
 		startLine int
 		endLine   int
+		endCol    int
 		text      string
 	}
 	var rows []tupleSpan
 	inSingle := false
+	inDouble := false
+	inBacktick := false
+	inBlockComment := false
+	dollarTag := ""
 	parenDepth := 0
 	curStartLine := -1
 	var curBuf strings.Builder
 	hasSameLineFirstTuple := false
+	expectTuple := true
+	afterTuple := false
+	stoppedAtSuffix := false
 
+scanLoop:
 	for i := valuesLine; i <= end; i++ {
 		line := lines[i]
+		L := len(line)
 		startCol := 0
 		if i == valuesLine {
 			startCol = valuesByteEnd
 		}
-		for j := startCol; j < len(line); j++ {
+		for j := startCol; j < L; j++ {
 			c := line[j]
+			if inBlockComment {
+				if parenDepth > 0 {
+					curBuf.WriteByte(c)
+				}
+				if c == '*' && j+1 < L && line[j+1] == '/' {
+					if parenDepth > 0 {
+						curBuf.WriteByte('/')
+					}
+					inBlockComment = false
+					j++
+				}
+				continue
+			}
+			if dollarTag != "" {
+				if c == '$' && j+len(dollarTag) <= L && line[j:j+len(dollarTag)] == dollarTag {
+					if parenDepth > 0 {
+						curBuf.WriteString(dollarTag)
+					}
+					tagLen := len(dollarTag)
+					dollarTag = ""
+					j += tagLen - 1
+					continue
+				}
+				if parenDepth > 0 {
+					curBuf.WriteByte(c)
+				}
+				continue
+			}
 			if inSingle {
 				if parenDepth > 0 {
 					curBuf.WriteByte(c)
 				}
+				if c == '\\' && j+1 < L && (line[j+1] == '\'' || line[j+1] == '\\') {
+					if parenDepth > 0 {
+						curBuf.WriteByte(line[j+1])
+					}
+					j++
+					continue
+				}
 				if c == '\'' {
-					if j+1 < len(line) && line[j+1] == '\'' {
+					if j+1 < L && line[j+1] == '\'' {
 						if parenDepth > 0 {
 							curBuf.WriteByte(line[j+1])
 						}
@@ -4406,48 +4744,149 @@ func foldSQLBulkInsertStmt(lines []string, origLineNums []int, start, end int, d
 				}
 				continue
 			}
-			if c == '-' && j+1 < len(line) && line[j+1] == '-' {
-				break
-			}
-			if c == '\'' {
-				inSingle = true
+			if inDouble {
 				if parenDepth > 0 {
 					curBuf.WriteByte(c)
 				}
+				if c == '"' {
+					if j+1 < L && line[j+1] == '"' {
+						if parenDepth > 0 {
+							curBuf.WriteByte(line[j+1])
+						}
+						j++
+						continue
+					}
+					inDouble = false
+				}
+				continue
+			}
+			if inBacktick {
+				if parenDepth > 0 {
+					curBuf.WriteByte(c)
+				}
+				if c == '`' {
+					if j+1 < L && line[j+1] == '`' {
+						if parenDepth > 0 {
+							curBuf.WriteByte(line[j+1])
+						}
+						j++
+						continue
+					}
+					inBacktick = false
+				}
+				continue
+			}
+
+			// Outside quotes/comments/dollar-quotes:
+			if c == '-' && j+1 < L && line[j+1] == '-' {
+				if parenDepth > 0 {
+					curBuf.WriteString(line[j:])
+				}
+				break
+			}
+			if c == '/' && j+1 < L && line[j+1] == '*' {
+				inBlockComment = true
+				if parenDepth > 0 {
+					curBuf.WriteString("/*")
+				}
+				j++
+				continue
+			}
+
+			if parenDepth > 0 {
+				if c == '\'' {
+					inSingle = true
+					curBuf.WriteByte(c)
+					continue
+				}
+				if c == '"' {
+					inDouble = true
+					curBuf.WriteByte(c)
+					continue
+				}
+				if c == '`' {
+					inBacktick = true
+					curBuf.WriteByte(c)
+					continue
+				}
+				if c == '$' {
+					if tag, okTag := scanSQLDollarTag(line, j); okTag {
+						dollarTag = tag
+						curBuf.WriteString(tag)
+						j += len(tag) - 1
+						continue
+					}
+				}
+				if c == '(' {
+					parenDepth++
+					curBuf.WriteByte(c)
+					continue
+				}
+				if c == ')' {
+					parenDepth--
+					curBuf.WriteByte(c)
+					if parenDepth == 0 {
+						rows = append(rows, tupleSpan{
+							startLine: curStartLine,
+							endLine:   i,
+							endCol:    j + 1,
+							text:      curBuf.String(),
+						})
+						curStartLine = -1
+						afterTuple = true
+					}
+					continue
+				}
+				curBuf.WriteByte(c)
+				continue
+			}
+
+			// At parenDepth == 0 between tuples:
+			if c == ' ' || c == '\t' || c == '\r' {
 				continue
 			}
 			if c == '(' {
-				if parenDepth == 0 {
-					curStartLine = i
-					if i == valuesLine {
-						hasSameLineFirstTuple = true
+				if !expectTuple {
+					if afterTuple {
+						stoppedAtSuffix = true
+						break scanLoop
 					}
-					curBuf.Reset()
+					return nil, 0, false
 				}
-				parenDepth++
-				curBuf.WriteByte(c)
+				curStartLine = i
+				if i == valuesLine && len(rows) == 0 {
+					hasSameLineFirstTuple = true
+				}
+				curBuf.Reset()
+				parenDepth = 1
+				curBuf.WriteByte('(')
+				expectTuple = false
 				continue
 			}
-			if c == ')' && parenDepth > 0 {
-				parenDepth--
-				curBuf.WriteByte(c)
-				if parenDepth == 0 {
-					rows = append(rows, tupleSpan{
-						startLine: curStartLine,
-						endLine:   i,
-						text:      curBuf.String(),
-					})
-					curStartLine = -1
+			if c == ',' {
+				if !afterTuple {
+					return nil, 0, false
 				}
+				afterTuple = false
+				expectTuple = true
 				continue
 			}
-			if parenDepth > 0 {
-				curBuf.WriteByte(c)
+			// Next non-whitespace/non-comment token after a tuple is NOT `,` -> preserve entire trailing suffix verbatim!
+			if afterTuple {
+				stoppedAtSuffix = true
+				break scanLoop
 			}
+			return nil, 0, false
 		}
 		if parenDepth > 0 {
 			curBuf.WriteByte('\n')
 		}
+	}
+	if parenDepth != 0 || inSingle || inDouble || inBacktick || inBlockComment || dollarTag != "" {
+		return nil, 0, false
+	}
+	if !stoppedAtSuffix && expectTuple {
+		return nil, 0, false
 	}
 	if len(rows) <= 8 {
 		return nil, 0, false
@@ -4475,11 +4914,12 @@ func foldSQLBulkInsertStmt(lines []string, origLineNums []int, start, end int, d
 		diags := collectSkeletonDiagLines(lines, origLineNums, midStart, midEnd, codeSkeletonMaxFuncDiags, diagBudget, "  --")
 		out = append(out, diags...)
 	}
-	lastSuffix := ";"
-	if !strings.Contains(lines[end], ";") {
-		lastSuffix = ""
+	lastRow := rows[len(rows)-1]
+	sameLineSuffix := strings.TrimRight(lines[lastRow.endLine][lastRow.endCol:], " \t\r")
+	out = append(out, "  "+lastRow.text+sameLineSuffix)
+	for k := lastRow.endLine + 1; k <= end; k++ {
+		out = append(out, strings.TrimRight(lines[k], " \t\r"))
 	}
-	out = append(out, "  "+rows[len(rows)-1].text+lastSuffix)
 
 	origSpan := end - start + 1
 	omittedLines := origSpan - len(out)
@@ -4491,8 +4931,8 @@ func foldSQLBulkInsertStmt(lines []string, origLineNums []int, start, end int, d
 
 func skeletonizeSQL(lines []string, origLineNums []int) (string, int, bool) {
 	n := len(lines)
-	stmts := parseSQLStatements(lines)
-	if len(stmts) == 0 {
+	stmts, okParse := parseSQLStatements(lines)
+	if !okParse || len(stmts) == 0 {
 		return "", 0, false
 	}
 	var out []string
@@ -4651,6 +5091,8 @@ func skeletonizeSQL(lines []string, origLineNums []int) (string, int, bool) {
 			} else {
 				out = append(out, strings.TrimRight(lines[st.startLine], " \t\r"))
 				out = append(out, fmt.Sprintf("  -- [L%d-L%d, %d lines omitted]", origLineNums[st.startLine+1], origLineNums[st.endLine-1], span-2))
+				diags := collectSkeletonDiagLines(lines, origLineNums, st.startLine+1, st.endLine, codeSkeletonMaxFuncDiags, &diagBudget, "  --")
+				out = append(out, diags...)
 				out = append(out, strings.TrimRight(lines[st.endLine], " \t\r"))
 				omittedTotal += span - 2
 			}
@@ -4776,34 +5218,56 @@ func skeletonizeYAML(lines []string, origLineNums []int) (string, int, bool) {
 		// Keep first line + important lines inside a huge single list item.
 		out = append(out, strings.TrimRight(lines[itemStart], " \t\r"))
 		itemIndentStr := lines[itemStart][:len(lines[itemStart])-len(strings.TrimLeft(lines[itemStart], " \t"))] + "  "
-		skipped := 0
+		var skippedIdx []int
+		flushSkipped := func() {
+			if len(skippedIdx) >= 3 {
+				out = append(out, fmt.Sprintf("%s# [... %d lines folded ...]", itemIndentStr, len(skippedIdx)))
+				omittedTotal += len(skippedIdx)
+			} else {
+				for _, idx := range skippedIdx {
+					out = append(out, strings.TrimRight(lines[idx], " \t\r"))
+				}
+			}
+			skippedIdx = skippedIdx[:0]
+		}
 		for k := itemStart + 1; k <= itemEnd; k++ {
 			kt := strings.TrimSpace(lines[k])
 			if kt == "" {
 				continue
 			}
 			if isImportantYAMLLine(kt) || leadingIndentWidth(lines[k]) <= listIndent+2 {
-				if skipped >= 3 {
-					out = append(out, fmt.Sprintf("%s# [... %d lines folded ...]", itemIndentStr, skipped))
-					omittedTotal += skipped
-					skipped = 0
-				} else if skipped > 0 {
-					for b := k - skipped; b < k; b++ {
-						out = append(out, strings.TrimRight(lines[b], " \t\r"))
-					}
-					skipped = 0
-				}
+				flushSkipped()
 				out = append(out, strings.TrimRight(lines[k], " \t\r"))
 			} else {
-				skipped++
+				skippedIdx = append(skippedIdx, k)
 			}
 		}
-		if skipped >= 3 {
-			out = append(out, fmt.Sprintf("%s# [... %d lines folded ...]", itemIndentStr, skipped))
-			omittedTotal += skipped
-		} else if skipped > 0 {
-			for b := itemEnd - skipped + 1; b <= itemEnd; b++ {
-				out = append(out, strings.TrimRight(lines[b], " \t\r"))
+		flushSkipped()
+	}
+
+	emitYAMLBlockScalar := func(bStart, bEnd int, markerIndent string) {
+		bSpan := bEnd - bStart
+		if bSpan > 6 {
+			keptHead := 0
+			lastKeptIdx := bStart - 1
+			for p := bStart; p < bEnd && keptHead < 2; p++ {
+				if strings.TrimSpace(lines[p]) != "" {
+					out = append(out, strings.TrimRight(lines[p], " \t\r"))
+					keptHead++
+					lastKeptIdx = p
+				}
+			}
+			foldStart := lastKeptIdx + 1
+			foldedLines := bEnd - foldStart
+			if foldedLines > 0 {
+				out = append(out, fmt.Sprintf("%s# [... %d lines folded ...]", markerIndent, foldedLines))
+				diags := collectSkeletonDiagLines(lines, origLineNums, foldStart, bEnd, codeSkeletonMaxFuncDiags, &diagBudget, markerIndent+"#")
+				out = append(out, diags...)
+				omittedTotal += foldedLines
+			}
+		} else {
+			for p := bStart; p < bEnd; p++ {
+				out = append(out, strings.TrimRight(lines[p], " \t\r"))
 			}
 		}
 	}
@@ -4839,7 +5303,7 @@ func skeletonizeYAML(lines []string, origLineNums []int) (string, int, bool) {
 		if strings.HasPrefix(t, "- ") || t == "-" {
 			items, nextI := collectListItems(i, ind)
 			if len(items) > 6 {
-				// Keep first 2 items, any middle item with anchor/alias/error/diag, and last 1 item.
+				// Keep first 2 items, any middle item with anchor/alias/error/fail/fatal/panic/critical/diag, and last 1 item.
 				keepItem := make([]bool, len(items))
 				keepItem[0] = true
 				keepItem[1] = true
@@ -4847,7 +5311,11 @@ func skeletonizeYAML(lines []string, origLineNums []int) (string, int, bool) {
 				for idx := 2; idx < len(items)-1; idx++ {
 					for k := items[idx][0]; k <= items[idx][1]; k++ {
 						kt := strings.TrimSpace(lines[k])
-						if hasYAMLAnchorOrAlias(kt) || isCodeSkeletonDiagLine(kt) || strings.Contains(strings.ToLower(kt), "error") {
+						low := strings.ToLower(kt)
+						if hasYAMLAnchorOrAlias(kt) || isCodeSkeletonDiagLine(kt) ||
+							strings.Contains(low, "error") || strings.Contains(low, "fail") ||
+							strings.Contains(low, "fatal") || strings.Contains(low, "panic") ||
+							strings.Contains(low, "critical") {
 							keepItem[idx] = true
 							break
 						}
@@ -4906,25 +5374,7 @@ func skeletonizeYAML(lines []string, origLineNums []int) (string, int, bool) {
 					for bEnd > bStart && strings.TrimSpace(lines[bEnd-1]) == "" {
 						bEnd--
 					}
-					bSpan := bEnd - bStart
-					if bSpan > 6 {
-						keptHead := 0
-						for p := bStart; p < bEnd && keptHead < 2; p++ {
-							if strings.TrimSpace(lines[p]) != "" {
-								out = append(out, strings.TrimRight(lines[p], " \t\r"))
-								keptHead++
-							}
-						}
-						foldedLines := bSpan - keptHead
-						out = append(out, fmt.Sprintf("%s  # [... %d lines folded ...]", indentStr, foldedLines))
-						diags := collectSkeletonDiagLines(lines, origLineNums, bStart+keptHead, bEnd, codeSkeletonMaxFuncDiags, &diagBudget, indentStr+"  #")
-						out = append(out, diags...)
-						omittedTotal += foldedLines
-					} else {
-						for p := bStart; p < bEnd; p++ {
-							out = append(out, strings.TrimRight(lines[p], " \t\r"))
-						}
-					}
+					emitYAMLBlockScalar(bStart, bEnd, indentStr+"  ")
 					i = bEnd
 					continue
 				}
@@ -4964,7 +5414,9 @@ func skeletonizeYAML(lines []string, origLineNums []int) (string, int, bool) {
 					}
 					out = append(out, strings.TrimRight(raw, " \t\r"))
 				} else {
-					// Deep (depth >= 3) non-important mapping lines: collapse runs >= 4.
+					// Deep (depth >= 3) non-important mapping lines: collapse runs >= 4 while respecting block scalars.
+					inDeepBlock := false
+					deepBlockIndent := -1
 					j := i + 1
 					for j < n {
 						jt := strings.TrimSpace(lines[j])
@@ -4973,8 +5425,20 @@ func skeletonizeYAML(lines []string, origLineNums []int) (string, int, bool) {
 							continue
 						}
 						jind := leadingIndentWidth(lines[j])
-						if jind <= level2Indent || strings.HasPrefix(jt, "- ") || isImportantYAMLLine(jt) {
+						if inDeepBlock {
+							if jind > deepBlockIndent {
+								j++
+								continue
+							}
+							inDeepBlock = false
+							deepBlockIndent = -1
+						}
+						if jind <= level2Indent || strings.HasPrefix(jt, "- ") || jt == "-" || isImportantYAMLLine(jt) {
 							break
+						}
+						if _, jv, _, jOK := parseYAMLKeyValueLine(jt); jOK && isYAMLBlockScalarHeader(jv) {
+							inDeepBlock = true
+							deepBlockIndent = jind
 						}
 						j++
 					}
@@ -4986,6 +5450,8 @@ func skeletonizeYAML(lines []string, origLineNums []int) (string, int, bool) {
 					runLines := runEnd - i
 					if runLines >= 4 {
 						out = append(out, fmt.Sprintf("%s# [... %d lines folded ...]", indentStr, runLines))
+						diags := collectSkeletonDiagLines(lines, origLineNums, i, runEnd, codeSkeletonMaxFuncDiags, &diagBudget, indentStr+"#")
+						out = append(out, diags...)
 						omittedTotal += runLines
 					} else {
 						for p := i; p < runEnd; p++ {
@@ -5011,25 +5477,7 @@ func skeletonizeYAML(lines []string, origLineNums []int) (string, int, bool) {
 				for bEnd > bStart && strings.TrimSpace(lines[bEnd-1]) == "" {
 					bEnd--
 				}
-				bSpan := bEnd - bStart
-				if bSpan > 6 {
-					keptHead := 0
-					for p := bStart; p < bEnd && keptHead < 2; p++ {
-						if strings.TrimSpace(lines[p]) != "" {
-							out = append(out, strings.TrimRight(lines[p], " \t\r"))
-							keptHead++
-						}
-					}
-					foldedLines := bSpan - keptHead
-					out = append(out, fmt.Sprintf("  # [... %d lines folded ...]", foldedLines))
-					diags := collectSkeletonDiagLines(lines, origLineNums, bStart+keptHead, bEnd, codeSkeletonMaxFuncDiags, &diagBudget, "  #")
-					out = append(out, diags...)
-					omittedTotal += foldedLines
-				} else {
-					for p := bStart; p < bEnd; p++ {
-						out = append(out, strings.TrimRight(lines[p], " \t\r"))
-					}
-				}
+				emitYAMLBlockScalar(bStart, bEnd, "  ")
 				i = bEnd
 				continue
 			}
@@ -5115,6 +5563,103 @@ func isRedundantSchemaPropTitle(propKey, title string) bool {
 	return true
 }
 
+var schemaCriticalMarkers = []string{
+	"SECURITY", "MUST NOT", "CRITICAL", "WARNING", "ERROR", "TODO", "FIXME", "DEPRECATED",
+}
+
+func indexASCIIFold(s, upperNeedle string, from int) int {
+	nLen := len(upperNeedle)
+	if nLen == 0 || from < 0 || from+nLen > len(s) {
+		return -1
+	}
+	limit := len(s) - nLen
+	for i := from; i <= limit; i++ {
+		matched := true
+		for k := 0; k < nLen; k++ {
+			c := s[i+k]
+			if c >= 'a' && c <= 'z' {
+				c -= 'a' - 'A'
+			}
+			if c != upperNeedle[k] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return i
+		}
+	}
+	return -1
+}
+
+func truncateSchemaSentencePreservingMarkers(s string, maxRunes int) string {
+	if utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	cutByte := len(s)
+	runes := 0
+	for i := range s {
+		if runes == maxRunes {
+			cutByte = i
+			break
+		}
+		runes++
+	}
+	head := strings.TrimRight(s[:cutByte], " \t")
+	findNextUncoveredMarker := func(afterByte int) int {
+		earliest := -1
+		for _, m := range schemaCriticalMarkers {
+			pos := 0
+			for pos < len(s) {
+				idx := indexASCIIFold(s, m, pos)
+				if idx < 0 {
+					break
+				}
+				if idx+len(m) > afterByte {
+					if earliest < 0 || idx < earliest {
+						earliest = idx
+					}
+					break
+				}
+				pos = idx + len(m)
+			}
+		}
+		return earliest
+	}
+
+	firstMarker := findNextUncoveredMarker(cutByte)
+	if firstMarker < 0 {
+		return head + "..."
+	}
+	var b strings.Builder
+	covered := cutByte
+	if firstMarker <= cutByte {
+		prefix := strings.TrimRight(s[:firstMarker], " \t")
+		if prefix != "" {
+			b.WriteString(prefix)
+			b.WriteByte(' ')
+		}
+	} else {
+		b.WriteString(head)
+		b.WriteString("... ")
+	}
+	for keptSnippets := 0; keptSnippets < 2 && firstMarker >= 0; keptSnippets++ {
+		if keptSnippets > 0 {
+			b.WriteByte(' ')
+		}
+		snip := truncateUTF8Runes(strings.TrimSpace(s[firstMarker:]), maxRunes)
+		b.WriteString(snip)
+		// Advance covered byte offset to the end of the emitted snippet's original prefix.
+		snipPrefix := strings.TrimSuffix(snip, "...")
+		covered = firstMarker + len(snipPrefix)
+		if covered >= len(s) {
+			break
+		}
+		firstMarker = findNextUncoveredMarker(covered)
+	}
+	return b.String()
+}
+
 func compactSchemaDescriptionProse(desc string) (string, bool) {
 	trimmed := strings.TrimSpace(desc)
 	if trimmed == "" {
@@ -5134,10 +5679,10 @@ func compactSchemaDescriptionProse(desc string) (string, bool) {
 	if len(sentences) == 0 {
 		return desc, false
 	}
-	kept := []string{truncateUTF8Runes(sentences[0], 100)}
+	kept := []string{truncateSchemaSentencePreservingMarkers(sentences[0], 100)}
 	for _, s := range sentences[1:] {
 		if hasSchemaCriticalMarker(s) {
-			cand := truncateUTF8Runes(s, 100)
+			cand := truncateSchemaSentencePreservingMarkers(s, 100)
 			if cand != kept[0] {
 				kept = append(kept, cand)
 				if len(kept) >= 2 {
@@ -5156,15 +5701,18 @@ func compactSchemaDescriptionProse(desc string) (string, bool) {
 func splitSchemaProseSentences(s string) []string {
 	var out []string
 	start := 0
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if (c == '.' || c == '!' || c == '?') && (i+1 == len(s) || s[i+1] == ' ') {
-			seg := strings.TrimSpace(s[start : i+1])
+	for i := 0; i < len(s); {
+		r, sz := utf8.DecodeRuneInString(s[i:])
+		isASCIIEnd := (r == '.' || r == '!' || r == '?') && (i+sz == len(s) || s[i+sz] == ' ')
+		isCJKEnd := r == '。' || r == '！' || r == '？'
+		if isASCIIEnd || isCJKEnd {
+			seg := strings.TrimSpace(s[start : i+sz])
 			if seg != "" {
 				out = append(out, seg)
 			}
-			start = i + 1
+			start = i + sz
 		}
+		i += sz
 	}
 	if rem := strings.TrimSpace(s[start:]); rem != "" {
 		out = append(out, rem)
@@ -5173,11 +5721,31 @@ func splitSchemaProseSentences(s string) []string {
 }
 
 func hasSchemaCriticalMarker(s string) bool {
-	up := strings.ToUpper(s)
-	return strings.Contains(up, "SECURITY") || strings.Contains(up, "TODO") ||
-		strings.Contains(up, "FIXME") || strings.Contains(up, "ERROR") ||
-		strings.Contains(up, "CRITICAL") || strings.Contains(up, "MUST NOT") ||
-		strings.Contains(up, "DEPRECATED")
+	for _, m := range schemaCriticalMarkers {
+		if indexASCIIFold(s, m, 0) >= 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func compactSchemaDefinitionMap(m map[string]any, depth int, passPropKey bool) (map[string]any, bool, int) {
+	newM := make(map[string]any, len(m))
+	mutated := false
+	omitted := 0
+	for k, v := range m {
+		pk := ""
+		if passPropKey {
+			pk = k
+		}
+		nv, ch, om := compactJSONSchemaTree(v, pk, depth+1, false)
+		newM[k] = nv
+		if ch {
+			mutated = true
+			omitted += om
+		}
+	}
+	return newM, mutated, omitted
 }
 
 func compactJSONSchemaTree(val any, propKey string, depth int, isOpenAPIInfo bool) (any, bool, int) {
@@ -5241,16 +5809,55 @@ func compactJSONSchemaTree(val any, propKey string, depth int, isOpenAPIInfo boo
 
 			case "properties":
 				if pm, ok := item.(map[string]any); ok {
-					newPM := make(map[string]any, len(pm))
-					for pk, pv := range pm {
-						nv, ch, om := compactJSONSchemaTree(pv, pk, depth+1, false)
-						newPM[pk] = nv
+					newPM, ch, om := compactSchemaDefinitionMap(pm, depth, true)
+					out[k] = newPM
+					if ch {
+						mutated = true
+						omitted += om
+					}
+					continue
+				}
+				out[k] = item
+
+			case "$defs", "definitions", "patternProperties", "dependentSchemas", "headers", "responses", "paths", "content":
+				// Map-of-definitions containers: NEVER delete child keys (e.g. schema named "example" or header named "x-*").
+				if dm, ok := item.(map[string]any); ok {
+					newDM, ch, om := compactSchemaDefinitionMap(dm, depth, false)
+					out[k] = newDM
+					if ch {
+						mutated = true
+						omitted += om
+					}
+					continue
+				}
+				out[k] = item
+
+			case "components":
+				// OpenAPI components object: each section (schemas, headers, parameters, responses, ...) is a map-of-definitions!
+				if cm, ok := item.(map[string]any); ok {
+					newCM := make(map[string]any, len(cm))
+					for ck, cv := range cm {
+						switch ck {
+						case "schemas", "headers", "parameters", "responses", "requestBodies",
+							"securitySchemes", "links", "callbacks", "pathItems", "examples":
+							if secMap, okSec := cv.(map[string]any); okSec {
+								newSec, ch, om := compactSchemaDefinitionMap(secMap, depth+1, false)
+								newCM[ck] = newSec
+								if ch {
+									mutated = true
+									omitted += om
+								}
+								continue
+							}
+						}
+						nv, ch, om := compactJSONSchemaTree(cv, "", depth+1, false)
+						newCM[ck] = nv
 						if ch {
 							mutated = true
 							omitted += om
 						}
 					}
-					out[k] = newPM
+					out[k] = newCM
 					continue
 				}
 				out[k] = item
