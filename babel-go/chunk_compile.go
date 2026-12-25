@@ -727,3 +727,315 @@ func runParallelChunkGenerationWithOptions(ctx context.Context, p Profile, diale
 	}
 	return strings.Join(results, "\n"), nil
 }
+
+type parallelChunkPartialResult struct {
+	Compiled       string
+	AllGenerated   bool
+	AllCacheHit    bool
+	AdoptedChunks  int
+	FallbackChunks int
+	TotalChunks    int
+	Reason         string
+}
+
+func trimChunkSourceForStitch(src string, isLast bool) string {
+	if isLast {
+		return strings.TrimRight(src, "\r\n")
+	}
+	// Preserve blank-line (\n\n) boundaries between blocks when joining with "\n".
+	return strings.TrimSuffix(strings.TrimSuffix(src, "\n"), "\r")
+}
+
+// runParallelChunkGenerationPartial compiles each chunk independently without canceling
+// healthy siblings on single-chunk failure. Passing chunks are adopted while only failing
+// chunks fall back verbatim to their original source text.
+func runParallelChunkGenerationPartial(ctx context.Context, req CompileReq, p Profile, dialect Dialect, chunks []string, hooks chunkStreamHooks) (parallelChunkPartialResult, error) {
+	if len(chunks) < 2 {
+		out, err := generateBabelCandidate(ctx, p, dialect, req.Text)
+		if err == nil && hooks.onOrderedChunk != nil {
+			hooks.onOrderedChunk(out)
+		}
+		return parallelChunkPartialResult{
+			Compiled:     out,
+			AllGenerated: err == nil,
+		}, err
+	}
+
+	type partialChunkOutcome struct {
+		source    string
+		candidate string
+		cacheHit  bool
+		adopted   bool
+		genErr    error
+		note      string
+	}
+	outcomes := make([]partialChunkOutcome, len(chunks))
+	ready := make([]bool, len(chunks))
+	var emitMu sync.Mutex
+	doneCount := 0
+	nextEmit := 0
+	firstStreamed := false
+	var firstDeltaSent atomic.Bool
+	emittedAny := false
+
+	workers := parallelChunkWorkers
+	if workers > len(chunks) {
+		workers = len(chunks)
+	}
+	englishOnly := isEnglishOnlySource(req.Text)
+	checkChunkLocal := req.AutoRepairLiterals || len(req.RequiredKeywords) > 0
+	checkChunkShrink := normalizeCompileStrategy(req.Strategy) == "auto" || req.SkipAuditIfNotShorter
+
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer wg.Done()
+			for {
+				idx := int(next.Add(1) - 1)
+				if idx >= len(chunks) {
+					return
+				}
+				if ctx.Err() != nil {
+					return
+				}
+				src := chunks[idx]
+				outcomes[idx].source = src
+
+				var live *streamHooks
+				if idx == 0 && hooks.onFirstDelta != nil {
+					live = &streamHooks{
+						onDelta: func(d string) {
+							firstDeltaSent.Store(true)
+							hooks.onFirstDelta(d)
+						},
+						onReset: func() {
+							firstDeltaSent.Store(false)
+							if hooks.onFirstReset != nil {
+								hooks.onFirstReset()
+							}
+						},
+					}
+				}
+				cand, cacheHit, genErr := generateChunk(ctx, p, dialect, chunks, idx, englishOnly, true, req.NoCache, live)
+				if genErr != nil {
+					if ctx.Err() != nil {
+						return
+					}
+					outcomes[idx].genErr = genErr
+					outcomes[idx].note = "生成失败: " + genErr.Error()
+				} else {
+					outcomes[idx].candidate = cand
+					outcomes[idx].cacheHit = cacheHit
+				}
+
+				emitMu.Lock()
+				doneCount++
+				if idx == 0 && genErr == nil {
+					firstStreamed = !cacheHit
+					if firstStreamed {
+						emittedAny = true
+					}
+				}
+				if idx == 0 && genErr != nil && firstDeltaSent.Load() {
+					firstDeltaSent.Store(false)
+					if hooks.onFirstReset != nil {
+						hooks.onFirstReset()
+					}
+				}
+				if hooks.onProgress != nil {
+					hooks.onProgress(doneCount, len(chunks))
+				}
+				if hooks.onOrderedChunk != nil {
+					ready[idx] = true
+					for nextEmit < len(chunks) && ready[nextEmit] {
+						if outcomes[nextEmit].genErr == nil && !(nextEmit == 0 && firstStreamed) {
+							seg := outcomes[nextEmit].candidate
+							if emittedAny {
+								seg = "\n" + seg
+							}
+							emittedAny = true
+							hooks.onOrderedChunk(seg)
+						}
+						nextEmit++
+					}
+				}
+				if doneCount == len(chunks) && hooks.onAllGenerated != nil {
+					hooks.onAllGenerated()
+				}
+				emitMu.Unlock()
+
+				if genErr != nil {
+					continue
+				}
+
+				if checkChunkShrink {
+					srcMeasure, sErr := measureTokens(src, p.TokenEncoding)
+					candMeasure, cErr := measureTokens(cand, p.TokenEncoding)
+					if sErr == nil && cErr == nil && candMeasure.Tokens >= srcMeasure.Tokens {
+						outcomes[idx].note = "未缩短"
+						continue
+					}
+				}
+
+				if checkChunkLocal {
+					kw := keywordsPresentIn(req.RequiredKeywords, src)
+					issues := checkDeterministicInvariants(src, cand, kw)
+					if len(issues) > 0 && req.AutoRepairLiterals && ctx.Err() == nil {
+						relGen, acqGen, canGen := chunkCompileSem.Acquire(ctx, proxyCompileQueueTimeout)
+						if canGen {
+							return
+						}
+						if acqGen {
+							repaired, repErr := repairLiteralInvariants(ctx, p, dialect, src, cand, issues)
+							relGen()
+							if ctx.Err() != nil {
+								return
+							}
+							if repErr == nil && strings.TrimSpace(repaired) != "" {
+								srcMeasure, sErr := measureTokens(src, p.TokenEncoding)
+								repMeasure, rErr := measureTokens(repaired, p.TokenEncoding)
+								if sErr == nil && rErr == nil && repMeasure.Tokens < srcMeasure.Tokens &&
+									len(checkDeterministicInvariants(src, repaired, kw)) == 0 &&
+									len(babelStructureIssues(src, repaired)) == 0 {
+									proxyMetrics.literalRepairSuccessTotal.Add(1)
+									cand = repaired
+									outcomes[idx].candidate = repaired
+									issues = nil
+									if !req.NoCache {
+										_, chunkKey := chunkPromptHintAndKey(dialect, p, chunks, idx, englishOnly, true)
+										if chunkKey != "" {
+											now := time.Now()
+											cacheMutex.Lock()
+											setDiskCacheEntryLocked(chunkKey, CacheEntry{
+												Compiled:   repaired,
+												Model:      p.Model,
+												Mode:       dialect.Name,
+												CreatedAt:  now.Format(time.RFC3339),
+												LastAccess: now.Unix(),
+											})
+											evictCacheIfNeededLocked()
+											cacheMutex.Unlock()
+											scheduleDiskCacheSave()
+										}
+									}
+								}
+							}
+						}
+					}
+					if len(issues) > 0 {
+						outcomes[idx].note = "本地字面量不变量未通过: " + issues[0]
+						continue
+					}
+				}
+
+				outcomes[idx].adopted = true
+			}
+		}()
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return parallelChunkPartialResult{}, err
+	}
+
+	allGenerated := true
+	allCacheHit := true
+	allGenFailed := true
+	firstGenFailIdx := -1
+	adopted := 0
+	parts := make([]string, len(outcomes))
+	var fallbackNotes []string
+	for i, o := range outcomes {
+		if o.genErr != nil {
+			allGenerated = false
+			if firstGenFailIdx < 0 {
+				firstGenFailIdx = i
+			}
+		} else {
+			allGenFailed = false
+		}
+		if !o.cacheHit {
+			allCacheHit = false
+		}
+		if o.adopted {
+			adopted++
+			parts[i] = o.candidate
+		} else {
+			parts[i] = trimChunkSourceForStitch(o.source, i == len(outcomes)-1)
+			note := o.note
+			if note == "" {
+				note = "保留原文"
+			}
+			fallbackNotes = append(fallbackNotes, fmt.Sprintf("第%d块 %s", i+1, note))
+		}
+	}
+
+	if allGenFailed && firstGenFailIdx >= 0 {
+		return parallelChunkPartialResult{
+			TotalChunks:    len(outcomes),
+			FallbackChunks: len(outcomes),
+		}, fmt.Errorf("第 %d 块编译失败: %w", firstGenFailIdx+1, outcomes[firstGenFailIdx].genErr)
+	}
+
+	if adopted == 0 {
+		return parallelChunkPartialResult{
+			Compiled:       req.Text,
+			AllGenerated:   allGenerated,
+			AllCacheHit:    allCacheHit,
+			AdoptedChunks:  0,
+			FallbackChunks: len(outcomes),
+			TotalChunks:    len(outcomes),
+			Reason:         fmt.Sprintf("分块编译：全部 %d 块均未采纳，已回退原文（%s）", len(outcomes), strings.Join(fallbackNotes, "；")),
+		}, nil
+	}
+
+	final := strings.Join(parts, "\n")
+	reason := ""
+	if adopted < len(outcomes) {
+		reason = fmt.Sprintf("分块编译：%d 块中 %d 块采用压缩结果，%d 块保留原文（%s）",
+			len(outcomes), adopted, len(outcomes)-adopted, strings.Join(fallbackNotes, "；"))
+	}
+
+	// Verify whole-document literal integrity & net token savings after partial stitching.
+	if adopted < len(outcomes) || checkChunkLocal {
+		if stitchIssues := checkLiteralRetention(req.Text, final, req.RequiredKeywords); len(stitchIssues) > 0 {
+			if origIssues := checkLiteralRetention(req.Text, req.Text, req.RequiredKeywords); len(origIssues) == 0 {
+				return parallelChunkPartialResult{
+					Compiled:       req.Text,
+					AllGenerated:   allGenerated,
+					AllCacheHit:    allCacheHit,
+					AdoptedChunks:  0,
+					FallbackChunks: len(outcomes),
+					TotalChunks:    len(outcomes),
+					Reason:         fmt.Sprintf("分块拼接触发整文不变量校验失败，已安全回退原文（%s）", strings.Join(stitchIssues, "；")),
+				}, nil
+			}
+		}
+	}
+	if adopted < len(outcomes) {
+		origMeasure, oErr := measureTokens(req.Text, p.TokenEncoding)
+		finalMeasure, fErr := measureTokens(final, p.TokenEncoding)
+		if oErr == nil && fErr == nil && origMeasure.Tokens > 0 && finalMeasure.Tokens >= origMeasure.Tokens {
+			return parallelChunkPartialResult{
+				Compiled:       req.Text,
+				AllGenerated:   allGenerated,
+				AllCacheHit:    allCacheHit,
+				AdoptedChunks:  0,
+				FallbackChunks: len(outcomes),
+				TotalChunks:    len(outcomes),
+				Reason:         "分块拼接后未产生净 Token 节省，已回退原文",
+			}, nil
+		}
+	}
+
+	return parallelChunkPartialResult{
+		Compiled:       final,
+		AllGenerated:   allGenerated,
+		AllCacheHit:    allCacheHit,
+		AdoptedChunks:  adopted,
+		FallbackChunks: len(outcomes) - adopted,
+		TotalChunks:    len(outcomes),
+		Reason:         reason,
+	}, nil
+}

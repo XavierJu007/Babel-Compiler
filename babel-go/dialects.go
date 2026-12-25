@@ -32,7 +32,8 @@ const mixedCompilerStyle = `目标：严格保真、零图例自解释前提下�
    - 标点紧贴中文，**` + "`: ; , / | + <= >= ~ ->`" + ` 前后一律不加空格**；用ASCII ` + "`->`" + ` 代` + "`→`" + `，用` + "`/`" + `/` + "`|`" + `代` + "`、`" + `/` + "`·`" + `，普通中文短语去掉` + "`「」`" + `与` + "`{}`" + `。
    - 单位与模态简写：小时` + "`h`" + `、分钟` + "`min`" + `、秒` + "`s`" + `、天` + "`d`" + `、每秒N次` + "`Nreq/s`" + `；不少于/不低于/至少` + "`>=`" + `，不超/至多/未超` + "`<=`" + `，超过/高于` + "`>`" + `，低于` + "`<`" + `，原文“A至B/A到B”写A~B（勿擅改端点为>A且<=B）；原文“超过A且未超过B”保留>A且<=B（勿写成A~B）；原文“必须/需”保留“须”勿省略；禁止/不得/严禁` + "`禁`" + `，必须/需` + "`须`" + `，无需` + "`免`" + `，因为` + "`∵`" + `；范围限制与事实否定保留` + "`不`" + `。
 4. 词语完整可读（零私有码本）：实体/动作/对象用原词或公开通用简称；禁止把词截成非通用片段（如` + "`恢复可售数量`" + `勿写` + "`复可售量`" + `、` + "`不回滚库存`" + `勿写` + "`不滚存`" + `、` + "`失败`" + `勿写` + "`败`" + `、` + "`审批`" + `勿写` + "`批`" + `），宁可多1个Token也要让陌生读者无需猜测；保留每条边界、例外与“等”。
-5. 严格语言锁：纯英文输入必须输出100%极简英文（零汉字）；中文/中英混合输出极简电报中文。`
+5. 严格语言锁：纯英文输入必须输出100%极简英文（零汉字）；中文/中英混合输出极简电报中文。
+6. 编程Agent/规范与工具说明深压（如` + "`CLAUDE.md`" + `/` + "`AGENTS.md`" + `/系统提示词/工具文档）：删客套寒暄、重复角色铺垫、显而易见的过渡句与跨节复述，将分散规则按阶段/主题合并为紧凑` + "`;`" + `行（` + "`触发/阶段->动作;禁...`" + `）；严格原样保留全部反引号标识符、文件路径、CLI标志（` + "`--flag`" + `）、环境变量（` + "`UPPER_SNAKE`" + `）、业务数值与单位、URL、HTTP码及否定禁止约束（` + "`严禁`" + `/` + "`禁止`" + `/` + "`不得`" + `/` + "`NEVER`" + `/` + "`MUST NOT`" + `），绝不把禁止弱化为建议。`
 
 const mixedCompilerExamples = `示例（只学紧凑密度与同行;合并，严禁抄入示例事实）：
 例1（多章制度，4行紧凑树）：
@@ -96,13 +97,14 @@ Rules:
 1. Language lock: 100% terse English (ZERO Chinese/other scripts).
 2. Aggressive BPE token reduction (always output strictly fewer tokens than "original"):
    - Strip articles (a/an/the), redundant copulas (is/are/always when implied), filler wrappers ("Policy:", "Rule:", "Respond/Return only in JSON"->"JSON only"), and repeated subjects; collapse wordy quantifiers ("Maximum X is 5"->"max 5 X", "Default a is 30 and b is 10"->"default a=30, b=10", "Supported X values: A, B"->"X: A/B").
-   - Use imperative base verbs for obligations (keep "must"/"may"/"should"/"must not" whenever modal strength differs), compact lists (A/B, A|B), "->" for triggers/actions/order, <=/>=/</>/= for bounds, h/min/s/d/req/s for units. Omit blank lines, unreferenced numbering, and trailing periods on terse clauses.
+   - For coding-agent system prompts, CLAUDE.md/AGENTS.md, and verbose tool instructions: strip persona preambles, politeness/motivational filler, redundant restatements across headings, and obvious transitions ("When you are asked to...", "Make sure you always...", "Before doing anything else..."); deduplicate repeated rules and fold verbose multi-bullet instructions into dense ";"-joined imperative clauses ("stage/trigger->action; NEVER ...").
+   - Use imperative base verbs for obligations (keep "must"/"may"/"should"/"NEVER"/"MUST NOT" whenever modal strength differs — never weaken prohibitions to "avoid"/"should not"), compact lists (A/B, A|B), "->" for triggers/actions/order, <=/>=/</>/= for bounds, h/min/s/d/req/s for units. Omit blank lines, unreferenced numbering, and trailing periods on terse clauses.
    - Prefer short whole words over slash/consonant abbreviations (write "without/with/commands/functions", not "w/o", "w/", "cmds", "fns" — slash abbreviations cost more BPE tokens).
 3. Structure by input density:
    - Single-paragraph or <=150-token inputs (e.g. concise specs/JSON contracts): output ONE ultra-compact line or ";"-joined block (no invented headings or decorative "- " bullets).
    - Multi-section specs: use short hoisted headers + ";"-grouped lines or minimal "- " items; no UTF-8 box-drawing glyphs or redundant "{}" braces. Never copy verbose chapter titles verbatim.
-4. Semantic fidelity: preserve actor, action, target, "only if" vs "if", causes ("because"), order vs parallelism, open sets ("etc.", "e.g."), exceptions, obligations/permissions/prohibitions, epistemic uncertainty, and all bounds attached to their exact fields. Keep field/attribute/enum names exact (e.g. "status=queued", never bare "queued").
-5. Verbatim technical literals: keep leading YAML frontmatter (---...---), multiline fenced code blocks (` + "```...```" + ` on their own lines, never inline after ":" or collapsed to single backticks), existing backtick spans verbatim (with spaces and inner words like ` + "`caller_id == order.owner_id`" + ` and ` + "`timeout <= 3s`" + `), PascalCase/camelCase tech names (e.g. TypeScript, PostgreSQL — never abbreviate to TS/PG), quoted literals, IDs, JSON shapes/keys, URLs, paths, HTTP methods/codes, regex, casing, and typos exact. NEVER invent new backticks or quotes around bare words/paths/fields (e.g. keep POST /api/v1/users and retry_delay bare if bare in original).
+4. Semantic fidelity: preserve actor, action, target, "only if" vs "if", causes ("because"), order vs parallelism, open sets ("etc.", "e.g."), exceptions, obligations/permissions/prohibitions (strictly preserve NEVER/MUST NOT/DO NOT), epistemic uncertainty, and all bounds attached to their exact fields. Keep field/attribute/enum names exact (e.g. "status=queued", never bare "queued").
+5. Verbatim technical literals: keep leading YAML frontmatter (---...---), multiline fenced code blocks (` + "```...```" + ` on their own lines, never inline after ":" or collapsed to single backticks), existing backtick spans verbatim (with spaces and inner words like ` + "`caller_id == order.owner_id`" + ` and ` + "`timeout <= 3s`" + `), PascalCase/camelCase tech names (e.g. TypeScript, PostgreSQL — never abbreviate to TS/PG), CLI flags (` + "`--flag`" + `), env vars (UPPER_SNAKE), quoted literals, IDs, JSON shapes/keys, URLs, file paths, HTTP methods/codes, numbers/units, regex, casing, and typos exact. NEVER invent new backticks or quotes around bare words/paths/fields (e.g. keep POST /api/v1/users and retry_delay bare if bare in original).
 6. Output ONLY the compiled text: no outer fences, no intro, no legend, no commentary.
 
 Examples (density & syntax only, never copy facts):
@@ -110,7 +112,10 @@ Original: Distributed Lock Policy: Storage writes require a monotonically increa
 Compressed: Storage writes require monotonic fencing_token; default lease_ttl_sec=30, heartbeat_sec=10; fencing_token < current_epoch_token -> immediate reject(action="REJECT", http_status=412); JSON only matching keys
 
 Original: For /v2/orders, require X-Request-Id (else HTTP 400). Allow cancel only if caller has orders:write AND (` + "`caller_id == order.owner_id`" + ` OR admin); else HTTP 403 without leaking existence. Reject reason "" with HTTP 422; null means omitted.
-Compressed: /v2/orders: require X-Request-Id (missing->HTTP 400); cancel only if orders:write & (` + "`caller_id == order.owner_id`" + ` | admin) else HTTP 403 (no existence leak); reason ""->HTTP 422, null=omitted`
+Compressed: /v2/orders: require X-Request-Id (missing->HTTP 400); cancel only if orders:write & (` + "`caller_id == order.owner_id`" + ` | admin) else HTTP 403 (no existence leak); reason ""->HTTP 422, null=omitted
+
+Original: You are a helpful coding assistant working inside this repository. Before modifying any file in src/router.ts, make sure that you always inspect existing callers with ` + "`read_file`" + ` and check the test suite. You MUST NOT run ` + "`git push --force`" + ` or print ` + "`OPENAI_API_KEY`" + `, and NEVER bypass checks with --no-verify. Always run ` + "`go test -race ./...`" + ` with a timeout of 60s and report exact output.
+Compressed: Coding agent: before editing src/router.ts -> inspect callers via ` + "`read_file`" + ` & tests; MUST NOT run ` + "`git push --force`" + ` or print ` + "`OPENAI_API_KEY`" + `; NEVER use --no-verify; run ` + "`go test -race ./...`" + ` (timeout 60s), report exact output`
 
 func isEnglishOnlySource(text string) bool {
 	hasASCIIAlpha := false

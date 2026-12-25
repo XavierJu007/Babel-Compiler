@@ -432,6 +432,37 @@ func runChunkedCompileValidated(ctx context.Context, req CompileReq, p, auditor,
 	return outcomes, nil
 }
 
+func countMarkdownFenceLines(text string) int {
+	count := 0
+	pos := 0
+	for pos <= len(text) {
+		nl := strings.IndexByte(text[pos:], '\n')
+		end := len(text)
+		if nl >= 0 {
+			end = pos + nl
+		}
+		line := strings.TrimSpace(strings.TrimRight(text[pos:end], "\r"))
+		if strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {
+			count++
+		}
+		if nl < 0 {
+			break
+		}
+		pos = end + 1
+	}
+	return count
+}
+
+// checkLiteralRetention performs a lightweight whole-document literal and deterministic
+// invariant check on stitched multi-chunk output to ensure stitching never breaks an invariant.
+func checkLiteralRetention(orig, stitched string, requiredKeywords []string) []string {
+	issues := checkDeterministicInvariants(orig, stitched, requiredKeywords)
+	if countMarkdownFenceLines(orig)%2 == 0 && countMarkdownFenceLines(stitched)%2 != 0 {
+		issues = append(issues, "分块拼接结果存在未闭合代码围栏")
+	}
+	return issues
+}
+
 func compileChunkedValidated(ctx context.Context, req CompileReq, p, auditor, reader Profile, dialect Dialect, cacheKey string, chunks []string, hooks chunkStreamHooks, startedAt time.Time) (CompileResp, error) {
 	releaseProxy := func() {}
 	if req.proxyPath {
@@ -464,9 +495,13 @@ func compileChunkedValidated(ctx context.Context, req CompileReq, p, auditor, re
 		}, err
 	}
 
+	totalChunks := len(outcomes)
 	allGenerated := true
 	allCacheHit := true
-	candidates := make([]string, len(outcomes))
+	adopted := 0
+	candidates := make([]string, totalChunks)
+	parts := make([]string, totalChunks)
+	var fallbackNotes []string
 	for i, o := range outcomes {
 		if o.GenErr != nil {
 			allGenerated = false
@@ -476,13 +511,23 @@ func compileChunkedValidated(ctx context.Context, req CompileReq, p, auditor, re
 		if !o.CacheHit {
 			allCacheHit = false
 		}
+		if o.Adopted {
+			adopted++
+			parts[i] = o.Candidate
+		} else {
+			parts[i] = trimChunkSourceForStitch(o.Source, i == totalChunks-1)
+			fallbackNotes = append(fallbackNotes, fmt.Sprintf("第%d块 %s", i+1, o.Note))
+		}
 	}
 	rawJoined := ""
 	if allGenerated {
 		rawJoined = strings.Join(candidates, "\n")
 	}
 
-	if allGenerated && len(babelStructureIssues(req.Text, rawJoined)) > 0 {
+	// Only run whole-document structure rewrite when EVERY chunk was generated and adopted;
+	// partial adoption stitches adopted chunks with verbatim fallback chunks (which naturally
+	// retain source headings) and must never discard passing chunks to chase a whole-doc rewrite.
+	if allGenerated && adopted == totalChunks && len(babelStructureIssues(req.Text, rawJoined)) > 0 {
 		rewritten := ""
 		cacheHit := false
 		if !req.NoCache {
@@ -510,7 +555,14 @@ func compileChunkedValidated(ctx context.Context, req CompileReq, p, auditor, re
 			var genErr error
 			rewritten, genErr = enforceBabelStructureContract(ctx, p, dialect, req.Text, rawJoined, "")
 			if genErr != nil {
-				out := CompileResp{Compiled: rewritten, Dialect: dialect.Name, Strategy: "llm_parallel"}
+				out := CompileResp{
+					Compiled:       rewritten,
+					Dialect:        dialect.Name,
+					Strategy:       "llm_parallel",
+					AdoptedChunks:  0,
+					FallbackChunks: totalChunks,
+					TotalChunks:    totalChunks,
+				}
 				out.Validation = newValidation("error", "none", genErr.Error())
 				var validationErr *ValidationError
 				if errors.As(genErr, &validationErr) {
@@ -538,32 +590,17 @@ func compileChunkedValidated(ctx context.Context, req CompileReq, p, auditor, re
 		}
 		releaseProxy()
 		return validateAndFinalizeCompileResponse(ctx, req, p, auditor, reader, CompileResp{
-			Compiled: rewritten,
-			Dialect:  dialect.Name,
-			Strategy: "llm_parallel",
-			CacheHit: cacheHit,
+			Compiled:       rewritten,
+			Dialect:        dialect.Name,
+			Strategy:       "llm_parallel",
+			CacheHit:       cacheHit,
+			AdoptedChunks:  totalChunks,
+			FallbackChunks: 0,
+			TotalChunks:    totalChunks,
 		}, startedAt)
 	}
 
 	method := validationMethodForMode(p.ValidationMode)
-
-	adopted := 0
-	parts := make([]string, len(outcomes))
-	var fallbackNotes []string
-	for i, o := range outcomes {
-		if o.Adopted {
-			adopted++
-			parts[i] = o.Candidate
-		} else {
-			if i < len(outcomes)-1 {
-				// Preserve blank-line (\n\n) boundaries between blocks when joining with "\n".
-				parts[i] = strings.TrimSuffix(strings.TrimSuffix(o.Source, "\n"), "\r")
-			} else {
-				parts[i] = strings.TrimRight(o.Source, "\r\n")
-			}
-			fallbackNotes = append(fallbackNotes, fmt.Sprintf("第%d块 %s", i+1, o.Note))
-		}
-	}
 	final := strings.Join(parts, "\n")
 
 	if adopted == 0 {
@@ -605,18 +642,24 @@ func compileChunkedValidated(ctx context.Context, req CompileReq, p, auditor, re
 
 		if allGenFailed && firstGenFailIdx >= 0 {
 			return CompileResp{
-				Dialect:   dialect.Name,
-				Strategy:  "llm_parallel",
-				ElapsedMs: time.Since(startedAt).Milliseconds(),
+				Dialect:        dialect.Name,
+				Strategy:       "llm_parallel",
+				ElapsedMs:      time.Since(startedAt).Milliseconds(),
+				AdoptedChunks:  0,
+				FallbackChunks: totalChunks,
+				TotalChunks:    totalChunks,
 			}, fmt.Errorf("第 %d 块编译失败: %w", firstGenFailIdx+1, outcomes[firstGenFailIdx].GenErr)
 		}
 
 		if !hasFailed && !hasError {
 			out := CompileResp{
-				Compiled: rawJoined,
-				Dialect:  dialect.Name,
-				Strategy: "llm_parallel",
-				CacheHit: allCacheHit,
+				Compiled:       rawJoined,
+				Dialect:        dialect.Name,
+				Strategy:       "llm_parallel",
+				CacheHit:       allCacheHit,
+				AdoptedChunks:  0,
+				FallbackChunks: totalChunks,
+				TotalChunks:    totalChunks,
 			}
 			if err := fillCompileStats(&out, req.Text, p.TokenEncoding); err != nil {
 				out.ElapsedMs = time.Since(startedAt).Milliseconds()
@@ -632,10 +675,13 @@ func compileChunkedValidated(ctx context.Context, req CompileReq, p, auditor, re
 			status = "failed"
 		}
 		out := CompileResp{
-			Compiled: rawJoined,
-			Dialect:  dialect.Name,
-			Strategy: "llm_parallel",
-			CacheHit: allCacheHit && allGenerated,
+			Compiled:       rawJoined,
+			Dialect:        dialect.Name,
+			Strategy:       "llm_parallel",
+			CacheHit:       allCacheHit && allGenerated,
+			AdoptedChunks:  0,
+			FallbackChunks: totalChunks,
+			TotalChunks:    totalChunks,
 		}
 		_ = fillCompileStats(&out, req.Text, p.TokenEncoding)
 		out.Validation = newValidation(status, method, issues...)
@@ -651,29 +697,42 @@ func compileChunkedValidated(ctx context.Context, req CompileReq, p, auditor, re
 	}
 
 	out := CompileResp{
-		Compiled: final,
-		Dialect:  dialect.Name,
-		Strategy: "llm_parallel",
-		CacheHit: allCacheHit,
+		Compiled:       final,
+		Dialect:        dialect.Name,
+		Strategy:       "llm_parallel",
+		CacheHit:       allCacheHit,
+		AdoptedChunks:  adopted,
+		FallbackChunks: totalChunks - adopted,
+		TotalChunks:    totalChunks,
 	}
-	var kwIssues []string
-	if len(req.RequiredKeywords) > 0 {
-		finalLower := strings.ToLower(final)
-		for _, keyword := range req.RequiredKeywords {
-			kw := strings.TrimSpace(keyword)
-			if kw != "" && !strings.Contains(finalLower, strings.ToLower(kw)) {
-				kwIssues = append(kwIssues, fmt.Sprintf("缺失协议保留词: %s", kw))
+
+	// Lightweight whole-document literal integrity verification on the stitched output.
+	if stitchIssues := checkLiteralRetention(req.Text, final, req.RequiredKeywords); len(stitchIssues) > 0 {
+		// If the original text itself lacks a caller-required keyword, preserve strict failure semantics.
+		if origIssues := checkLiteralRetention(req.Text, req.Text, req.RequiredKeywords); len(origIssues) > 0 {
+			out.Validation = newValidation("failed", "local_checks", origIssues...)
+			_ = fillCompileStats(&out, req.Text, p.TokenEncoding)
+			out.Audit = validationSummary(out.Validation)
+			out.ElapsedMs = time.Since(startedAt).Milliseconds()
+			if req.StrictGate {
+				return out, &ValidationError{Validation: out.Validation}
 			}
+			return out, nil
 		}
-	}
-	if len(kwIssues) > 0 {
-		out.Validation = newValidation("failed", "local_checks", kwIssues...)
-		_ = fillCompileStats(&out, req.Text, p.TokenEncoding)
+		// Stitching itself broke an invariant: safely fall back to verbatim original.
+		out.Compiled = req.Text
+		out.Strategy = "passthrough"
+		out.AdoptedChunks = 0
+		out.FallbackChunks = totalChunks
+		out.TotalChunks = totalChunks
+		out.Reason = fmt.Sprintf("分块拼接触发整文不变量校验失败，已安全回退原文（%s）", strings.Join(stitchIssues, "；"))
+		out.Validation = newValidation("passed", "local_checks")
+		if err := fillCompileStats(&out, req.Text, p.TokenEncoding); err != nil {
+			out.ElapsedMs = time.Since(startedAt).Milliseconds()
+			return out, err
+		}
 		out.Audit = validationSummary(out.Validation)
 		out.ElapsedMs = time.Since(startedAt).Milliseconds()
-		if req.StrictGate {
-			return out, &ValidationError{Validation: out.Validation}
-		}
 		return out, nil
 	}
 
@@ -681,7 +740,7 @@ func compileChunkedValidated(ctx context.Context, req CompileReq, p, auditor, re
 	if p.ValidationMode == "blind" {
 		out.Validation.PolicyVersion = blindValidationPolicyVersion
 	}
-	if allGenerated && adopted == len(outcomes) && !req.NoCache && strings.TrimSpace(rawJoined) != "" &&
+	if allGenerated && adopted == totalChunks && !req.NoCache && strings.TrimSpace(rawJoined) != "" &&
 		len(babelStructureIssues(req.Text, rawJoined)) == 0 {
 		now := time.Now()
 		cacheMutex.Lock()
@@ -696,21 +755,30 @@ func compileChunkedValidated(ctx context.Context, req CompileReq, p, auditor, re
 		cacheMutex.Unlock()
 		scheduleDiskCacheSave()
 	}
-	if req.proxyPath && proxyValidationCacheTTL > 0 && adopted == len(outcomes) {
+	if req.proxyPath && proxyValidationCacheTTL > 0 && adopted == totalChunks {
 		validationCache.Put(makeValidationCacheKey(req, p.ValidationMode, auditor, reader, rawJoined), cloneValidationResult(out.Validation), proxyValidationCacheTTL)
 		scheduleValidationCacheSave()
 	}
-	if adopted < len(outcomes) {
+	if adopted < totalChunks {
 		out.Reason = fmt.Sprintf("分块校验：%d 块中 %d 块通过并采用压缩结果，%d 块保留原文（%s）",
-			len(outcomes), adopted, len(outcomes)-adopted, strings.Join(fallbackNotes, "；"))
+			totalChunks, adopted, totalChunks-adopted, strings.Join(fallbackNotes, "；"))
 	}
 	if err := fillCompileStats(&out, req.Text, p.TokenEncoding); err != nil {
 		out.ElapsedMs = time.Since(startedAt).Milliseconds()
 		return out, err
 	}
-	if normalizeCompileStrategy(req.Strategy) == "auto" &&
-		out.Stats.OriginalTokens > 0 && out.Stats.CompiledTokens >= out.Stats.OriginalTokens {
-		out = autoFallbackCompileResp(req, p, out)
+	if out.Stats.OriginalTokens > 0 && out.Stats.CompiledTokens >= out.Stats.OriginalTokens {
+		if normalizeCompileStrategy(req.Strategy) == "auto" {
+			out = autoFallbackCompileResp(req, p, out)
+		} else {
+			out.Compiled = req.Text
+			out.Strategy = "passthrough"
+			out.Reason = "分块拼接后未产生净 Token 节省，已回退原文"
+			_ = fillCompileStats(&out, req.Text, p.TokenEncoding)
+		}
+		out.AdoptedChunks = 0
+		out.FallbackChunks = totalChunks
+		out.TotalChunks = totalChunks
 	}
 	out.Audit = validationSummary(out.Validation)
 	out.ElapsedMs = time.Since(startedAt).Milliseconds()

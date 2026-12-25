@@ -1705,6 +1705,7 @@ func newServerMux() *http.ServeMux {
 	})
 
 	mux.HandleFunc("/api/compile/stream", compileStreamHandler)
+	mux.HandleFunc("/api/compile/ab-eval", handleCompileABEval)
 	mux.HandleFunc("/api/shutdown", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method != http.MethodPost {
