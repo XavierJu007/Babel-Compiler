@@ -13,8 +13,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/bits"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,6 +26,7 @@ import (
 	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/XavierJu007/Babel-Compiler/internal/pipeline"
 	"github.com/XavierJu007/Babel-Compiler/internal/protocol"
@@ -48,6 +51,12 @@ var (
 	proxyJSONMarshalBufPool = sync.Pool{
 		New: func() any {
 			return bytes.NewBuffer(make([]byte, 0, 4096))
+		},
+	}
+	proxyJSONKeyStackPool = sync.Pool{
+		New: func() any {
+			s := make([]string, 0, 64)
+			return &s
 		},
 	}
 )
@@ -524,50 +533,86 @@ const (
 	swarJSONCtrl      = 0x2020202020202020
 )
 
+func appendSanitizedUTF8(dst, src []byte) []byte {
+	segStart := 0
+	for i := 0; i < len(src); {
+		if src[i] < utf8.RuneSelf {
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRune(src[i:])
+		if r == utf8.RuneError && size == 1 {
+			if i > segStart {
+				dst = append(dst, src[segStart:i]...)
+			}
+			dst = append(dst, 0xef, 0xbf, 0xbd)
+			i++
+			segStart = i
+			continue
+		}
+		i += size
+	}
+	if segStart < len(src) {
+		dst = append(dst, src[segStart:]...)
+	}
+	return dst
+}
+
 func (p *proxyJSONParser) parseStringAny() (any, error) {
 	p.pos++ // skip opening '"'
 	start := p.pos
 	i := start
 	raw := p.raw
 	n := len(raw)
+	hasHigh := false
 	for i < n {
+		var hiAcc uint64
 		for i+8 <= n {
 			w := binary.LittleEndian.Uint64(raw[i:])
 			q := w ^ swarJSONQuote
 			bs := w ^ swarJSONBackslash
-			// Triggers on any byte < 0x20, >= 0x80, '"', or '\\'.
-			mask := (w | (w - swarJSONCtrl) | ((q - swarJSONLo) &^ q) | ((bs - swarJSONLo) &^ bs)) & swarJSONHi
+			// Triggers on any byte < 0x20, '"', or '\\'; skips multibyte UTF-8 at 8 bytes/iter.
+			mask := (((w - swarJSONCtrl) &^ w) | ((q - swarJSONLo) &^ q) | ((bs - swarJSONLo) &^ bs)) & swarJSONHi
 			if mask != 0 {
-				i += bits.TrailingZeros64(mask) >> 3
+				off := bits.TrailingZeros64(mask) >> 3
+				if off > 0 {
+					hiAcc |= w & ((uint64(1) << (off * 8)) - 1)
+				}
+				i += off
 				break
 			}
+			hiAcc |= w
 			i += 8
+		}
+		if hiAcc&swarJSONHi != 0 {
+			hasHigh = true
 		}
 		if i >= n {
 			break
 		}
 		b := raw[i]
 		if b == '"' {
-			p.pos = i + 1
 			seg := raw[start:i]
+			if hasHigh && !utf8.Valid(seg) {
+				return p.parseStringSlow(start, start)
+			}
+			p.pos = i + 1
 			if v, ok := internCommonJSONStringAny(seg); ok {
 				return v, nil
 			}
 			return string(seg), nil
 		}
 		if b == '\\' {
+			if hasHigh && !utf8.Valid(raw[start:i]) {
+				return p.parseStringSlow(start, start)
+			}
 			return p.parseStringSlow(start, i)
 		}
 		if b < 0x20 {
 			return nil, fmt.Errorf("invalid unescaped control byte 0x%02x in JSON string", b)
 		}
 		if b >= 0x80 {
-			r, size := utf8.DecodeRune(raw[i:])
-			if r == utf8.RuneError && size == 1 {
-				return p.parseStringSlow(start, i)
-			}
-			i += size
-			continue
+			hasHigh = true
 		}
 		i++
 	}
@@ -580,44 +625,55 @@ func (p *proxyJSONParser) parseString() (string, error) {
 	i := start
 	raw := p.raw
 	n := len(raw)
+	hasHigh := false
 	for i < n {
+		var hiAcc uint64
 		for i+8 <= n {
 			w := binary.LittleEndian.Uint64(raw[i:])
 			q := w ^ swarJSONQuote
 			bs := w ^ swarJSONBackslash
-			// Triggers on any byte < 0x20, >= 0x80, '"', or '\\'.
-			mask := (w | (w - swarJSONCtrl) | ((q - swarJSONLo) &^ q) | ((bs - swarJSONLo) &^ bs)) & swarJSONHi
+			// Triggers on any byte < 0x20, '"', or '\\'; skips multibyte UTF-8 at 8 bytes/iter.
+			mask := (((w - swarJSONCtrl) &^ w) | ((q - swarJSONLo) &^ q) | ((bs - swarJSONLo) &^ bs)) & swarJSONHi
 			if mask != 0 {
-				i += bits.TrailingZeros64(mask) >> 3
+				off := bits.TrailingZeros64(mask) >> 3
+				if off > 0 {
+					hiAcc |= w & ((uint64(1) << (off * 8)) - 1)
+				}
+				i += off
 				break
 			}
+			hiAcc |= w
 			i += 8
+		}
+		if hiAcc&swarJSONHi != 0 {
+			hasHigh = true
 		}
 		if i >= n {
 			break
 		}
 		b := raw[i]
 		if b == '"' {
-			p.pos = i + 1
 			seg := raw[start:i]
+			if hasHigh && !utf8.Valid(seg) {
+				return p.parseStringSlow(start, start)
+			}
+			p.pos = i + 1
 			if s, ok := internCommonJSONString(seg); ok {
 				return s, nil
 			}
 			return string(seg), nil
 		}
 		if b == '\\' {
+			if hasHigh && !utf8.Valid(raw[start:i]) {
+				return p.parseStringSlow(start, start)
+			}
 			return p.parseStringSlow(start, i)
 		}
 		if b < 0x20 {
 			return "", fmt.Errorf("invalid unescaped control byte 0x%02x in JSON string", b)
 		}
 		if b >= 0x80 {
-			r, size := utf8.DecodeRune(raw[i:])
-			if r == utf8.RuneError && size == 1 {
-				return p.parseStringSlow(start, i)
-			}
-			i += size
-			continue
+			hasHigh = true
 		}
 		i++
 	}
@@ -656,21 +712,30 @@ func (p *proxyJSONParser) parseStringSlow(start, i int) (string, error) {
 	preGrown := false
 	for i < n {
 		segStart := i
+		var hiAcc uint64
 		for i+8 <= n {
 			w := binary.LittleEndian.Uint64(raw[i:])
 			q := w ^ swarJSONQuote
 			bs := w ^ swarJSONBackslash
-			mask := (w | (w - swarJSONCtrl) | ((q - swarJSONLo) &^ q) | ((bs - swarJSONLo) &^ bs)) & swarJSONHi
+			mask := (((w - swarJSONCtrl) &^ w) | ((q - swarJSONLo) &^ q) | ((bs - swarJSONLo) &^ bs)) & swarJSONHi
 			if mask != 0 {
-				i += bits.TrailingZeros64(mask) >> 3
+				off := bits.TrailingZeros64(mask) >> 3
+				if off > 0 {
+					hiAcc |= w & ((uint64(1) << (off * 8)) - 1)
+				}
+				i += off
 				break
 			}
+			hiAcc |= w
 			i += 8
 		}
 		for i < n {
 			b := raw[i]
-			if b == '"' || b == '\\' || b < 0x20 || b >= 0x80 {
+			if b == '"' || b == '\\' || b < 0x20 {
 				break
+			}
+			if b >= 0x80 {
+				hiAcc |= swarJSONHi
 			}
 			i++
 		}
@@ -688,7 +753,12 @@ func (p *proxyJSONParser) parseStringSlow(start, i int) (string, error) {
 					buf = grown
 				}
 			}
-			buf = append(buf, raw[segStart:i]...)
+			seg := raw[segStart:i]
+			if hiAcc&swarJSONHi == 0 || utf8.Valid(seg) {
+				buf = append(buf, seg...)
+			} else {
+				buf = appendSanitizedUTF8(buf, seg)
+			}
 		}
 		if i >= n {
 			break
@@ -702,69 +772,58 @@ func (p *proxyJSONParser) parseStringSlow(start, i int) (string, error) {
 		if b < 0x20 {
 			return "", fmt.Errorf("invalid unescaped control byte 0x%02x in JSON string", b)
 		}
-		if b == '\\' {
-			i++
-			if i >= n {
-				return "", fmt.Errorf("unterminated escape in JSON string")
-			}
-			switch raw[i] {
-			case '"', '\\', '/':
-				buf = append(buf, raw[i])
-				i++
-			case 'b':
-				buf = append(buf, '\b')
-				i++
-			case 'f':
-				buf = append(buf, '\f')
-				i++
-			case 'n':
-				buf = append(buf, '\n')
-				i++
-			case 'r':
-				buf = append(buf, '\r')
-				i++
-			case 't':
-				buf = append(buf, '\t')
-				i++
-			case 'u':
-				i++
-				if i+4 > n {
-					return "", fmt.Errorf("short \\u escape in JSON string")
-				}
-				u1, ok := parseHex4(raw[i : i+4])
-				if !ok {
-					return "", fmt.Errorf("invalid \\u escape in JSON string")
-				}
-				i += 4
-				if utf16.IsSurrogate(u1) {
-					if u1 <= 0xDBFF && i+6 <= n && raw[i] == '\\' && raw[i+1] == 'u' {
-						u2, ok2 := parseHex4(raw[i+2 : i+6])
-						if !ok2 {
-							return "", fmt.Errorf("invalid \\u escape in JSON string")
-						}
-						if u2 >= 0xDC00 && u2 <= 0xDFFF {
-							buf = utf8.AppendRune(buf, utf16.DecodeRune(u1, u2))
-							i += 6
-							continue
-						}
-					}
-					buf = utf8.AppendRune(buf, utf8.RuneError)
-				} else {
-					buf = utf8.AppendRune(buf, u1)
-				}
-			default:
-				return "", fmt.Errorf("invalid escape \\%c in JSON string", raw[i])
-			}
-			continue
+		// b == '\\'
+		i++
+		if i >= n {
+			return "", fmt.Errorf("unterminated escape in JSON string")
 		}
-		// b >= 0x80
-		r, size := utf8.DecodeRune(raw[i:])
-		if r == utf8.RuneError && size == 1 {
-			buf = append(buf, 0xef, 0xbf, 0xbd)
+		switch raw[i] {
+		case '"', '\\', '/':
+			buf = append(buf, raw[i])
 			i++
-		} else {
-			buf = append(buf, raw[i:i+size]...)
-			i += size
+		case 'b':
+			buf = append(buf, '\b')
+			i++
+		case 'f':
+			buf = append(buf, '\f')
+			i++
+		case 'n':
+			buf = append(buf, '\n')
+			i++
+		case 'r':
+			buf = append(buf, '\r')
+			i++
+		case 't':
+			buf = append(buf, '\t')
+			i++
+		case 'u':
+			i++
+			if i+4 > n {
+				return "", fmt.Errorf("short \\u escape in JSON string")
+			}
+			u1, ok := parseHex4(raw[i : i+4])
+			if !ok {
+				return "", fmt.Errorf("invalid \\u escape in JSON string")
+			}
+			i += 4
+			if utf16.IsSurrogate(u1) {
+				if u1 <= 0xDBFF && i+6 <= n && raw[i] == '\\' && raw[i+1] == 'u' {
+					u2, ok2 := parseHex4(raw[i+2 : i+6])
+					if !ok2 {
+						return "", fmt.Errorf("invalid \\u escape in JSON string")
+					}
+					if u2 >= 0xDC00 && u2 <= 0xDFFF {
+						buf = utf8.AppendRune(buf, utf16.DecodeRune(u1, u2))
+						i += 6
+						continue
+					}
+				}
+				buf = utf8.AppendRune(buf, utf8.RuneError)
+			} else {
+				buf = utf8.AppendRune(buf, u1)
+			}
+		default:
+			return "", fmt.Errorf("invalid escape \\%c in JSON string", raw[i])
 		}
 	}
 	return "", fmt.Errorf("unterminated JSON string")
@@ -872,7 +931,7 @@ func (p *proxyJSONParser) parseObject() (map[string]any, error) {
 				p.skipWS()
 				if p.pos < len(p.raw) && (p.raw[p.pos] == '{' || p.raw[p.pos] == '[') {
 					valStart := p.pos
-					if valEnd, ok := skipJSONValue(p.raw, valStart); ok {
+					if valEnd, ok := skipJSONValueValidUTF8(p.raw, valStart); ok {
 						p.pos = valEnd
 						m[key] = json.RawMessage(p.raw[valStart:valEnd])
 						goto afterObjField
@@ -882,7 +941,7 @@ func (p *proxyJSONParser) parseObject() (map[string]any, error) {
 				p.skipWS()
 				if p.pos < len(p.raw) && p.raw[p.pos] == '{' {
 					valStart := p.pos
-					if valEnd, ok := skipJSONValue(p.raw, valStart); ok {
+					if valEnd, ok := skipJSONValueValidUTF8(p.raw, valStart); ok {
 						p.pos = valEnd
 						m[key] = json.RawMessage(p.raw[valStart:valEnd])
 						goto afterObjField
@@ -893,7 +952,7 @@ func (p *proxyJSONParser) parseObject() (map[string]any, error) {
 					p.skipWS()
 					if p.pos < len(p.raw) && p.raw[p.pos] == '{' {
 						valStart := p.pos
-						if valEnd, ok := skipJSONValue(p.raw, valStart); ok {
+						if valEnd, ok := skipJSONValueValidUTF8(p.raw, valStart); ok {
 							p.pos = valEnd
 							m[key] = json.RawMessage(p.raw[valStart:valEnd])
 							goto afterObjField
@@ -905,7 +964,7 @@ func (p *proxyJSONParser) parseObject() (map[string]any, error) {
 					p.skipWS()
 					if p.pos < len(p.raw) && p.raw[p.pos] == '"' {
 						valStart := p.pos
-						if valEnd, ok := scanJSONStringEnd(p.raw, valStart); ok {
+						if valEnd, ok := scanJSONStringEndValidUTF8(p.raw, valStart); ok {
 							p.pos = valEnd
 							m[key] = json.RawMessage(p.raw[valStart:valEnd])
 							goto afterObjField
@@ -917,7 +976,7 @@ func (p *proxyJSONParser) parseObject() (map[string]any, error) {
 					p.skipWS()
 					if p.pos < len(p.raw) && (p.raw[p.pos] == '"' || p.raw[p.pos] == '{' || p.raw[p.pos] == '[') {
 						valStart := p.pos
-						if valEnd, ok := skipJSONValue(p.raw, valStart); ok {
+						if valEnd, ok := skipJSONValueValidUTF8(p.raw, valStart); ok {
 							p.pos = valEnd
 							m[key] = json.RawMessage(p.raw[valStart:valEnd])
 							goto afterObjField
@@ -929,7 +988,7 @@ func (p *proxyJSONParser) parseObject() (map[string]any, error) {
 					p.skipWS()
 					if p.pos < len(p.raw) && p.raw[p.pos] == '"' {
 						valStart := p.pos
-						if valEnd, ok := scanJSONStringEnd(p.raw, valStart); ok {
+						if valEnd, ok := scanJSONStringEndValidUTF8(p.raw, valStart); ok {
 							p.pos = valEnd
 							m[key] = json.RawMessage(p.raw[valStart:valEnd])
 							goto afterObjField
@@ -1085,7 +1144,7 @@ func (p *proxyJSONParser) parseTopLevelObjectWithToolsFastPath(query *toolWarmDe
 			p.skipWS()
 			if p.pos < len(p.raw) && p.raw[p.pos] == '[' {
 				valStart := p.pos
-				if valEnd, ok := skipJSONValue(p.raw, valStart); ok {
+				if valEnd, ok := skipJSONValueValidUTF8(p.raw, valStart); ok {
 					res.hasSpan = true
 					res.spanStart = valStart
 					res.spanEnd = valEnd
@@ -1219,20 +1278,402 @@ func decodeProxyPayload(raw []byte) (map[string]any, error) {
 	return payload, nil
 }
 
-func marshalProxyValueToPooledBuf(v any) (*bytes.Buffer, []byte, error) {
-	buf := proxyJSONMarshalBufPool.Get().(*bytes.Buffer)
-	buf.Reset()
-	enc := json.NewEncoder(buf)
+const proxyJSONHexDigits = "0123456789abcdef"
+
+type proxyJSONWriter struct {
+	dst      []byte
+	keyStack *[]string
+}
+
+func (w *proxyJSONWriter) release() {
+	if w.keyStack != nil {
+		s := *w.keyStack
+		clear(s)
+		if cap(s) <= 4096 {
+			*w.keyStack = s[:0]
+			proxyJSONKeyStackPool.Put(w.keyStack)
+		}
+		w.keyStack = nil
+	}
+}
+
+func appendProxyJSONString(dst []byte, s string) []byte {
+	dst = append(dst, '"')
+	start := 0
+	n := len(s)
+	for i := 0; i < n; {
+		for i+8 <= n {
+			w := binary.LittleEndian.Uint64(unsafe.Slice(unsafe.StringData(s[i:]), 8))
+			q := w ^ swarJSONQuote
+			bs := w ^ swarJSONBackslash
+			mask := (w | (w - swarJSONCtrl) | ((q - swarJSONLo) &^ q) | ((bs - swarJSONLo) &^ bs)) & swarJSONHi
+			if mask != 0 {
+				i += bits.TrailingZeros64(mask) >> 3
+				break
+			}
+			i += 8
+		}
+		if i >= n {
+			break
+		}
+		b := s[i]
+		if b < utf8.RuneSelf {
+			if b >= 0x20 && b != '"' && b != '\\' {
+				i++
+				continue
+			}
+			if start < i {
+				dst = append(dst, s[start:i]...)
+			}
+			switch b {
+			case '\\', '"':
+				dst = append(dst, '\\', b)
+			case '\b':
+				dst = append(dst, '\\', 'b')
+			case '\f':
+				dst = append(dst, '\\', 'f')
+			case '\n':
+				dst = append(dst, '\\', 'n')
+			case '\r':
+				dst = append(dst, '\\', 'r')
+			case '\t':
+				dst = append(dst, '\\', 't')
+			default:
+				dst = append(dst, '\\', 'u', '0', '0', proxyJSONHexDigits[b>>4], proxyJSONHexDigits[b&0x0f])
+			}
+			i++
+			start = i
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			if start < i {
+				dst = append(dst, s[start:i]...)
+			}
+			dst = append(dst, 0xef, 0xbf, 0xbd)
+			i++
+			start = i
+			continue
+		}
+		if r == '\u2028' || r == '\u2029' {
+			if start < i {
+				dst = append(dst, s[start:i]...)
+			}
+			if r == '\u2028' {
+				dst = append(dst, `\u2028`...)
+			} else {
+				dst = append(dst, `\u2029`...)
+			}
+			i += size
+			start = i
+			continue
+		}
+		i += size
+	}
+	if start < n {
+		dst = append(dst, s[start:]...)
+	}
+	dst = append(dst, '"')
+	return dst
+}
+
+func appendProxyJSONFloat(dst []byte, f float64, bitSize int) ([]byte, error) {
+	if math.IsInf(f, 0) || math.IsNaN(f) {
+		return dst, fmt.Errorf("json: unsupported value: %v", f)
+	}
+	abs := math.Abs(f)
+	fmtByte := byte('f')
+	if abs != 0 {
+		if bitSize == 64 && (abs < 1e-6 || abs >= 1e21) || bitSize == 32 && (float32(abs) < 1e-6 || float32(abs) >= 1e21) {
+			fmtByte = 'e'
+		}
+	}
+	dst = strconv.AppendFloat(dst, f, fmtByte, -1, bitSize)
+	if fmtByte == 'e' {
+		n := len(dst)
+		if n >= 4 && dst[n-4] == 'e' && dst[n-3] == '-' && dst[n-2] == '0' {
+			dst[n-2] = dst[n-1]
+			dst = dst[:n-1]
+		}
+	}
+	return dst, nil
+}
+
+func (w *proxyJSONWriter) writeFallback(v any) error {
+	var tmp bytes.Buffer
+	enc := json.NewEncoder(&tmp)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(v); err != nil {
-		releaseProxyMarshalBuf(buf)
-		return nil, nil, err
+		return err
 	}
-	b := buf.Bytes()
+	b := tmp.Bytes()
 	if len(b) > 0 && b[len(b)-1] == '\n' {
 		b = b[:len(b)-1]
 	}
-	return buf, b, nil
+	w.dst = append(w.dst, b...)
+	return nil
+}
+
+func (w *proxyJSONWriter) writeValue(v any, depth int) error {
+	if depth > maxProxyJSONDepth {
+		return fmt.Errorf("exceeded max JSON nesting depth")
+	}
+	switch val := v.(type) {
+	case nil:
+		w.dst = append(w.dst, "null"...)
+		return nil
+	case string:
+		w.dst = appendProxyJSONString(w.dst, val)
+		return nil
+	case bool:
+		if val {
+			w.dst = append(w.dst, "true"...)
+		} else {
+			w.dst = append(w.dst, "false"...)
+		}
+		return nil
+	case json.Number:
+		if val == "" {
+			w.dst = append(w.dst, '0')
+			return nil
+		}
+		raw := unsafe.Slice(unsafe.StringData(string(val)), len(val))
+		if end, ok := skipJSONNumber(raw, 0); ok && end == len(raw) {
+			w.dst = append(w.dst, val...)
+			return nil
+		}
+		return w.writeFallback(val)
+	case float64:
+		var err error
+		w.dst, err = appendProxyJSONFloat(w.dst, val, 64)
+		return err
+	case float32:
+		var err error
+		w.dst, err = appendProxyJSONFloat(w.dst, float64(val), 32)
+		return err
+	case int:
+		w.dst = strconv.AppendInt(w.dst, int64(val), 10)
+		return nil
+	case int64:
+		w.dst = strconv.AppendInt(w.dst, val, 10)
+		return nil
+	case int32:
+		w.dst = strconv.AppendInt(w.dst, int64(val), 10)
+		return nil
+	case uint:
+		w.dst = strconv.AppendUint(w.dst, uint64(val), 10)
+		return nil
+	case uint64:
+		w.dst = strconv.AppendUint(w.dst, val, 10)
+		return nil
+	case uint32:
+		w.dst = strconv.AppendUint(w.dst, uint64(val), 10)
+		return nil
+	case json.RawMessage:
+		if val == nil {
+			w.dst = append(w.dst, "null"...)
+			return nil
+		}
+		if len(val) == 0 {
+			return w.writeFallback(val)
+		}
+		start := skipJSONWhitespace(val, 0)
+		if end, ok := skipJSONValueValidUTF8(val, start); ok && skipJSONWhitespace(val, end) == len(val) {
+			w.dst = append(w.dst, val[start:end]...)
+			return nil
+		}
+		return w.writeFallback(val)
+	case []any:
+		if val == nil {
+			w.dst = append(w.dst, "null"...)
+			return nil
+		}
+		if len(val) == 0 {
+			w.dst = append(w.dst, '[', ']')
+			return nil
+		}
+		w.dst = append(w.dst, '[')
+		for i, elem := range val {
+			if i > 0 {
+				w.dst = append(w.dst, ',')
+			}
+			if err := w.writeValue(elem, depth+1); err != nil {
+				return err
+			}
+		}
+		w.dst = append(w.dst, ']')
+		return nil
+	case []string:
+		if val == nil {
+			w.dst = append(w.dst, "null"...)
+			return nil
+		}
+		if len(val) == 0 {
+			w.dst = append(w.dst, '[', ']')
+			return nil
+		}
+		w.dst = append(w.dst, '[')
+		for i, s := range val {
+			if i > 0 {
+				w.dst = append(w.dst, ',')
+			}
+			w.dst = appendProxyJSONString(w.dst, s)
+		}
+		w.dst = append(w.dst, ']')
+		return nil
+	case map[string]any:
+		if val == nil {
+			w.dst = append(w.dst, "null"...)
+			return nil
+		}
+		n := len(val)
+		if n == 0 {
+			w.dst = append(w.dst, '{', '}')
+			return nil
+		}
+		if n == 1 {
+			w.dst = append(w.dst, '{')
+			for k, elem := range val {
+				w.dst = appendProxyJSONString(w.dst, k)
+				w.dst = append(w.dst, ':')
+				if err := w.writeValue(elem, depth+1); err != nil {
+					return err
+				}
+			}
+			w.dst = append(w.dst, '}')
+			return nil
+		}
+		if n <= 8 {
+			var small [8]string
+			idx := 0
+			for k := range val {
+				small[idx] = k
+				idx++
+			}
+			for i := 1; i < idx; i++ {
+				key := small[i]
+				j := i - 1
+				for j >= 0 && small[j] > key {
+					small[j+1] = small[j]
+					j--
+				}
+				small[j+1] = key
+			}
+			w.dst = append(w.dst, '{')
+			for i := 0; i < idx; i++ {
+				if i > 0 {
+					w.dst = append(w.dst, ',')
+				}
+				k := small[i]
+				w.dst = appendProxyJSONString(w.dst, k)
+				w.dst = append(w.dst, ':')
+				if err := w.writeValue(val[k], depth+1); err != nil {
+					return err
+				}
+			}
+			w.dst = append(w.dst, '}')
+			return nil
+		}
+		if w.keyStack == nil {
+			w.keyStack = proxyJSONKeyStackPool.Get().(*[]string)
+			*w.keyStack = (*w.keyStack)[:0]
+		}
+		keys := *w.keyStack
+		base := len(keys)
+		for k := range val {
+			keys = append(keys, k)
+		}
+		*w.keyStack = keys
+		end := len(keys)
+		slices.Sort(keys[base:end])
+		w.dst = append(w.dst, '{')
+		for i := base; i < end; i++ {
+			if i > base {
+				w.dst = append(w.dst, ',')
+			}
+			k := (*w.keyStack)[i]
+			w.dst = appendProxyJSONString(w.dst, k)
+			w.dst = append(w.dst, ':')
+			if err := w.writeValue(val[k], depth+1); err != nil {
+				cur := *w.keyStack
+				clear(cur[base:])
+				*w.keyStack = cur[:base]
+				return err
+			}
+		}
+		w.dst = append(w.dst, '}')
+		cur := *w.keyStack
+		clear(cur[base:])
+		*w.keyStack = cur[:base]
+		return nil
+	case map[string]string:
+		if val == nil {
+			w.dst = append(w.dst, "null"...)
+			return nil
+		}
+		n := len(val)
+		if n == 0 {
+			w.dst = append(w.dst, '{', '}')
+			return nil
+		}
+		if n == 1 {
+			w.dst = append(w.dst, '{')
+			for k, s := range val {
+				w.dst = appendProxyJSONString(w.dst, k)
+				w.dst = append(w.dst, ':')
+				w.dst = appendProxyJSONString(w.dst, s)
+			}
+			w.dst = append(w.dst, '}')
+			return nil
+		}
+		if w.keyStack == nil {
+			w.keyStack = proxyJSONKeyStackPool.Get().(*[]string)
+			*w.keyStack = (*w.keyStack)[:0]
+		}
+		keys := *w.keyStack
+		base := len(keys)
+		for k := range val {
+			keys = append(keys, k)
+		}
+		*w.keyStack = keys
+		end := len(keys)
+		slices.Sort(keys[base:end])
+		w.dst = append(w.dst, '{')
+		for i := base; i < end; i++ {
+			if i > base {
+				w.dst = append(w.dst, ',')
+			}
+			k := (*w.keyStack)[i]
+			w.dst = appendProxyJSONString(w.dst, k)
+			w.dst = append(w.dst, ':')
+			w.dst = appendProxyJSONString(w.dst, val[k])
+		}
+		w.dst = append(w.dst, '}')
+		cur := *w.keyStack
+		clear(cur[base:])
+		*w.keyStack = cur[:base]
+		return nil
+	default:
+		return w.writeFallback(v)
+	}
+}
+
+func marshalProxyValueToPooledBuf(v any) (*bytes.Buffer, []byte, error) {
+	buf := proxyJSONMarshalBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	w := proxyJSONWriter{dst: buf.AvailableBuffer()}
+	err := w.writeValue(v, 0)
+	w.release()
+	if err != nil {
+		releaseProxyMarshalBuf(buf)
+		return nil, nil, err
+	}
+	if len(w.dst) > maxPooledProxyMarshalBufCap {
+		releaseProxyMarshalBuf(buf)
+		return nil, w.dst, nil
+	}
+	_, _ = buf.Write(w.dst)
+	return buf, buf.Bytes(), nil
 }
 
 func releaseProxyMarshalBuf(buf *bytes.Buffer) {

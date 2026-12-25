@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -51,18 +52,43 @@ func accumulateRawJSONValueTokensWithContext(ctx context.Context, val any, encod
 		t := countProxyTokensContext(ctx, v, encoding)
 		*estOrig += t
 		*estComp += t
+	case json.RawMessage:
+		if len(v) == 0 {
+			return
+		}
+		trimmed := bytes.TrimSpace(v)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, jsonNullBytes) {
+			return
+		}
+		if len(trimmed) >= 2 && trimmed[0] == '"' && trimmed[len(trimmed)-1] == '"' {
+			if decoded, ok := decodeJSONStringToken(trimmed); ok {
+				if decoded == "" {
+					return
+				}
+				t := countProxyTokensContext(ctx, decoded, encoding)
+				*estOrig += t
+				*estComp += t
+				return
+			}
+		}
+		t := countProxyTokensBytesNoRetain(trimmed, encoding)
+		*estOrig += t
+		*estComp += t
 	case bool, float64, float32, int, int64, json.Number:
 		t := countProxyTokensContext(ctx, fmt.Sprint(v), encoding)
 		*estOrig += t
 		*estComp += t
 	default:
-		encoded, err := json.Marshal(v)
-		if err != nil || len(encoded) == 0 {
+		buf, encoded, err := marshalProxyValueToPooledBuf(v)
+		if err != nil {
 			return
 		}
-		t := countProxyTokensContext(ctx, string(encoded), encoding)
-		*estOrig += t
-		*estComp += t
+		if len(encoded) > 0 {
+			t := countProxyTokensBytesNoRetain(encoded, encoding)
+			*estOrig += t
+			*estComp += t
+		}
+		releaseProxyMarshalBuf(buf)
 	}
 }
 

@@ -1,12 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"hash/maphash"
+	"net/url"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 	"unsafe"
@@ -25,7 +29,7 @@ const (
 
 func capToolLabel(label string) string {
 	if len(label) <= maxToolLabelBytes {
-		return strings.Clone(label)
+		return label
 	}
 	cut := maxToolLabelBytes
 	for cut > 0 && !utf8.RuneStart(label[cut]) {
@@ -38,6 +42,9 @@ func appendToolLabelSegment(parent, seg string) string {
 	if len(parent) >= maxToolLabelBytes {
 		return capToolLabel(parent)
 	}
+	if len(seg) == 0 {
+		return parent
+	}
 	rem := maxToolLabelBytes - len(parent)
 	if len(seg) > rem {
 		cut := rem
@@ -46,7 +53,25 @@ func appendToolLabelSegment(parent, seg string) string {
 		}
 		seg = seg[:cut]
 	}
-	return strings.Clone(parent + seg)
+	if len(parent) == 0 {
+		return capToolLabel(seg)
+	}
+	return parent + seg
+}
+
+func appendCappedUTF8Bytes(dst []byte, s string) []byte {
+	if len(dst) >= maxToolLabelBytes || len(s) == 0 {
+		return dst
+	}
+	rem := maxToolLabelBytes - len(dst)
+	if len(s) > rem {
+		cut := rem
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		s = s[:cut]
+	}
+	return append(dst, s...)
 }
 
 type logicalToolTurn struct {
@@ -1038,84 +1063,120 @@ func collectSchemaBlocksDepth(ctx context.Context, toolLabel string, node map[st
 	collectSchemaBlocksDepthWithMinRunes(ctx, toolLabel, node, encoding, snapshotProxyPolicy().MinRunes, depth, blocks, estOrig, estComp)
 }
 
-func walkSchemaDescriptionNodes(ctx context.Context, toolLabel string, includeLabel bool, node map[string]any, depth int, shouldStop func() bool, onNode func(label string, m map[string]any)) {
+func walkSchemaDescriptionNodes(ctx context.Context, toolLabel string, includeLabel bool, node map[string]any, depth int, shouldStop func() bool, onNode func(label []byte, m map[string]any)) {
+	if !includeLabel {
+		walkSchemaDescriptionNodesBuf(ctx, nil, false, node, depth, shouldStop, onNode)
+		return
+	}
+	var backing [maxToolLabelBytes]byte
+	buf := appendCappedUTF8Bytes(backing[:0], toolLabel)
+	walkSchemaDescriptionNodesBuf(ctx, buf, true, node, depth, shouldStop, onNode)
+}
+
+func walkSchemaDescriptionNodesBuf(ctx context.Context, labelBuf []byte, includeLabel bool, node map[string]any, depth int, shouldStop func() bool, onNode func(label []byte, m map[string]any)) {
 	if node == nil || depth > maxSchemaTraversalDepth || (ctx != nil && ctx.Err() != nil) || (shouldStop != nil && shouldStop()) {
 		return
 	}
-	if includeLabel {
-		toolLabel = capToolLabel(toolLabel)
-	}
-	onNode(toolLabel, node)
+	baseLen := len(labelBuf)
+	onNode(labelBuf, node)
 	if props, ok := node["properties"].(map[string]any); ok {
 		for propName, propVal := range props {
 			if (ctx != nil && ctx.Err() != nil) || (shouldStop != nil && shouldStop()) {
 				return
 			}
 			if propMap, ok := propVal.(map[string]any); ok {
-				childLabel := ""
+				var childBuf []byte
 				if includeLabel {
-					childLabel = appendToolLabelSegment(toolLabel, "."+propName)
+					childBuf = appendCappedUTF8Bytes(appendCappedUTF8Bytes(labelBuf[:baseLen], "."), propName)
 				}
-				walkSchemaDescriptionNodes(ctx, childLabel, includeLabel, propMap, depth+1, shouldStop, onNode)
+				walkSchemaDescriptionNodesBuf(ctx, childBuf, includeLabel, propMap, depth+1, shouldStop, onNode)
 			}
 		}
 	}
-	if items, ok := node["items"].(map[string]any); ok {
-		childLabel := ""
+	switch items := node["items"].(type) {
+	case map[string]any:
+		var childBuf []byte
 		if includeLabel {
-			childLabel = appendToolLabelSegment(toolLabel, "[]")
+			childBuf = appendCappedUTF8Bytes(labelBuf[:baseLen], "[]")
 		}
-		walkSchemaDescriptionNodes(ctx, childLabel, includeLabel, items, depth+1, shouldStop, onNode)
+		walkSchemaDescriptionNodesBuf(ctx, childBuf, includeLabel, items, depth+1, shouldStop, onNode)
+	case []any:
+		var idxScratch [24]byte
+		for i, item := range items {
+			if (ctx != nil && ctx.Err() != nil) || (shouldStop != nil && shouldStop()) {
+				return
+			}
+			if itemMap, ok := item.(map[string]any); ok {
+				var childBuf []byte
+				if includeLabel {
+					b := append(idxScratch[:0], '[')
+					b = strconv.AppendInt(b, int64(i), 10)
+					b = append(b, ']')
+					childBuf = appendCappedUTF8Bytes(labelBuf[:baseLen], unsafe.String(unsafe.SliceData(b), len(b)))
+				}
+				walkSchemaDescriptionNodesBuf(ctx, childBuf, includeLabel, itemMap, depth+1, shouldStop, onNode)
+			}
+		}
 	}
 	if prefixItems, ok := node["prefixItems"].([]any); ok {
+		var idxScratch [24]byte
 		for i, item := range prefixItems {
 			if (ctx != nil && ctx.Err() != nil) || (shouldStop != nil && shouldStop()) {
 				return
 			}
 			if itemMap, ok := item.(map[string]any); ok {
-				childLabel := ""
+				var childBuf []byte
 				if includeLabel {
-					childLabel = appendToolLabelSegment(toolLabel, fmt.Sprintf("[%d]", i))
+					b := append(idxScratch[:0], '[')
+					b = strconv.AppendInt(b, int64(i), 10)
+					b = append(b, ']')
+					childBuf = appendCappedUTF8Bytes(labelBuf[:baseLen], unsafe.String(unsafe.SliceData(b), len(b)))
 				}
-				walkSchemaDescriptionNodes(ctx, childLabel, includeLabel, itemMap, depth+1, shouldStop, onNode)
+				walkSchemaDescriptionNodesBuf(ctx, childBuf, includeLabel, itemMap, depth+1, shouldStop, onNode)
 			}
 		}
 	}
 	if addProps, ok := node["additionalProperties"].(map[string]any); ok {
-		childLabel := ""
+		var childBuf []byte
 		if includeLabel {
-			childLabel = appendToolLabelSegment(toolLabel, ".*")
+			childBuf = appendCappedUTF8Bytes(labelBuf[:baseLen], ".*")
 		}
-		walkSchemaDescriptionNodes(ctx, childLabel, includeLabel, addProps, depth+1, shouldStop, onNode)
+		walkSchemaDescriptionNodesBuf(ctx, childBuf, includeLabel, addProps, depth+1, shouldStop, onNode)
 	}
 	for _, keyword := range []string{"anyOf", "oneOf", "allOf"} {
 		if variants, ok := node[keyword].([]any); ok {
+			var idxScratch [32]byte
 			for i, v := range variants {
 				if (ctx != nil && ctx.Err() != nil) || (shouldStop != nil && shouldStop()) {
 					return
 				}
 				if vMap, ok := v.(map[string]any); ok {
-					childLabel := ""
+					var childBuf []byte
 					if includeLabel {
-						childLabel = appendToolLabelSegment(toolLabel, fmt.Sprintf(".%s[%d]", keyword, i))
+						b := append(idxScratch[:0], '.')
+						b = append(b, keyword...)
+						b = append(b, '[')
+						b = strconv.AppendInt(b, int64(i), 10)
+						b = append(b, ']')
+						childBuf = appendCappedUTF8Bytes(labelBuf[:baseLen], unsafe.String(unsafe.SliceData(b), len(b)))
 					}
-					walkSchemaDescriptionNodes(ctx, childLabel, includeLabel, vMap, depth+1, shouldStop, onNode)
+					walkSchemaDescriptionNodesBuf(ctx, childBuf, includeLabel, vMap, depth+1, shouldStop, onNode)
 				}
 			}
 		}
 	}
-	for _, defsKey := range []string{"patternProperties", "dependentSchemas", "$defs", "definitions"} {
+	for _, defsKey := range []string{"patternProperties", "dependentSchemas", "dependencies", "$defs", "definitions"} {
 		if defs, ok := node[defsKey].(map[string]any); ok {
 			for defName, defVal := range defs {
 				if (ctx != nil && ctx.Err() != nil) || (shouldStop != nil && shouldStop()) {
 					return
 				}
 				if defMap, ok := defVal.(map[string]any); ok {
-					childLabel := ""
+					var childBuf []byte
 					if includeLabel {
-						childLabel = appendToolLabelSegment(toolLabel, "."+defsKey+"."+defName)
+						childBuf = appendCappedUTF8Bytes(appendCappedUTF8Bytes(appendCappedUTF8Bytes(appendCappedUTF8Bytes(labelBuf[:baseLen], "."), defsKey), "."), defName)
 					}
-					walkSchemaDescriptionNodes(ctx, childLabel, includeLabel, defMap, depth+1, shouldStop, onNode)
+					walkSchemaDescriptionNodesBuf(ctx, childBuf, includeLabel, defMap, depth+1, shouldStop, onNode)
 				}
 			}
 		}
@@ -1125,11 +1186,11 @@ func walkSchemaDescriptionNodes(ctx context.Context, toolLabel string, includeLa
 			if (ctx != nil && ctx.Err() != nil) || (shouldStop != nil && shouldStop()) {
 				return
 			}
-			childLabel := ""
+			var childBuf []byte
 			if includeLabel {
-				childLabel = appendToolLabelSegment(toolLabel, "."+childKey)
+				childBuf = appendCappedUTF8Bytes(appendCappedUTF8Bytes(labelBuf[:baseLen], "."), childKey)
 			}
-			walkSchemaDescriptionNodes(ctx, childLabel, includeLabel, childMap, depth+1, shouldStop, onNode)
+			walkSchemaDescriptionNodesBuf(ctx, childBuf, includeLabel, childMap, depth+1, shouldStop, onNode)
 		}
 	}
 }
@@ -1141,7 +1202,7 @@ func collectSchemaBlocksDepthWithMinRunes(ctx context.Context, toolLabel string,
 	}
 	walkSchemaDescriptionNodes(ctx, toolLabel, true, node, depth, func() bool {
 		return len(*blocks) >= maxProxyCollectedBlocks
-	}, func(label string, m map[string]any) {
+	}, func(label []byte, m map[string]any) {
 		desc, ok := m["description"].(string)
 		if !ok {
 			return
@@ -1153,16 +1214,52 @@ func collectSchemaBlocksDepthWithMinRunes(ctx context.Context, toolLabel string,
 			return
 		}
 		target := m
-		appendProxyTextBlockWithMinRunesContext(ctx, blocks, label, desc, encoding, effectiveMinRunes, nil, func(v string) { target["description"] = v }, estOrig, estComp)
+		appendProxyTextBlockWithMinRunesContext(ctx, blocks, string(label), desc, encoding, effectiveMinRunes, nil, func(v string) { target["description"] = v }, estOrig, estComp)
 	})
 }
+
+var (
+	jsonNullBytes  = []byte("null")
+	jsonFalseBytes = []byte("false")
+)
 
 func hasCacheControl(m map[string]any) bool {
 	if m == nil {
 		return false
 	}
 	v, ok := m["cache_control"]
-	return ok && v != nil
+	if !ok || v == nil {
+		return false
+	}
+	switch cc := v.(type) {
+	case bool:
+		return cc
+	case string:
+		return strings.TrimSpace(cc) != ""
+	case map[string]any:
+		return len(cc) > 0
+	case []any:
+		return len(cc) > 0
+	case json.RawMessage:
+		trimmed := bytes.TrimSpace(cc)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, jsonNullBytes) || bytes.Equal(trimmed, jsonFalseBytes) {
+			return false
+		}
+		if len(trimmed) >= 2 && trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}' {
+			return len(bytes.TrimSpace(trimmed[1:len(trimmed)-1])) > 0
+		}
+		if len(trimmed) >= 2 && trimmed[0] == '[' && trimmed[len(trimmed)-1] == ']' {
+			return len(bytes.TrimSpace(trimmed[1:len(trimmed)-1])) > 0
+		}
+		if len(trimmed) >= 2 && trimmed[0] == '"' && trimmed[len(trimmed)-1] == '"' {
+			if decoded, ok := decodeJSONStringToken(trimmed); ok {
+				return strings.TrimSpace(decoded) != ""
+			}
+		}
+		return true
+	default:
+		return true
+	}
 }
 
 func toolHasCacheControl(item map[string]any) bool {
@@ -1215,12 +1312,15 @@ func messageHasCacheControl(msgMap map[string]any) bool {
 }
 
 var (
-	openAIFunctionSchemaKeys   = []string{"parameters"}
-	topLevelToolSchemaKeys     = []string{"input_schema", "parameters", "parametersJsonSchema", "parameters_json_schema"}
-	functionDeclListKeys       = []string{"functionDeclarations", "function_declarations"}
-	functionDeclSchemaKeys     = []string{"parameters", "parametersJsonSchema", "parameters_json_schema"}
-	schemaSingleChildKeywords  = []string{"not", "if", "then", "else", "contains", "propertyNames"}
-	schemaDefBucketKeys        = []string{"$defs", "definitions"}
+	openAIFunctionSchemaKeys  = []string{"parameters"}
+	topLevelToolSchemaKeys    = []string{"input_schema", "parameters", "parametersJsonSchema", "parameters_json_schema"}
+	functionDeclListKeys      = []string{"functionDeclarations", "function_declarations"}
+	functionDeclSchemaKeys    = []string{"parameters", "parametersJsonSchema", "parameters_json_schema"}
+	schemaSingleChildKeywords = []string{
+		"not", "if", "then", "else", "contains", "propertyNames",
+		"additionalItems", "unevaluatedProperties", "unevaluatedItems", "contentSchema",
+	}
+	schemaDefBucketKeys = []string{"$defs", "definitions"}
 )
 
 func toolLabelForHolder(holder map[string]any) string {
@@ -1310,7 +1410,7 @@ func estimateSchemaDescriptionTokensWithEncoding(node map[string]any, encoding s
 }
 
 func estimateSchemaDescriptionTokensWithContext(ctx context.Context, node map[string]any, encoding string, depth int, estOrig, estComp *int) {
-	walkSchemaDescriptionNodes(ctx, "", false, node, depth, nil, func(_ string, m map[string]any) {
+	walkSchemaDescriptionNodes(ctx, "", false, node, depth, nil, func(_ []byte, m map[string]any) {
 		if desc, ok := m["description"].(string); ok {
 			t := countProxyTokensContext(ctx, desc, encoding)
 			*estOrig += t
@@ -1579,41 +1679,122 @@ func unescapeJSONPointerSegment(seg string) string {
 	return strings.ReplaceAll(seg, "~0", "~")
 }
 
-func parseLocalSchemaRef(ref string) (bucket, defName, anchor string) {
+type parsedSchemaRefKind uint8
+
+const (
+	schemaRefNone parsedSchemaRefKind = iota
+	schemaRefRootSelf
+	schemaRefDef
+	schemaRefAnchor
+	schemaRefOtherLocal
+	schemaRefExternalOrRelative
+	schemaRefUnsafe
+)
+
+func parseSchemaRef(ref string) (kind parsedSchemaRefKind, bucket, defName, anchor string) {
+	if ref == "" {
+		return schemaRefUnsafe, "", "", ""
+	}
 	if !strings.HasPrefix(ref, "#") {
-		return "", "", ""
+		return schemaRefExternalOrRelative, "", "", ""
 	}
-	for _, b := range schemaDefBucketKeys {
-		prefix := "#/" + b + "/"
-		if strings.HasPrefix(ref, prefix) {
-			rest := ref[len(prefix):]
-			if idx := strings.IndexByte(rest, '/'); idx >= 0 {
-				rest = rest[:idx]
+	if ref == "#" {
+		return schemaRefRootSelf, "", "", ""
+	}
+	if strings.HasPrefix(ref, "#/") {
+		rest := ref[2:]
+		var seg0Raw, seg1Raw string
+		hasSeg1 := false
+		if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+			seg0Raw = rest[:slash]
+			tail := rest[slash+1:]
+			hasSeg1 = true
+			if slash2 := strings.IndexByte(tail, '/'); slash2 >= 0 {
+				seg1Raw = tail[:slash2]
+			} else {
+				seg1Raw = tail
 			}
-			if rest != "" {
-				return b, unescapeJSONPointerSegment(rest), ""
-			}
-			return "", "", ""
+		} else {
+			seg0Raw = rest
 		}
+		// Validate percent-encoding on all segments per RFC 6901 §6 (fail-closed on malformed '%').
+		for p := rest; ; {
+			seg := p
+			next := -1
+			if idx := strings.IndexByte(p, '/'); idx >= 0 {
+				seg = p[:idx]
+				next = idx
+			}
+			if strings.ContainsRune(seg, '%') {
+				if _, err := url.PathUnescape(seg); err != nil {
+					return schemaRefUnsafe, "", "", ""
+				}
+			}
+			if next < 0 {
+				break
+			}
+			p = p[next+1:]
+		}
+		// RFC 6901 §6: URI percent-unescape BEFORE JSON Pointer ~1/~0 unescaping.
+		seg0, err := url.PathUnescape(seg0Raw)
+		if err != nil {
+			return schemaRefUnsafe, "", "", ""
+		}
+		seg0 = unescapeJSONPointerSegment(seg0)
+		for _, b := range schemaDefBucketKeys {
+			if seg0 == b {
+				if !hasSeg1 {
+					return schemaRefUnsafe, "", "", ""
+				}
+				seg1, err := url.PathUnescape(seg1Raw)
+				if err != nil {
+					return schemaRefUnsafe, "", "", ""
+				}
+				return schemaRefDef, b, unescapeJSONPointerSegment(seg1), ""
+			}
+		}
+		return schemaRefOtherLocal, "", "", ""
 	}
-	if len(ref) > 1 && !strings.ContainsRune(ref[1:], '/') {
-		return "", "", ref[1:]
+	rawAnchor := ref[1:]
+	if strings.ContainsRune(rawAnchor, '/') {
+		return schemaRefUnsafe, "", "", ""
 	}
-	return "", "", ""
+	decodedAnchor, err := url.PathUnescape(rawAnchor)
+	if err != nil || decodedAnchor == "" {
+		return schemaRefUnsafe, "", "", ""
+	}
+	return schemaRefAnchor, "", "", decodedAnchor
 }
 
-func collectLocalSchemaRefs(node map[string]any, depth int, skipRootDefs bool, onRef func(bucket, name string), onAnchor func(anchor string)) {
-	if node == nil || depth > maxSchemaTraversalDepth {
-		return
+func parseLocalSchemaRef(ref string) (bucket, defName, anchor string) {
+	kind, b, name, anc := parseSchemaRef(ref)
+	switch kind {
+	case schemaRefDef:
+		return b, name, ""
+	case schemaRefAnchor:
+		return "", "", anc
+	default:
+		return "", "", ""
 	}
-	if ref, ok := node["$ref"].(string); ok {
-		b, name, anchor := parseLocalSchemaRef(ref)
-		if b != "" && onRef != nil {
-			onRef(b, name)
-		} else if anchor != "" && onAnchor != nil {
-			onAnchor(anchor)
-		}
+}
+
+func hasDynamicOrRecursiveSchemaKeyword(node map[string]any) bool {
+	if _, ok := node["$dynamicRef"]; ok {
+		return true
 	}
+	if _, ok := node["$recursiveRef"]; ok {
+		return true
+	}
+	if _, ok := node["$dynamicAnchor"]; ok {
+		return true
+	}
+	if _, ok := node["$recursiveAnchor"]; ok {
+		return true
+	}
+	return false
+}
+
+func forEachChildSubschema(node map[string]any, depth int, skipRootDefs bool, fn func(child map[string]any) bool) {
 	for _, mapKey := range schemaChildMapKeys {
 		if skipRootDefs && depth == 0 && (mapKey == "$defs" || mapKey == "definitions") {
 			continue
@@ -1621,35 +1802,78 @@ func collectLocalSchemaRefs(node map[string]any, depth int, skipRootDefs bool, o
 		if m, ok := node[mapKey].(map[string]any); ok {
 			for _, rawChild := range m {
 				if child, ok := rawChild.(map[string]any); ok {
-					collectLocalSchemaRefs(child, depth+1, false, onRef, onAnchor)
+					if !fn(child) {
+						return
+					}
 				}
 			}
 		}
 	}
-	for _, singleKey := range []string{"items", "additionalProperties"} {
-		if child, ok := node[singleKey].(map[string]any); ok {
-			collectLocalSchemaRefs(child, depth+1, false, onRef, onAnchor)
+	if deps, ok := node["dependencies"].(map[string]any); ok {
+		for _, rawChild := range deps {
+			if child, ok := rawChild.(map[string]any); ok {
+				if !fn(child) {
+					return
+				}
+			}
+		}
+	}
+	if comp, ok := node["components"].(map[string]any); ok {
+		if schemas, ok := comp["schemas"].(map[string]any); ok {
+			for _, rawChild := range schemas {
+				if child, ok := rawChild.(map[string]any); ok {
+					if !fn(child) {
+						return
+					}
+				}
+			}
+		}
+	}
+	switch items := node["items"].(type) {
+	case map[string]any:
+		if !fn(items) {
+			return
+		}
+	case []any:
+		for _, rawItem := range items {
+			if itemMap, ok := rawItem.(map[string]any); ok {
+				if !fn(itemMap) {
+					return
+				}
+			}
+		}
+	}
+	if addl, ok := node["additionalProperties"].(map[string]any); ok {
+		if !fn(addl) {
+			return
 		}
 	}
 	for _, singleKey := range schemaSingleChildKeywords {
 		if child, ok := node[singleKey].(map[string]any); ok {
-			collectLocalSchemaRefs(child, depth+1, false, onRef, onAnchor)
+			if !fn(child) {
+				return
+			}
 		}
 	}
 	for _, listKey := range schemaChildListKeys {
 		if list, ok := node[listKey].([]any); ok {
 			for _, rawItem := range list {
 				if itemMap, ok := rawItem.(map[string]any); ok {
-					collectLocalSchemaRefs(itemMap, depth+1, false, onRef, onAnchor)
+					if !fn(itemMap) {
+						return
+					}
 				}
 			}
 		}
 	}
 }
 
-func schemaHasAnchorOrDefs(node map[string]any, depth int) (hasDefs bool, hasAnchor bool) {
-	if node == nil || depth > maxSchemaTraversalDepth {
-		return false, false
+func schemaNeedsReachabilityScan(node map[string]any, depth int) (hasDefs, hasAnchor, hasRootID, overflow bool) {
+	if node == nil {
+		return false, false, false, false
+	}
+	if depth > maxSchemaTraversalDepth {
+		return false, false, false, true
 	}
 	if depth == 0 {
 		for _, k := range schemaDefBucketKeys {
@@ -1658,79 +1882,53 @@ func schemaHasAnchorOrDefs(node map[string]any, depth int) (hasDefs bool, hasAnc
 				break
 			}
 		}
+		if _, ok := node["$id"]; ok {
+			hasRootID = true
+		}
 	}
 	if _, ok := node["$anchor"]; ok {
 		hasAnchor = true
 	}
 	if hasDefs && hasAnchor {
-		return true, true
+		return true, true, hasRootID, false
 	}
-	for _, mapKey := range schemaChildMapKeys {
-		if m, ok := node[mapKey].(map[string]any); ok {
-			for _, rawChild := range m {
-				if child, ok := rawChild.(map[string]any); ok {
-					_, a := schemaHasAnchorOrDefs(child, depth+1)
-					if a {
-						hasAnchor = true
-						if hasDefs {
-							return true, true
-						}
-					}
-				}
+	forEachChildSubschema(node, depth, false, func(child map[string]any) bool {
+		_, a, _, ov := schemaNeedsReachabilityScan(child, depth+1)
+		if ov {
+			overflow = true
+			return false
+		}
+		if a {
+			hasAnchor = true
+			if hasDefs {
+				return false
 			}
 		}
-	}
-	for _, singleKey := range []string{"items", "additionalProperties"} {
-		if child, ok := node[singleKey].(map[string]any); ok {
-			_, a := schemaHasAnchorOrDefs(child, depth+1)
-			if a {
-				hasAnchor = true
-				if hasDefs {
-					return true, true
-				}
-			}
-		}
-	}
-	for _, singleKey := range schemaSingleChildKeywords {
-		if child, ok := node[singleKey].(map[string]any); ok {
-			_, a := schemaHasAnchorOrDefs(child, depth+1)
-			if a {
-				hasAnchor = true
-				if hasDefs {
-					return true, true
-				}
-			}
-		}
-	}
-	for _, listKey := range schemaChildListKeys {
-		if list, ok := node[listKey].([]any); ok {
-			for _, rawItem := range list {
-				if itemMap, ok := rawItem.(map[string]any); ok {
-					_, a := schemaHasAnchorOrDefs(itemMap, depth+1)
-					if a {
-						hasAnchor = true
-						if hasDefs {
-							return true, true
-						}
-					}
-				}
-			}
-		}
-	}
-	return hasDefs, hasAnchor
+		return true
+	})
+	return hasDefs, hasAnchor, hasRootID, overflow
 }
 
 type schemaReachability struct {
-	usedDefs    map[string]map[string]struct{}
-	usedAnchors map[string]struct{}
+	usedDefs        map[string]map[string]struct{}
+	usedAnchors     map[string]struct{}
+	skipDefsGC      bool
+	skipAnchorPrune bool
+	skipRootIDPrune bool
 }
 
 func computeSchemaReachability(root map[string]any) *schemaReachability {
-	hasDefs, hasAnchor := schemaHasAnchorOrDefs(root, 0)
-	if !hasDefs && !hasAnchor {
+	hasDefs, hasAnchor, hasRootID, overflow := schemaNeedsReachabilityScan(root, 0)
+	if !hasDefs && !hasAnchor && !hasRootID && !overflow {
 		return nil
 	}
 	r := &schemaReachability{}
+	if overflow {
+		r.skipDefsGC = true
+		r.skipAnchorPrune = true
+		r.skipRootIDPrune = true
+		return r
+	}
 	if hasDefs {
 		r.usedDefs = make(map[string]map[string]struct{}, 2)
 	}
@@ -1741,6 +1939,70 @@ func computeSchemaReachability(root map[string]any) *schemaReachability {
 		bucket string
 		name   string
 	}
+	var anchorOwners map[string]defRef
+	defsHasExternalRef := false
+	if hasDefs {
+		var scanDefMeta func(n map[string]any, d int, owner defRef)
+		scanDefMeta = func(n map[string]any, d int, owner defRef) {
+			if n == nil {
+				return
+			}
+			if d > maxSchemaTraversalDepth {
+				r.skipDefsGC = true
+				r.skipAnchorPrune = true
+				r.skipRootIDPrune = true
+				return
+			}
+			if _, hasID := n["$id"]; hasID {
+				// Nested $id inside $defs changes URI base and can be referenced via relative $ref.
+				r.skipDefsGC = true
+				r.skipRootIDPrune = true
+			}
+			if hasDynamicOrRecursiveSchemaKeyword(n) {
+				r.skipDefsGC = true
+				r.skipAnchorPrune = true
+				r.skipRootIDPrune = true
+			}
+			if rawRef, hasRef := n["$ref"]; hasRef {
+				if refStr, ok := rawRef.(string); !ok {
+					defsHasExternalRef = true
+				} else if kind, _, _, _ := parseSchemaRef(refStr); kind == schemaRefExternalOrRelative || kind == schemaRefUnsafe {
+					defsHasExternalRef = true
+				}
+			}
+			if rawAnc, hasAnc := n["$anchor"]; hasAnc {
+				anc, ok := rawAnc.(string)
+				if !ok || anc == "" {
+					r.skipDefsGC = true
+					r.skipAnchorPrune = true
+				} else {
+					if anchorOwners == nil {
+						anchorOwners = make(map[string]defRef)
+					}
+					if prev, dup := anchorOwners[anc]; dup && (prev.bucket != owner.bucket || prev.name != owner.name) {
+						r.skipDefsGC = true
+						r.skipAnchorPrune = true
+					} else {
+						anchorOwners[anc] = owner
+					}
+				}
+			}
+			forEachChildSubschema(n, d, false, func(child map[string]any) bool {
+				scanDefMeta(child, d+1, owner)
+				return true
+			})
+		}
+		for _, bucket := range schemaDefBucketKeys {
+			if defs, ok := root[bucket].(map[string]any); ok {
+				for defName, rawDef := range defs {
+					if defMap, ok := rawDef.(map[string]any); ok {
+						scanDefMeta(defMap, 1, defRef{bucket: bucket, name: defName})
+					}
+				}
+			}
+		}
+	}
+
 	var worklist []defRef
 	enqueue := func(bucket, name string) {
 		if !hasDefs {
@@ -1764,22 +2026,132 @@ func computeSchemaReachability(root map[string]any) *schemaReachability {
 		seen[name] = struct{}{}
 		worklist = append(worklist, defRef{bucket: bucket, name: name})
 	}
+
+	var nonDefAnchors map[string]struct{}
+	var referencedAnchors []string
 	recordAnchor := func(anchor string) {
-		if hasAnchor {
-			r.usedAnchors[anchor] = struct{}{}
+		if r.usedAnchors == nil {
+			r.usedAnchors = make(map[string]struct{})
+		}
+		r.usedAnchors[anchor] = struct{}{}
+		referencedAnchors = append(referencedAnchors, anchor)
+		if owner, ok := anchorOwners[anchor]; ok {
+			enqueue(owner.bucket, owner.name)
 		}
 	}
-	collectLocalSchemaRefs(root, 0, true, enqueue, recordAnchor)
+
+	handleRef := func(rawRef any) {
+		ref, ok := rawRef.(string)
+		if !ok {
+			r.skipDefsGC = true
+			r.skipAnchorPrune = true
+			r.skipRootIDPrune = true
+			return
+		}
+		kind, b, name, anc := parseSchemaRef(ref)
+		switch kind {
+		case schemaRefDef:
+			enqueue(b, name)
+		case schemaRefAnchor:
+			recordAnchor(anc)
+		case schemaRefExternalOrRelative:
+			// Relative or external $ref may resolve against root $id or target $defs via $id.
+			r.skipRootIDPrune = true
+			r.skipDefsGC = true
+		case schemaRefUnsafe:
+			r.skipDefsGC = true
+			r.skipAnchorPrune = true
+			r.skipRootIDPrune = true
+		}
+	}
+
+	var scanRefs func(node map[string]any, depth int, skipRootDefs bool)
+	scanRefs = func(node map[string]any, depth int, skipRootDefs bool) {
+		if node == nil {
+			return
+		}
+		if depth > maxSchemaTraversalDepth {
+			r.skipDefsGC = true
+			r.skipAnchorPrune = true
+			r.skipRootIDPrune = true
+			return
+		}
+		if depth > 0 {
+			if _, hasID := node["$id"]; hasID {
+				r.skipDefsGC = true
+				r.skipRootIDPrune = true
+			}
+		}
+		if hasDynamicOrRecursiveSchemaKeyword(node) {
+			r.skipDefsGC = true
+			r.skipAnchorPrune = true
+			r.skipRootIDPrune = true
+		}
+		if skipRootDefs {
+			if rawAnc, hasAnc := node["$anchor"]; hasAnc {
+				if anc, ok := rawAnc.(string); ok && anc != "" {
+					if nonDefAnchors == nil {
+						nonDefAnchors = make(map[string]struct{})
+					}
+					nonDefAnchors[anc] = struct{}{}
+				}
+			}
+		}
+		if rawRef, hasRef := node["$ref"]; hasRef {
+			handleRef(rawRef)
+		}
+		if disc, ok := node["discriminator"].(map[string]any); ok {
+			if mapping, ok := disc["mapping"].(map[string]any); ok {
+				for _, rawVal := range mapping {
+					handleRef(rawVal)
+				}
+			}
+		}
+		forEachChildSubschema(node, depth, skipRootDefs, func(child map[string]any) bool {
+			scanRefs(child, depth+1, skipRootDefs)
+			return true
+		})
+	}
+
+	scanRefs(root, 0, true)
 	for len(worklist) > 0 {
 		item := worklist[0]
 		worklist = worklist[1:]
 		if defs, ok := root[item.bucket].(map[string]any); ok {
 			if defMap, ok := defs[item.name].(map[string]any); ok {
-				collectLocalSchemaRefs(defMap, 0, false, enqueue, recordAnchor)
+				scanRefs(defMap, 1, false)
 			}
 		}
 	}
+
+	for _, anc := range referencedAnchors {
+		if _, inDefs := anchorOwners[anc]; inDefs {
+			continue
+		}
+		if _, inNonDefs := nonDefAnchors[anc]; inNonDefs {
+			continue
+		}
+		// Anchor target could not be safely resolved -> fail-closed.
+		r.skipDefsGC = true
+		r.skipAnchorPrune = true
+	}
+	if r.skipDefsGC && defsHasExternalRef {
+		r.skipRootIDPrune = true
+	}
 	return r
+}
+
+func isPrunableSchemaID(node map[string]any, depth int, reach *schemaReachability) bool {
+	if depth != 0 {
+		return false
+	}
+	if _, ok := node["$id"]; !ok {
+		return false
+	}
+	if reach != nil && reach.skipRootIDPrune {
+		return false
+	}
+	return true
 }
 
 func isNullableSchemaNode(node map[string]any) bool {
@@ -1815,11 +2187,17 @@ func isPrunableAnchor(node map[string]any, reach *schemaReachability) bool {
 	if !ok {
 		return false
 	}
-	if s, ok := raw.(string); ok && s != "" && reach != nil {
+	if reach == nil || reach.skipAnchorPrune {
+		return false
+	}
+	if s, ok := raw.(string); ok {
+		if s == "" {
+			return true
+		}
 		_, used := reach.usedAnchors[s]
 		return !used
 	}
-	return true
+	return false
 }
 
 func pruneJSONSchemaCOW(node map[string]any, depth int, compactDescs bool) (map[string]any, bool) {
@@ -1896,7 +2274,7 @@ func pruneJSONSchemaCOWWithReach(node map[string]any, depth int, compactDescs bo
 		cloned = ensureClonedSchemaMap(node, cloned)
 		delete(cloned, "$comment")
 	}
-	if _, ok := node["$id"]; ok {
+	if isPrunableSchemaID(node, depth, reach) {
 		cloned = ensureClonedSchemaMap(node, cloned)
 		delete(cloned, "$id")
 	}
@@ -1913,9 +2291,9 @@ func pruneJSONSchemaCOWWithReach(node map[string]any, depth int, compactDescs bo
 
 	for _, mapKey := range schemaChildMapKeys {
 		if m, ok := node[mapKey].(map[string]any); ok && len(m) > 0 {
-			isRootDefBucket := depth == 0 && (mapKey == "$defs" || mapKey == "definitions")
+			isRootDefBucket := depth == 0 && (mapKey == "$defs" || mapKey == "definitions") && reach != nil && !reach.skipDefsGC
 			var usedBucket map[string]struct{}
-			if isRootDefBucket && reach != nil {
+			if isRootDefBucket {
 				usedBucket = reach.usedDefs[mapKey]
 			}
 			var clonedM map[string]any
@@ -1944,10 +2322,45 @@ func pruneJSONSchemaCOWWithReach(node map[string]any, depth int, compactDescs bo
 			}
 		}
 	}
-	if items, ok := node["items"].(map[string]any); ok {
+	if deps, ok := node["dependencies"].(map[string]any); ok && len(deps) > 0 {
+		var clonedDeps map[string]any
+		for k, rawChild := range deps {
+			if child, ok := rawChild.(map[string]any); ok {
+				if nextChild, ch := pruneJSONSchemaCOWWithReach(child, depth+1, compactDescs, reach); ch {
+					clonedDeps = ensureClonedSchemaMap(deps, clonedDeps)
+					clonedDeps[k] = nextChild
+				}
+			}
+		}
+		if clonedDeps != nil {
+			cloned = ensureClonedSchemaMap(node, cloned)
+			cloned["dependencies"] = clonedDeps
+		}
+	}
+	switch items := node["items"].(type) {
+	case map[string]any:
 		if nextItems, ch := pruneJSONSchemaCOWWithReach(items, depth+1, compactDescs, reach); ch {
 			cloned = ensureClonedSchemaMap(node, cloned)
 			cloned["items"] = nextItems
+		}
+	case []any:
+		if len(items) > 0 {
+			var clonedItems []any
+			for idx, rawItem := range items {
+				if itemMap, ok := rawItem.(map[string]any); ok {
+					if nextItem, ch := pruneJSONSchemaCOWWithReach(itemMap, depth+1, compactDescs, reach); ch {
+						if clonedItems == nil {
+							clonedItems = make([]any, len(items))
+							copy(clonedItems, items)
+						}
+						clonedItems[idx] = nextItem
+					}
+				}
+			}
+			if clonedItems != nil {
+				cloned = ensureClonedSchemaMap(node, cloned)
+				cloned["items"] = clonedItems
+			}
 		}
 	}
 	if addl, ok := node["additionalProperties"].(map[string]any); ok {
@@ -2142,7 +2555,7 @@ func hasPrunableProxySchemaNode(node map[string]any, depth int, compactDescs boo
 	if comment, ok := node["$comment"].(string); ok && strings.TrimSpace(comment) == "" {
 		return true
 	}
-	if _, ok := node["$id"]; ok {
+	if isPrunableSchemaID(node, depth, reach) {
 		return true
 	}
 	if isPrunableAnchor(node, reach) {
@@ -2155,9 +2568,9 @@ func hasPrunableProxySchemaNode(node map[string]any, depth int, compactDescs boo
 	}
 	for _, mapKey := range schemaChildMapKeys {
 		if m, ok := node[mapKey].(map[string]any); ok && len(m) > 0 {
-			isRootDefBucket := depth == 0 && (mapKey == "$defs" || mapKey == "definitions")
+			isRootDefBucket := depth == 0 && (mapKey == "$defs" || mapKey == "definitions") && reach != nil && !reach.skipDefsGC
 			var usedBucket map[string]struct{}
-			if isRootDefBucket && reach != nil {
+			if isRootDefBucket {
 				usedBucket = reach.usedDefs[mapKey]
 			}
 			for k, rawChild := range m {
@@ -2172,8 +2585,24 @@ func hasPrunableProxySchemaNode(node map[string]any, depth int, compactDescs boo
 			}
 		}
 	}
-	if items, ok := node["items"].(map[string]any); ok && hasPrunableProxySchemaNode(items, depth+1, compactDescs, reach) {
-		return true
+	if deps, ok := node["dependencies"].(map[string]any); ok && len(deps) > 0 {
+		for _, rawChild := range deps {
+			if child, ok := rawChild.(map[string]any); ok && hasPrunableProxySchemaNode(child, depth+1, compactDescs, reach) {
+				return true
+			}
+		}
+	}
+	switch items := node["items"].(type) {
+	case map[string]any:
+		if hasPrunableProxySchemaNode(items, depth+1, compactDescs, reach) {
+			return true
+		}
+	case []any:
+		for _, rawItem := range items {
+			if itemMap, ok := rawItem.(map[string]any); ok && hasPrunableProxySchemaNode(itemMap, depth+1, compactDescs, reach) {
+				return true
+			}
+		}
 	}
 	if addl, ok := node["additionalProperties"].(map[string]any); ok && hasPrunableProxySchemaNode(addl, depth+1, compactDescs, reach) {
 		return true
@@ -2336,8 +2765,8 @@ func pruneJSONSchemaInPlaceWithReach(node map[string]any, depth int, compactDesc
 		*undo = append(*undo, schemaUndoEntry{m: node, key: "$comment", prev: comment})
 		delete(node, "$comment")
 	}
-	if origID, ok := node["$id"]; ok {
-		*undo = append(*undo, schemaUndoEntry{m: node, key: "$id", prev: origID})
+	if isPrunableSchemaID(node, depth, reach) {
+		*undo = append(*undo, schemaUndoEntry{m: node, key: "$id", prev: node["$id"]})
 		delete(node, "$id")
 	}
 	if isPrunableAnchor(node, reach) {
@@ -2352,9 +2781,9 @@ func pruneJSONSchemaInPlaceWithReach(node map[string]any, depth int, compactDesc
 	}
 	for _, mapKey := range schemaChildMapKeys {
 		if m, ok := node[mapKey].(map[string]any); ok && len(m) > 0 {
-			isRootDefBucket := depth == 0 && (mapKey == "$defs" || mapKey == "definitions")
+			isRootDefBucket := depth == 0 && (mapKey == "$defs" || mapKey == "definitions") && reach != nil && !reach.skipDefsGC
 			var usedBucket map[string]struct{}
-			if isRootDefBucket && reach != nil {
+			if isRootDefBucket {
 				usedBucket = reach.usedDefs[mapKey]
 			}
 			for k, rawChild := range m {
@@ -2375,8 +2804,22 @@ func pruneJSONSchemaInPlaceWithReach(node map[string]any, depth int, compactDesc
 			}
 		}
 	}
-	if items, ok := node["items"].(map[string]any); ok {
+	if deps, ok := node["dependencies"].(map[string]any); ok && len(deps) > 0 {
+		for _, rawChild := range deps {
+			if child, ok := rawChild.(map[string]any); ok {
+				pruneJSONSchemaInPlaceWithReach(child, depth+1, compactDescs, reach, undo)
+			}
+		}
+	}
+	switch items := node["items"].(type) {
+	case map[string]any:
 		pruneJSONSchemaInPlaceWithReach(items, depth+1, compactDescs, reach, undo)
+	case []any:
+		for _, rawItem := range items {
+			if itemMap, ok := rawItem.(map[string]any); ok {
+				pruneJSONSchemaInPlaceWithReach(itemMap, depth+1, compactDescs, reach, undo)
+			}
+		}
 	}
 	if addl, ok := node["additionalProperties"].(map[string]any); ok {
 		pruneJSONSchemaInPlaceWithReach(addl, depth+1, compactDescs, reach, undo)

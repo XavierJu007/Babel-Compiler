@@ -83,7 +83,7 @@ func locateTopLevelJSONFieldSpan(raw []byte, key string) (start, end int, ok boo
 		if pos >= len(raw) || raw[pos] != '"' {
 			return 0, 0, false
 		}
-		kEnd, kOK := scanJSONStringEnd(raw, pos)
+		kEnd, kOK := scanJSONStringEndValidUTF8(raw, pos)
 		if !kOK {
 			return 0, 0, false
 		}
@@ -99,7 +99,7 @@ func locateTopLevelJSONFieldSpan(raw []byte, key string) (start, end int, ok boo
 		if valStart >= len(raw) {
 			return 0, 0, false
 		}
-		valEnd, vOK := skipJSONValue(raw, valStart)
+		valEnd, vOK := skipJSONValueValidUTF8(raw, valStart)
 		if !vOK {
 			return 0, 0, false
 		}
@@ -286,6 +286,84 @@ func scanJSONStringEnd(b []byte, start int) (int, bool) {
 	return 0, false
 }
 
+// scanJSONStringEndValidUTF8 scans a JSON string using the same 8-byte SWAR fast
+// path as scanJSONStringEnd, while validating UTF-8 whenever any byte >= 0x80 is
+// encountered so raw invalid UTF-8 never slips into skipped json.RawMessage spans.
+func scanJSONStringEndValidUTF8(b []byte, start int) (int, bool) {
+	n := len(b)
+	if start >= n || b[start] != '"' {
+		return 0, false
+	}
+	const (
+		swarLo        = 0x0101010101010101
+		swarHi        = 0x8080808080808080
+		swarQuote     = 0x2222222222222222
+		swarBackslash = 0x5c5c5c5c5c5c5c5c
+		swarCtrl      = 0x2020202020202020
+	)
+	pos := start + 1
+	hasHigh := false
+	for pos < n {
+		var hiAcc uint64
+		for pos+8 <= n {
+			w := binary.LittleEndian.Uint64(b[pos:])
+			q := w ^ swarQuote
+			bs := w ^ swarBackslash
+			mask := (((w - swarCtrl) &^ w) | ((q - swarLo) &^ q) | ((bs - swarLo) &^ bs)) & swarHi
+			if mask != 0 {
+				off := bits.TrailingZeros64(mask) >> 3
+				if off > 0 {
+					hiAcc |= w & ((uint64(1) << (off * 8)) - 1)
+				}
+				pos += off
+				break
+			}
+			hiAcc |= w
+			pos += 8
+		}
+		if hiAcc&swarHi != 0 {
+			hasHigh = true
+		}
+		if pos >= n {
+			return 0, false
+		}
+		c := b[pos]
+		if c == '"' {
+			if hasHigh && !utf8.Valid(b[start+1:pos]) {
+				return 0, false
+			}
+			return pos + 1, true
+		}
+		if c == '\\' {
+			if pos+1 >= n {
+				return 0, false
+			}
+			switch b[pos+1] {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				pos += 2
+			case 'u':
+				if pos+5 >= n ||
+					!isJSONHexDigit(b[pos+2]) || !isJSONHexDigit(b[pos+3]) ||
+					!isJSONHexDigit(b[pos+4]) || !isJSONHexDigit(b[pos+5]) {
+					return 0, false
+				}
+				pos += 6
+			default:
+				return 0, false
+			}
+			continue
+		}
+		if c < 0x20 {
+			return 0, false
+		}
+		if c >= 0x80 {
+			hasHigh = true
+		}
+		pos++
+	}
+	return 0, false
+}
+
 func decodeJSONStringToken(tok []byte) (string, bool) {
 	if len(tok) < 2 || tok[0] != '"' || tok[len(tok)-1] != '"' {
 		return "", false
@@ -346,10 +424,14 @@ func skipJSONNumber(b []byte, pos int) (int, bool) {
 }
 
 func skipJSONValue(b []byte, pos int) (int, bool) {
-	return skipJSONValueDepth(b, pos, 0)
+	return skipJSONValueDepth(b, pos, 0, false)
 }
 
-func skipJSONValueDepth(b []byte, pos, depth int) (int, bool) {
+func skipJSONValueValidUTF8(b []byte, pos int) (int, bool) {
+	return skipJSONValueDepth(b, pos, 0, true)
+}
+
+func skipJSONValueDepth(b []byte, pos, depth int, strictUTF8 bool) (int, bool) {
 	if depth > maxJSONSkipDepth {
 		return 0, false
 	}
@@ -359,6 +441,9 @@ func skipJSONValueDepth(b []byte, pos, depth int) (int, bool) {
 	}
 	switch b[pos] {
 	case '"':
+		if strictUTF8 {
+			return scanJSONStringEndValidUTF8(b, pos)
+		}
 		return scanJSONStringEnd(b, pos)
 	case '{':
 		pos = skipJSONWhitespace(b, pos+1)
@@ -373,7 +458,13 @@ func skipJSONValueDepth(b []byte, pos, depth int) (int, bool) {
 			if pos >= len(b) || b[pos] != '"' {
 				return 0, false
 			}
-			kEnd, ok := scanJSONStringEnd(b, pos)
+			var kEnd int
+			var ok bool
+			if strictUTF8 {
+				kEnd, ok = scanJSONStringEndValidUTF8(b, pos)
+			} else {
+				kEnd, ok = scanJSONStringEnd(b, pos)
+			}
 			if !ok {
 				return 0, false
 			}
@@ -381,7 +472,7 @@ func skipJSONValueDepth(b []byte, pos, depth int) (int, bool) {
 			if pos >= len(b) || b[pos] != ':' {
 				return 0, false
 			}
-			vEnd, ok := skipJSONValueDepth(b, pos+1, depth+1)
+			vEnd, ok := skipJSONValueDepth(b, pos+1, depth+1, strictUTF8)
 			if !ok {
 				return 0, false
 			}
@@ -407,7 +498,7 @@ func skipJSONValueDepth(b []byte, pos, depth int) (int, bool) {
 			return pos + 1, true
 		}
 		for {
-			vEnd, ok := skipJSONValueDepth(b, pos, depth+1)
+			vEnd, ok := skipJSONValueDepth(b, pos, depth+1, strictUTF8)
 			if !ok {
 				return 0, false
 			}

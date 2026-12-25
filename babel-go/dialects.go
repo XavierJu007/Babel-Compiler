@@ -9,6 +9,7 @@ import (
 	"sync"
 	"unicode"
 	"unicode/utf8"
+	"unsafe"
 )
 
 const defaultDialectName = "mixed"
@@ -131,37 +132,276 @@ func isEnglishOnlySource(text string) bool {
 	return hasASCIIAlpha
 }
 
-// isEnglishDominantSource returns true when text contains ASCII letters and
-// fewer than 3 CJK runes or <= 10% CJK runes among letter runes, so a few
-// quoted CJK literals inside an English prompt do not flip the compiler
-// and domain guidance into Chinese mode.
+// isEnglishDominantSource returns true when natural-language prose outside
+// fenced/inline code blocks, JSON literals, and technical identifiers is
+// overwhelmingly English (ASCII letters dominating ALL non-ASCII script letters,
+// not just CJK). This prevents Chinese technical prompts with code/JSON snippets,
+// short Chinese phrases like "禁用 HTTP", and Russian/Arabic prompts containing
+// "JSON" from flipping into 100% English mode.
 func isEnglishDominantSource(text string) bool {
-	hasASCIIAlpha := false
-	letterRunes := 0
-	cjkRunes := 0
+	if text == "" {
+		return false
+	}
+	rawASCIIAlpha := false
+	rawNonASCIILetters := 0
 	for i := 0; i < len(text); {
 		b := text[i]
 		if b < utf8.RuneSelf {
 			if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
-				hasASCIIAlpha = true
-				letterRunes++
+				rawASCIIAlpha = true
 			}
 			i++
 			continue
 		}
 		r, size := utf8.DecodeRuneInString(text[i:])
-		if unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r) || unicode.Is(unicode.Hangul, r) {
-			cjkRunes++
-			letterRunes++
-		} else if unicode.IsLetter(r) {
-			letterRunes++
+		if unicode.IsLetter(r) {
+			rawNonASCIILetters++
 		}
 		i += size
 	}
-	if !hasASCIIAlpha {
+	if !rawASCIIAlpha {
 		return false
 	}
-	return cjkRunes < 3 || cjkRunes*10 <= letterRunes
+	if rawNonASCIILetters == 0 {
+		return true
+	}
+
+	rawBytes := unsafe.Slice(unsafe.StringData(text), len(text))
+	n := len(text)
+	natASCIILetters := 0
+	nonASCIILetters := 0
+
+	atLineStart := true
+	i := 0
+	for i < n {
+		// 1. Skip Markdown fenced code blocks (``` or ~~~ at start of line).
+		if atLineStart {
+			j := i
+			for j < n && (text[j] == ' ' || text[j] == '\t') {
+				j++
+			}
+			if j+2 < n && (text[j] == '`' || text[j] == '~') {
+				fenceChar := text[j]
+				fenceLen := 0
+				for j+fenceLen < n && text[j+fenceLen] == fenceChar {
+					fenceLen++
+				}
+				if fenceLen >= 3 {
+					// Advance to end of opening fence line.
+					i = j + fenceLen
+					for i < n && text[i] != '\n' {
+						i++
+					}
+					if i < n {
+						i++ // skip '\n'
+					}
+					// Scan until matching closing fence line or EOF.
+					for i < n {
+						lineStart := i
+						for i < n && text[i] != '\n' {
+							i++
+						}
+						lineEnd := i
+						if i < n {
+							i++ // skip '\n'
+						}
+						k := lineStart
+						for k < lineEnd && (text[k] == ' ' || text[k] == '\t') {
+							k++
+						}
+						closeLen := 0
+						for k+closeLen < lineEnd && text[k+closeLen] == fenceChar {
+							closeLen++
+						}
+						if closeLen >= fenceLen {
+							rest := k + closeLen
+							for rest < lineEnd && (text[rest] == ' ' || text[rest] == '\t' || text[rest] == '\r') {
+								rest++
+							}
+							if rest == lineEnd {
+								break
+							}
+						}
+					}
+					atLineStart = true
+					continue
+				}
+			}
+		}
+
+		b := text[i]
+		if b == '\n' {
+			atLineStart = true
+			i++
+			continue
+		}
+		if b == ' ' || b == '\t' || b == '\r' {
+			i++
+			continue
+		}
+		atLineStart = false
+
+		// 2. Skip inline code spans (`...` or ``...``) when properly closed.
+		if b == '`' {
+			ticks := 0
+			for i+ticks < n && text[i+ticks] == '`' {
+				ticks++
+			}
+			if closeIdx := findInlineCodeClose(text, i+ticks, ticks); closeIdx >= 0 {
+				i = closeIdx + ticks
+				continue
+			}
+			i += ticks
+			continue
+		}
+
+		// 3. Skip inline JSON objects and arrays ({...} / [...]).
+		if b == '{' || b == '[' {
+			if end, ok := skipJSONValue(rawBytes, i); ok && end > i {
+				// Update atLineStart if the skipped JSON ended right before a newline.
+				i = end
+				continue
+			}
+			i++
+			continue
+		}
+
+		// 4. Count non-ASCII script letters (CJK, Cyrillic, Arabic, Hebrew, Devanagari, etc.).
+		if b >= utf8.RuneSelf {
+			r, size := utf8.DecodeRuneInString(text[i:])
+			if unicode.IsLetter(r) {
+				nonASCIILetters++
+			}
+			i += size
+			continue
+		}
+
+		// 5. Scan contiguous ASCII token and filter out technical identifiers/paths/acronyms.
+		if isASCIITokenChar(b) {
+			start := i
+			for i < n && text[i] < utf8.RuneSelf && isASCIITokenChar(text[i]) {
+				i++
+			}
+			tok := text[start:i]
+			natASCIILetters += countNaturalEnglishTokenLetters(tok)
+			continue
+		}
+
+		i++
+	}
+
+	if natASCIILetters == 0 {
+		return false
+	}
+	if nonASCIILetters == 0 {
+		return true
+	}
+	return nonASCIILetters*10 <= natASCIILetters
+}
+
+func findInlineCodeClose(text string, start, ticks int) int {
+	n := len(text)
+	for i := start; i < n; {
+		if text[i] == '\n' {
+			// Do not let an unclosed backtick swallow across a blank line.
+			if i+1 < n && text[i+1] == '\n' {
+				return -1
+			}
+			i++
+			continue
+		}
+		if text[i] == '`' {
+			run := 0
+			for i+run < n && text[i+run] == '`' {
+				run++
+			}
+			if run == ticks {
+				return i
+			}
+			i += run
+			continue
+		}
+		i++
+	}
+	return -1
+}
+
+func isASCIITokenChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') ||
+		(b >= 'A' && b <= 'Z') ||
+		(b >= '0' && b <= '9') ||
+		b == '_' || b == '-' || b == '/' || b == '\\' ||
+		b == '.' || b == ':' || b == '@' || b == '$' ||
+		b == '#' || b == '%' || b == '\''
+}
+
+func countNaturalEnglishTokenLetters(tok string) int {
+	// Trim sentence-edge punctuation that may touch an English word (e.g. "payloads.", "rules:", "'hello'").
+	for len(tok) > 0 {
+		c := tok[0]
+		if c == '\'' || c == ':' {
+			tok = tok[1:]
+		} else {
+			break
+		}
+	}
+	for len(tok) > 0 {
+		c := tok[len(tok)-1]
+		if c == '.' || c == ':' || c == '\'' {
+			tok = tok[:len(tok)-1]
+		} else {
+			break
+		}
+	}
+	if len(tok) == 0 {
+		return 0
+	}
+	// Leading/trailing hyphen (CLI flags like "--strict", "-v") or leading "." (".png", ".svg").
+	if tok[0] == '-' || tok[len(tok)-1] == '-' || tok[0] == '.' {
+		return 0
+	}
+	letters := 0
+	upper := 0
+	lower := 0
+	hasMidUpper := false
+	hasHyphen := false
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		switch {
+		case c >= 'a' && c <= 'z':
+			letters++
+			lower++
+		case c >= 'A' && c <= 'Z':
+			letters++
+			upper++
+			if i > 0 {
+				hasMidUpper = true
+			}
+		case c == '\'':
+			// Contractions/possessives like "don't", "user's".
+		case c == '-':
+			hasHyphen = true
+		default:
+			// Digits, '_', '/', '\', internal '.', internal ':', '@', '$', '#', '%' -> technical token.
+			return 0
+		}
+	}
+	if letters == 0 {
+		return 0
+	}
+	// camelCase / PascalCase (e.g. TypeScript, PostgreSQL, httpStatus, ContentType).
+	if hasMidUpper && lower > 0 {
+		return 0
+	}
+	// ALL-CAPS acronyms/constants of length >= 2 (e.g. HTTP, JSON, API, POST, HMAC, READ-ONLY).
+	if letters >= 2 && lower == 0 {
+		return 0
+	}
+	// Hyphenated tokens containing any uppercase (e.g. X-Request-Id, Content-Type).
+	if hasHyphen && upper > 0 {
+		return 0
+	}
+	return letters
 }
 
 var (
