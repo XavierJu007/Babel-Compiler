@@ -170,6 +170,31 @@ func geminiResolveTargetURL(r *http.Request, p Profile) (string, error) {
 	return targetURL, nil
 }
 
+var geminiNonTextPartKeys = []string{
+	"inlineData", "inline_data",
+	"fileData", "file_data",
+	"functionCall", "function_call",
+	"functionResponse", "function_response",
+	"executableCode", "executable_code",
+	"codeExecutionResult", "code_execution_result",
+	"thoughtSignature", "thought_signature",
+}
+
+func geminiPartHasThoughtSignature(part map[string]any) bool {
+	if part == nil {
+		return false
+	}
+	for _, sigKey := range []string{"thoughtSignature", "thought_signature"} {
+		if v, exists := part[sigKey]; exists && v != nil {
+			if s, ok := v.(string); ok && s == "" {
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
 func geminiPartIsText(part map[string]any) (string, bool) {
 	if part == nil {
 		return "", false
@@ -177,13 +202,57 @@ func geminiPartIsText(part map[string]any) (string, bool) {
 	if thought, ok := part["thought"].(bool); ok && thought {
 		return "", false
 	}
-	for _, nonTextKey := range []string{"inlineData", "fileData", "functionCall", "functionResponse", "executableCode", "codeExecutionResult"} {
+	for _, nonTextKey := range geminiNonTextPartKeys {
 		if _, exists := part[nonTextKey]; exists {
 			return "", false
 		}
 	}
 	txt, ok := part["text"].(string)
 	return txt, ok
+}
+
+func collectGeminiMCPContentSlice(
+	ctx context.Context,
+	contentArr []any,
+	basePath []jsonPathStep,
+	canCompact, skipCacheControl bool,
+	encoding, distillMode string,
+	epoch int,
+	skipLocal bool,
+	turnNum, slotGroup int,
+	callID, toolName string,
+	toolTracker *proxyToolResultTracker,
+	blocks *[]proxyTextBlock,
+	estOrig, estComp *int,
+) {
+	for subIdx, rawSub := range contentArr {
+		subMap, ok := rawSub.(map[string]any)
+		if !ok {
+			accumulateRawJSONValueTokensWithContext(ctx, rawSub, encoding, estOrig, estComp)
+			continue
+		}
+		subType, _ := subMap["type"].(string)
+		if subType == "text" {
+			if txt, ok := subMap["text"].(string); ok {
+				subProtected := !canCompact || (skipCacheControl && hasCacheControl(subMap)) || geminiPartHasThoughtSignature(subMap)
+				if !subProtected {
+					targetSub := subMap
+					prevLen := len(*blocks)
+					appendProxyToolResultBlockWithEpochContext(ctx, blocks, toolTracker, txt, encoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, func(v string) { targetSub["text"] = v }, estOrig, estComp)
+					setLastBlockJSONPath(blocks, prevLen, appendJSONPath(basePath, jsonIdxStep(subIdx), jsonKeyStep("text"))...)
+				} else {
+					t := countProxyTokensContext(ctx, txt, encoding)
+					*estOrig += t
+					*estComp += t
+					toolTracker.record(txt, turnNum, slotGroup, callID, toolName, "", -1)
+				}
+				continue
+			}
+		}
+		if subType != "image" && subType != "audio" {
+			accumulateRawJSONValueTokensWithContext(ctx, subMap, encoding, estOrig, estComp)
+		}
+	}
 }
 
 func collectGeminiSystemParts(sysObj map[string]any, skipProtect bool, encoding string, protected *bool, blocks *[]proxyTextBlock, estOrig, estComp *int) {
@@ -205,6 +274,11 @@ func collectGeminiSystemPartsWithContext(ctx context.Context, sysKey string, sys
 		}
 		txt, ok := geminiPartIsText(partMap)
 		if !ok {
+			if rawTxt, hasTxt := partMap["text"].(string); hasTxt && rawTxt != "" {
+				t := countProxyTokensContext(ctx, rawTxt, encoding)
+				*estOrig += t
+				*estComp += t
+			}
 			continue
 		}
 		if skipProtect {
@@ -343,51 +417,126 @@ var geminiProxyAdapter = proxyProtocolAdapter{
 						fnResp, hasFnResp = partMap[fnRespKey].(map[string]any)
 					}
 					if hasFnResp {
+						slotGroup++
+						callID, _ := fnResp["id"].(string)
+						toolName, _ := fnResp["name"].(string)
+						turnNum := toolTurnNums[idx]
+						partSigned := geminiPartHasThoughtSignature(partMap) || geminiPartHasThoughtSignature(fnResp)
+						canCompact := opts.compressToolResults && !cachedProtected && !protectedToolTurns[idx] && !partSigned
+						epoch := 0
+						distillMode := ""
+						skipLocal := false
+						if canCompact {
+							epoch = distillableToolEpochs[idx]
+							if epoch > 0 {
+								distillMode = opts.toolResultDistill
+							}
+							skipLocal = opts.toolResultDistill == "epoch" && epoch == 0
+						}
+						fnRespBasePath := []jsonPathStep{jsonKeyStep("contents"), jsonIdxStep(idx), jsonKeyStep("parts"), jsonIdxStep(partIdx), jsonKeyStep(fnRespKey)}
 						if respObj, ok := fnResp["response"].(map[string]any); ok {
-							slotGroup++
-							callID, _ := fnResp["id"].(string)
-							toolName, _ := fnResp["name"].(string)
-							turnNum := toolTurnNums[idx]
 							keys := make([]string, 0, len(respObj))
 							for k := range respObj {
 								keys = append(keys, k)
 							}
 							sort.Strings(keys)
-							if opts.compressToolResults && !cachedProtected && !protectedToolTurns[idx] {
-								epoch := distillableToolEpochs[idx]
-								distillMode := ""
-								if epoch > 0 {
-									distillMode = opts.toolResultDistill
-								}
-								skipLocal := opts.toolResultDistill == "epoch" && epoch == 0
-								for _, k := range keys {
-									if strVal, ok := respObj[k].(string); ok {
+							for _, k := range keys {
+								switch fieldVal := respObj[k].(type) {
+								case string:
+									if canCompact {
 										targetObj := respObj
 										fieldKey := k
 										prevLen := len(*blocks)
-										appendProxyToolResultBlockWithEpochContext(opts.ctx, blocks, toolTracker, strVal, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, func(v string) { targetObj[fieldKey] = v }, estOrig, estComp)
-										setLastBlockJSONPath(blocks, prevLen, jsonKeyStep("contents"), jsonIdxStep(idx), jsonKeyStep("parts"), jsonIdxStep(partIdx), jsonKeyStep(fnRespKey), jsonKeyStep("response"), jsonKeyStep(fieldKey))
+										appendProxyToolResultBlockWithEpochContext(opts.ctx, blocks, toolTracker, fieldVal, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, func(v string) { targetObj[fieldKey] = v }, estOrig, estComp)
+										setLastBlockJSONPath(blocks, prevLen, appendJSONPath(fnRespBasePath, jsonKeyStep("response"), jsonKeyStep(fieldKey))...)
 									} else {
-										accumulateRawJSONValueTokensWithContext(opts.ctx, respObj[k], opts.tokenEncoding, estOrig, estComp)
-									}
-								}
-							} else {
-								for _, k := range keys {
-									if strVal, ok := respObj[k].(string); ok {
-										t := countProxyTokensContext(opts.ctx, strVal, opts.tokenEncoding)
+										t := countProxyTokensContext(opts.ctx, fieldVal, opts.tokenEncoding)
 										*estOrig += t
 										*estComp += t
-										toolTracker.record(strVal, turnNum, slotGroup, callID, toolName, "", -1)
-									} else {
-										accumulateRawJSONValueTokensWithContext(opts.ctx, respObj[k], opts.tokenEncoding, estOrig, estComp)
+										toolTracker.record(fieldVal, turnNum, slotGroup, callID, toolName, "", -1)
 									}
+								case map[string]any:
+									if k == "result" {
+										if contentArr, okContent := fieldVal["content"].([]any); okContent {
+											resKeys := make([]string, 0, len(fieldVal))
+											for rk := range fieldVal {
+												resKeys = append(resKeys, rk)
+											}
+											sort.Strings(resKeys)
+											for _, rk := range resKeys {
+												if rk == "content" {
+													collectGeminiMCPContentSlice(opts.ctx, contentArr, appendJSONPath(fnRespBasePath, jsonKeyStep("response"), jsonKeyStep("result"), jsonKeyStep("content")), canCompact, opts.skipCacheControl, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, toolTracker, blocks, estOrig, estComp)
+												} else {
+													accumulateRawJSONValueTokensWithContext(opts.ctx, fieldVal[rk], opts.tokenEncoding, estOrig, estComp)
+												}
+											}
+											continue
+										}
+									}
+									accumulateRawJSONValueTokensWithContext(opts.ctx, fieldVal, opts.tokenEncoding, estOrig, estComp)
+								case []any:
+									if k == "content" {
+										collectGeminiMCPContentSlice(opts.ctx, fieldVal, appendJSONPath(fnRespBasePath, jsonKeyStep("response"), jsonKeyStep("content")), canCompact, opts.skipCacheControl, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, toolTracker, blocks, estOrig, estComp)
+									} else {
+										accumulateRawJSONValueTokensWithContext(opts.ctx, fieldVal, opts.tokenEncoding, estOrig, estComp)
+									}
+								default:
+									accumulateRawJSONValueTokensWithContext(opts.ctx, fieldVal, opts.tokenEncoding, estOrig, estComp)
+								}
+							}
+						}
+						if fnParts, ok := fnResp["parts"].([]any); ok {
+							for fnPartIdx, rawFnPart := range fnParts {
+								subPartMap, ok := rawFnPart.(map[string]any)
+								if !ok {
+									continue
+								}
+								if txt, isText := geminiPartIsText(subPartMap); isText {
+									if canCompact {
+										targetSub := subPartMap
+										prevLen := len(*blocks)
+										appendProxyToolResultBlockWithEpochContext(opts.ctx, blocks, toolTracker, txt, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, func(v string) { targetSub["text"] = v }, estOrig, estComp)
+										setLastBlockJSONPath(blocks, prevLen, appendJSONPath(fnRespBasePath, jsonKeyStep("parts"), jsonIdxStep(fnPartIdx), jsonKeyStep("text"))...)
+									} else {
+										t := countProxyTokensContext(opts.ctx, txt, opts.tokenEncoding)
+										*estOrig += t
+										*estComp += t
+										toolTracker.record(txt, turnNum, slotGroup, callID, toolName, "", -1)
+									}
+									continue
+								}
+								if rawTxt, hasTxt := subPartMap["text"].(string); hasTxt && rawTxt != "" {
+									t := countProxyTokensContext(opts.ctx, rawTxt, opts.tokenEncoding)
+									*estOrig += t
+									*estComp += t
 								}
 							}
 						}
 						continue
 					}
+					if execCode, ok := partMap["executableCode"]; ok {
+						accumulateRawJSONValueTokensWithContext(opts.ctx, execCode, opts.tokenEncoding, estOrig, estComp)
+						continue
+					}
+					if execCode, ok := partMap["executable_code"]; ok {
+						accumulateRawJSONValueTokensWithContext(opts.ctx, execCode, opts.tokenEncoding, estOrig, estComp)
+						continue
+					}
+					if execRes, ok := partMap["codeExecutionResult"]; ok {
+						accumulateRawJSONValueTokensWithContext(opts.ctx, execRes, opts.tokenEncoding, estOrig, estComp)
+						continue
+					}
+					if execRes, ok := partMap["code_execution_result"]; ok {
+						accumulateRawJSONValueTokensWithContext(opts.ctx, execRes, opts.tokenEncoding, estOrig, estComp)
+						continue
+					}
 					txt, ok := geminiPartIsText(partMap)
 					if !ok {
+						if rawTxt, hasTxt := partMap["text"].(string); hasTxt && rawTxt != "" {
+							t := countProxyTokensContext(opts.ctx, rawTxt, opts.tokenEncoding)
+							*estOrig += t
+							*estComp += t
+						}
 						continue
 					}
 					if !eligible {

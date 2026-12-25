@@ -92,7 +92,185 @@ func accumulateRawJSONValueTokensWithContext(ctx context.Context, val any, encod
 	}
 }
 
+const maxRawContentTokenDepth = 8
+
+func accumulateStringTokenField(ctx context.Context, m map[string]any, key, encoding string, estOrig, estComp *int) {
+	if s, ok := m[key].(string); ok && s != "" {
+		t := countProxyTokensContext(ctx, s, encoding)
+		*estOrig += t
+		*estComp += t
+	}
+}
+
+func accumulateWebSearchItemTokensWithContext(ctx context.Context, item map[string]any, encoding string, estOrig, estComp *int) {
+	if item == nil {
+		return
+	}
+	for _, field := range []string{"title", "url", "page_age", "snippet", "text", "error_code", "message"} {
+		accumulateStringTokenField(ctx, item, field, encoding, estOrig, estComp)
+	}
+}
+
+func accumulateDocumentSourceTokensWithContext(ctx context.Context, src any, encoding string, estOrig, estComp *int, depth int) {
+	if src == nil || depth > maxRawContentTokenDepth {
+		return
+	}
+	switch s := src.(type) {
+	case map[string]any:
+		srcType, _ := s["type"].(string)
+		switch srcType {
+		case "text":
+			accumulateStringTokenField(ctx, s, "data", encoding, estOrig, estComp)
+		case "content":
+			accumulateRawContentTokensWithDepth(ctx, s["content"], encoding, estOrig, estComp, depth+1)
+		case "url":
+			accumulateStringTokenField(ctx, s, "url", encoding, estOrig, estComp)
+		case "base64":
+			return
+		}
+	case json.RawMessage:
+		trimmed := bytes.TrimSpace(s)
+		if len(trimmed) < 2 || trimmed[0] != '{' {
+			return
+		}
+		sc := passthroughScanner{raw: trimmed, pos: 0}
+		var typeS, typeE, dataS, dataE, urlS, urlE, contentS, contentE int
+		hasType, hasData, hasURL, hasContent := false, false, false, false
+		ok := sc.walkObject(func(k []byte) bool {
+			switch {
+			case jsonKeyEquals(k, "type"):
+				if sc.pos < len(trimmed) && trimmed[sc.pos] == '"' {
+					var okS bool
+					typeS, typeE, okS = sc.scanString()
+					hasType = okS
+					return okS
+				}
+				return sc.skipValue()
+			case jsonKeyEquals(k, "data"):
+				if sc.pos < len(trimmed) && trimmed[sc.pos] == '"' {
+					var okS bool
+					dataS, dataE, okS = sc.scanString()
+					hasData = okS
+					return okS
+				}
+				return sc.skipValue()
+			case jsonKeyEquals(k, "url"):
+				if sc.pos < len(trimmed) && trimmed[sc.pos] == '"' {
+					var okS bool
+					urlS, urlE, okS = sc.scanString()
+					hasURL = okS
+					return okS
+				}
+				return sc.skipValue()
+			case jsonKeyEquals(k, "content"):
+				vs := sc.pos
+				if !sc.skipValue() {
+					return false
+				}
+				contentS, contentE, hasContent = vs, sc.pos, true
+				return true
+			default:
+				return sc.skipValue()
+			}
+		})
+		if !ok || !hasType {
+			return
+		}
+		switch {
+		case jsonKeyEquals(trimmed[typeS:typeE], "text"):
+			if hasData && dataE > dataS {
+				if decoded, okDec := decodeJSONStringToken(trimmed[dataS:dataE]); okDec && decoded != "" {
+					t := countProxyTokensContext(ctx, decoded, encoding)
+					*estOrig += t
+					*estComp += t
+				}
+			}
+		case jsonKeyEquals(trimmed[typeS:typeE], "url"):
+			if hasURL && urlE > urlS {
+				if decoded, okDec := decodeJSONStringToken(trimmed[urlS:urlE]); okDec && decoded != "" {
+					t := countProxyTokensContext(ctx, decoded, encoding)
+					*estOrig += t
+					*estComp += t
+				}
+			}
+		case jsonKeyEquals(trimmed[typeS:typeE], "content"):
+			if hasContent && contentE > contentS {
+				if decoded, err := decodeProxyJSONValue(trimmed[contentS:contentE]); err == nil {
+					accumulateRawContentTokensWithDepth(ctx, decoded, encoding, estOrig, estComp, depth+1)
+				}
+			}
+		case jsonKeyEquals(trimmed[typeS:typeE], "base64"):
+			return
+		}
+	}
+}
+
+func accumulateContentBlockTokensWithContext(ctx context.Context, partMap map[string]any, encoding string, estOrig, estComp *int, depth int) {
+	if partMap == nil || depth > maxRawContentTokenDepth {
+		return
+	}
+	pt, _ := partMap["type"].(string)
+	switch pt {
+	case "text", "input_text", "output_text":
+		accumulateStringTokenField(ctx, partMap, "text", encoding, estOrig, estComp)
+	case "thinking":
+		// Keep thinking.signature strictly untouched and uncounted.
+		accumulateStringTokenField(ctx, partMap, "thinking", encoding, estOrig, estComp)
+	case "redacted_thinking":
+		// Keep redacted_thinking.data opaque and strictly unmutated.
+		return
+	case "refusal":
+		accumulateStringTokenField(ctx, partMap, "refusal", encoding, estOrig, estComp)
+	case "tool_use", "server_tool_use":
+		accumulateStringTokenField(ctx, partMap, "name", encoding, estOrig, estComp)
+		accumulateRawJSONValueTokensWithContext(ctx, partMap["input"], encoding, estOrig, estComp)
+	case "mcp_tool_use":
+		accumulateStringTokenField(ctx, partMap, "server_name", encoding, estOrig, estComp)
+		accumulateStringTokenField(ctx, partMap, "name", encoding, estOrig, estComp)
+		accumulateRawJSONValueTokensWithContext(ctx, partMap["input"], encoding, estOrig, estComp)
+	case "tool_result", "mcp_tool_result":
+		switch tc := partMap["content"].(type) {
+		case string, []any:
+			accumulateRawContentTokensWithDepth(ctx, tc, encoding, estOrig, estComp, depth+1)
+		default:
+			accumulateRawJSONValueTokensWithContext(ctx, tc, encoding, estOrig, estComp)
+		}
+	case "web_search_tool_result":
+		switch c := partMap["content"].(type) {
+		case string:
+			t := countProxyTokensContext(ctx, c, encoding)
+			*estOrig += t
+			*estComp += t
+		case []any:
+			for _, elem := range c {
+				if m, ok := elem.(map[string]any); ok {
+					accumulateWebSearchItemTokensWithContext(ctx, m, encoding, estOrig, estComp)
+				}
+			}
+		case map[string]any:
+			accumulateWebSearchItemTokensWithContext(ctx, c, encoding, estOrig, estComp)
+		}
+	case "web_search_result", "web_search_tool_result_error":
+		accumulateWebSearchItemTokensWithContext(ctx, partMap, encoding, estOrig, estComp)
+	case "search_result":
+		accumulateStringTokenField(ctx, partMap, "title", encoding, estOrig, estComp)
+		accumulateStringTokenField(ctx, partMap, "source", encoding, estOrig, estComp)
+		accumulateRawContentTokensWithDepth(ctx, partMap["content"], encoding, estOrig, estComp, depth+1)
+	case "document":
+		accumulateStringTokenField(ctx, partMap, "title", encoding, estOrig, estComp)
+		accumulateStringTokenField(ctx, partMap, "context", encoding, estOrig, estComp)
+		accumulateDocumentSourceTokensWithContext(ctx, partMap["source"], encoding, estOrig, estComp, depth)
+	}
+}
+
 func accumulateRawContentTokensWithContext(ctx context.Context, content any, encoding string, estOrig, estComp *int) {
+	accumulateRawContentTokensWithDepth(ctx, content, encoding, estOrig, estComp, 0)
+}
+
+func accumulateRawContentTokensWithDepth(ctx context.Context, content any, encoding string, estOrig, estComp *int, depth int) {
+	if content == nil || depth > maxRawContentTokenDepth {
+		return
+	}
 	switch c := content.(type) {
 	case string:
 		t := countProxyTokensContext(ctx, c, encoding)
@@ -100,35 +278,11 @@ func accumulateRawContentTokensWithContext(ctx context.Context, content any, enc
 		*estComp += t
 	case []any:
 		for _, part := range c {
+			if ctx != nil && ctx.Err() != nil {
+				return
+			}
 			if partMap, ok := part.(map[string]any); ok {
-				pt, _ := partMap["type"].(string)
-				switch pt {
-				case "text", "input_text", "output_text":
-					if txt, ok := partMap["text"].(string); ok {
-						t := countProxyTokensContext(ctx, txt, encoding)
-						*estOrig += t
-						*estComp += t
-					}
-				case "thinking":
-					if thinking, ok := partMap["thinking"].(string); ok {
-						t := countProxyTokensContext(ctx, thinking, encoding)
-						*estOrig += t
-						*estComp += t
-					}
-				case "refusal":
-					if refusal, ok := partMap["refusal"].(string); ok {
-						t := countProxyTokensContext(ctx, refusal, encoding)
-						*estOrig += t
-						*estComp += t
-					}
-				case "tool_use":
-					if name, ok := partMap["name"].(string); ok && name != "" {
-						t := countProxyTokensContext(ctx, name, encoding)
-						*estOrig += t
-						*estComp += t
-					}
-					accumulateRawJSONValueTokensWithContext(ctx, partMap["input"], encoding, estOrig, estComp)
-				}
+				accumulateContentBlockTokensWithContext(ctx, partMap, encoding, estOrig, estComp, depth)
 			}
 		}
 	}

@@ -2467,8 +2467,19 @@ func extractProxyPromptSegments(protocol string, payload map[string]any) (primar
 					continue
 				}
 				itemType, _ := im["type"].(string)
-				if itemType == "function_call_output" {
+				if isResponsesToolOutputType(itemType) || itemType == "mcp_call" {
 					collectPromptTextFromContent("tool_result", im["output"], &fallback)
+					if outArr, ok := im["output"].([]any); ok {
+						for _, elem := range outArr {
+							if em, ok := elem.(map[string]any); ok {
+								for _, streamKey := range []string{"stdout", "stderr"} {
+									if s, ok := em[streamKey].(string); ok {
+										appendPromptSegment(&fallback, "tool_result", s)
+									}
+								}
+							}
+						}
+					}
 					continue
 				}
 				if itemType != "" && itemType != "message" {

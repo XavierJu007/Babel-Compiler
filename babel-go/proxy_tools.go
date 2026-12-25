@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"unicode"
 	"unicode/utf8"
 	"unsafe"
 
@@ -170,6 +171,34 @@ func protectedOpenAIChatToolIndices(msgs []any, keepRecent int) map[int]bool {
 	return protectedIndicesFromLogicalTurns(openAIChatLogicalTurns(msgs), keepRecent)
 }
 
+func isResponsesToolCallType(itemType string) bool {
+	switch itemType {
+	case "function_call", "local_shell_call", "shell_call", "custom_tool_call", "apply_patch_call":
+		return true
+	default:
+		return false
+	}
+}
+
+func isResponsesToolOutputType(itemType string) bool {
+	switch itemType {
+	case "function_call_output", "local_shell_call_output", "shell_call_output", "custom_tool_call_output", "apply_patch_call_output":
+		return true
+	default:
+		return false
+	}
+}
+
+func responsesToolCallID(itemMap map[string]any) string {
+	if cid, ok := itemMap["call_id"].(string); ok && cid != "" {
+		return cid
+	}
+	if id, ok := itemMap["id"].(string); ok && id != "" {
+		return id
+	}
+	return ""
+}
+
 func responsesLogicalTurns(items []any) []logicalToolTurn {
 	turns := make([]logicalToolTurn, 0, len(items))
 	pendingBatchByID := make(map[string]int)
@@ -184,8 +213,12 @@ func responsesLogicalTurns(items []any) []logicalToolTurn {
 			continue
 		}
 		itemType, _ := itemMap["type"].(string)
-		switch itemType {
-		case "function_call":
+		switch {
+		case itemType == "reasoning":
+			// Reasoning items accompany model turns and must neither fragment
+			// parallel tool call/output batches nor erode keep_recent_turns.
+			continue
+		case isResponsesToolCallType(itemType):
 			if !inCallRun {
 				nextBatchID++
 				inCallRun = true
@@ -193,10 +226,10 @@ func responsesLogicalTurns(items []any) []logicalToolTurn {
 			} else {
 				turns[len(turns)-1].indices = append(turns[len(turns)-1].indices, i)
 			}
-			if cid, ok := itemMap["call_id"].(string); ok && cid != "" {
+			if cid := responsesToolCallID(itemMap); cid != "" {
 				pendingBatchByID[cid] = nextBatchID
 			}
-		case "function_call_output":
+		case isResponsesToolOutputType(itemType):
 			inCallRun = false
 			cid, _ := itemMap["call_id"].(string)
 			if cid != "" {
@@ -210,6 +243,13 @@ func responsesLogicalTurns(items []any) []logicalToolTurn {
 					continue
 				}
 			}
+			if len(turns) > 0 && turns[len(turns)-1].isToolBatch {
+				turns[len(turns)-1].indices = append(turns[len(turns)-1].indices, i)
+			} else {
+				turns = append(turns, logicalToolTurn{indices: []int{i}, isToolBatch: true})
+			}
+		case itemType == "mcp_call":
+			inCallRun = false
 			if len(turns) > 0 && turns[len(turns)-1].isToolBatch {
 				turns[len(turns)-1].indices = append(turns[len(turns)-1].indices, i)
 			} else {
@@ -945,6 +985,12 @@ func recordProtectedToolContentToTracker(tracker *proxyToolResultTracker, conten
 					if txt, ok := partMap["text"].(string); ok {
 						tracker.record(txt, turnIndex, slotGroup, callID, toolName, "", -1)
 					}
+				} else if pt == "" {
+					for _, k := range []string{"stdout", "stderr"} {
+						if txt, ok := partMap[k].(string); ok {
+							tracker.record(txt, turnIndex, slotGroup, callID, toolName, "", -1)
+						}
+					}
 				}
 			}
 		}
@@ -1309,12 +1355,19 @@ func messageHasCacheControl(msgMap map[string]any) bool {
 			}
 		}
 	}
+	if tools, ok := msgMap["tools"].([]any); ok {
+		for _, rawTool := range tools {
+			if toolMap, ok := rawTool.(map[string]any); ok && toolHasCacheControl(toolMap) {
+				return true
+			}
+		}
+	}
 	return false
 }
 
 var (
 	openAIFunctionSchemaKeys  = []string{"parameters"}
-	topLevelToolSchemaKeys    = []string{"input_schema", "parameters", "parametersJsonSchema", "parameters_json_schema"}
+	topLevelToolSchemaKeys    = []string{"input_schema", "inputSchema", "parameters", "parametersJsonSchema", "parameters_json_schema"}
 	functionDeclListKeys      = []string{"functionDeclarations", "function_declarations"}
 	functionDeclSchemaKeys    = []string{"parameters", "parametersJsonSchema", "parameters_json_schema"}
 	schemaSingleChildKeywords = []string{
@@ -1594,28 +1647,84 @@ func lastCachedToolIndex(tools []any) int {
 	return lastCachedIdx
 }
 
+func isToolHolderStrict(holder map[string]any) bool {
+	if holder == nil {
+		return false
+	}
+	v, ok := holder["strict"].(bool)
+	return ok && v
+}
+
 func visitSingleToolSchemas(rawTool any, stopOnFirst bool, fn func(map[string]any) bool) bool {
+	return visitSingleToolSchemasWithStrict(rawTool, stopOnFirst, func(schema map[string]any, _ bool) bool {
+		return fn(schema)
+	})
+}
+
+func visitSingleToolSchemasWithStrict(rawTool any, stopOnFirst bool, fn func(map[string]any, bool) bool) bool {
+	toolMap, ok := rawTool.(map[string]any)
+	if !ok {
+		return false
+	}
+	outerStrict := isToolHolderStrict(toolMap)
 	matched := false
-	if walkSingleTool(rawTool, false, nil, func(_ string, schema map[string]any) bool {
-		if schema != nil && fn(schema) {
-			matched = true
-			return stopOnFirst
+	if fnMap, ok := toolMap["function"].(map[string]any); ok {
+		strict := outerStrict || isToolHolderStrict(fnMap)
+		if params, ok := fnMap["parameters"].(map[string]any); ok && params != nil {
+			if fn(params, strict) {
+				return true
+			}
 		}
 		return false
-	}) {
-		return true
+	}
+	for _, schemaKey := range topLevelToolSchemaKeys {
+		if schema, ok := toolMap[schemaKey].(map[string]any); ok && schema != nil {
+			if fn(schema, outerStrict) {
+				matched = true
+				if stopOnFirst {
+					return true
+				}
+			}
+		}
+	}
+	for _, declKey := range functionDeclListKeys {
+		if decls, ok := toolMap[declKey].([]any); ok {
+			for _, rawDecl := range decls {
+				declMap, ok := rawDecl.(map[string]any)
+				if !ok {
+					continue
+				}
+				declStrict := outerStrict || isToolHolderStrict(declMap)
+				for _, schemaKey := range functionDeclSchemaKeys {
+					if params, ok := declMap[schemaKey].(map[string]any); ok && params != nil {
+						if fn(params, declStrict) {
+							matched = true
+							if stopOnFirst {
+								return true
+							}
+						}
+					}
+				}
+			}
+		}
 	}
 	return matched
 }
 
 func visitToolsListSchemas(tools []any, skipCacheControl, stopOnFirst bool, fn func(map[string]any) bool) bool {
+	return visitToolsListSchemasWithStrict(tools, skipCacheControl, stopOnFirst, func(schema map[string]any, _ bool) bool {
+		return fn(schema)
+	})
+}
+
+func visitToolsListSchemasWithStrict(tools []any, skipCacheControl, stopOnFirst bool, fn func(map[string]any, bool) bool) bool {
 	startIdx := 0
 	if skipCacheControl {
 		startIdx = lastCachedToolIndex(tools) + 1
 	}
 	matched := false
 	for i := startIdx; i < len(tools); i++ {
-		if visitSingleToolSchemas(tools[i], stopOnFirst, fn) {
+		if visitSingleToolSchemasWithStrict(tools[i], stopOnFirst, fn) {
 			if stopOnFirst {
 				return true
 			}
@@ -2182,15 +2291,98 @@ func isPrunableAnchor(node map[string]any, reach *schemaReachability) bool {
 	return false
 }
 
+func tokenizeSchemaIdent(s string) ([]string, bool) {
+	runes := []rune(s)
+	var tokens []string
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			tokens = append(tokens, string(cur))
+			cur = cur[:0]
+		}
+	}
+	for i, r := range runes {
+		if r == '_' || r == '-' || unicode.IsSpace(r) {
+			flush()
+			continue
+		}
+		isLetter := unicode.IsLetter(r)
+		isDigit := unicode.IsDigit(r)
+		if !isLetter && !isDigit {
+			return nil, false
+		}
+		if len(cur) > 0 {
+			prev := runes[i-1]
+			prevLower := unicode.IsLower(prev)
+			prevUpper := unicode.IsUpper(prev)
+			prevDigit := unicode.IsDigit(prev)
+			currUpper := unicode.IsUpper(r)
+			nextLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
+			if (prevLower && currUpper) ||
+				(prevUpper && currUpper && nextLower) ||
+				(prevDigit && isLetter) ||
+				(!prevDigit && isDigit) {
+				flush()
+			}
+		}
+		cur = append(cur, unicode.ToLower(r))
+	}
+	flush()
+	if len(tokens) == 0 {
+		return nil, false
+	}
+	return tokens, true
+}
+
+func isRedundantPropertyTitle(propKey, title string) bool {
+	trimmedKey := strings.TrimSpace(propKey)
+	trimmedTitle := strings.TrimSpace(title)
+	if trimmedKey == "" || trimmedTitle == "" {
+		return false
+	}
+	if strings.EqualFold(trimmedKey, trimmedTitle) {
+		return true
+	}
+	keyTokens, okKey := tokenizeSchemaIdent(trimmedKey)
+	if !okKey {
+		return false
+	}
+	titleTokens, okTitle := tokenizeSchemaIdent(trimmedTitle)
+	if !okTitle || len(keyTokens) != len(titleTokens) {
+		return false
+	}
+	for i := range keyTokens {
+		if keyTokens[i] != titleTokens[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func isPrunableSchemaTitle(title, propKey string) bool {
+	trimmed := strings.TrimSpace(title)
+	if trimmed == "" {
+		return true
+	}
+	if propKey == "" {
+		return false
+	}
+	return isRedundantPropertyTitle(propKey, trimmed)
+}
+
 func pruneJSONSchemaCOW(node map[string]any, depth int, compactDescs bool) (map[string]any, bool) {
+	return pruneJSONSchemaCOWWithStrict(node, depth, compactDescs, false)
+}
+
+func pruneJSONSchemaCOWWithStrict(node map[string]any, depth int, compactDescs, strict bool) (map[string]any, bool) {
 	var reach *schemaReachability
 	if depth == 0 {
 		reach = computeSchemaReachability(node)
 	}
-	return pruneJSONSchemaCOWWithReach(node, depth, compactDescs, reach)
+	return pruneJSONSchemaCOWWithReach(node, depth, compactDescs, strict, "", reach)
 }
 
-func pruneJSONSchemaCOWWithReach(node map[string]any, depth int, compactDescs bool, reach *schemaReachability) (map[string]any, bool) {
+func pruneJSONSchemaCOWWithReach(node map[string]any, depth int, compactDescs, strict bool, propKey string, reach *schemaReachability) (map[string]any, bool) {
 	if node == nil || depth > maxSchemaTraversalDepth {
 		return node, false
 	}
@@ -2218,7 +2410,7 @@ func pruneJSONSchemaCOWWithReach(node map[string]any, depth int, compactDescs bo
 		cloned = ensureClonedSchemaMap(node, cloned)
 		delete(cloned, "default")
 	}
-	if title, ok := node["title"].(string); ok && strings.TrimSpace(title) == "" {
+	if title, ok := node["title"].(string); ok && isPrunableSchemaTitle(title, propKey) {
 		cloned = ensureClonedSchemaMap(node, cloned)
 		delete(cloned, "title")
 	}
@@ -2226,9 +2418,11 @@ func pruneJSONSchemaCOWWithReach(node map[string]any, depth int, compactDescs bo
 		cloned = ensureClonedSchemaMap(node, cloned)
 		delete(cloned, "format")
 	}
-	if reqs, ok := node["required"].([]any); ok && len(reqs) == 0 {
-		cloned = ensureClonedSchemaMap(node, cloned)
-		delete(cloned, "required")
+	if !strict {
+		if reqs, ok := node["required"].([]any); ok && len(reqs) == 0 {
+			cloned = ensureClonedSchemaMap(node, cloned)
+			delete(cloned, "required")
+		}
 	}
 	if allOf, ok := node["allOf"].([]any); ok && len(allOf) == 0 {
 		cloned = ensureClonedSchemaMap(node, cloned)
@@ -2288,7 +2482,11 @@ func pruneJSONSchemaCOWWithReach(node map[string]any, depth int, compactDescs bo
 					}
 				}
 				if child, ok := rawChild.(map[string]any); ok {
-					if nextChild, ch := pruneJSONSchemaCOWWithReach(child, depth+1, compactDescs, reach); ch {
+					childPropKey := ""
+					if mapKey == "properties" {
+						childPropKey = k
+					}
+					if nextChild, ch := pruneJSONSchemaCOWWithReach(child, depth+1, compactDescs, strict, childPropKey, reach); ch {
 						clonedM = ensureClonedSchemaMap(m, clonedM)
 						clonedM[k] = nextChild
 					}
@@ -2308,7 +2506,7 @@ func pruneJSONSchemaCOWWithReach(node map[string]any, depth int, compactDescs bo
 		var clonedDeps map[string]any
 		for k, rawChild := range deps {
 			if child, ok := rawChild.(map[string]any); ok {
-				if nextChild, ch := pruneJSONSchemaCOWWithReach(child, depth+1, compactDescs, reach); ch {
+				if nextChild, ch := pruneJSONSchemaCOWWithReach(child, depth+1, compactDescs, strict, "", reach); ch {
 					clonedDeps = ensureClonedSchemaMap(deps, clonedDeps)
 					clonedDeps[k] = nextChild
 				}
@@ -2321,7 +2519,7 @@ func pruneJSONSchemaCOWWithReach(node map[string]any, depth int, compactDescs bo
 	}
 	switch items := node["items"].(type) {
 	case map[string]any:
-		if nextItems, ch := pruneJSONSchemaCOWWithReach(items, depth+1, compactDescs, reach); ch {
+		if nextItems, ch := pruneJSONSchemaCOWWithReach(items, depth+1, compactDescs, strict, "", reach); ch {
 			cloned = ensureClonedSchemaMap(node, cloned)
 			cloned["items"] = nextItems
 		}
@@ -2330,7 +2528,7 @@ func pruneJSONSchemaCOWWithReach(node map[string]any, depth int, compactDescs bo
 			var clonedItems []any
 			for idx, rawItem := range items {
 				if itemMap, ok := rawItem.(map[string]any); ok {
-					if nextItem, ch := pruneJSONSchemaCOWWithReach(itemMap, depth+1, compactDescs, reach); ch {
+					if nextItem, ch := pruneJSONSchemaCOWWithReach(itemMap, depth+1, compactDescs, strict, "", reach); ch {
 						if clonedItems == nil {
 							clonedItems = make([]any, len(items))
 							copy(clonedItems, items)
@@ -2346,14 +2544,14 @@ func pruneJSONSchemaCOWWithReach(node map[string]any, depth int, compactDescs bo
 		}
 	}
 	if addl, ok := node["additionalProperties"].(map[string]any); ok {
-		if nextAddl, ch := pruneJSONSchemaCOWWithReach(addl, depth+1, compactDescs, reach); ch {
+		if nextAddl, ch := pruneJSONSchemaCOWWithReach(addl, depth+1, compactDescs, strict, "", reach); ch {
 			cloned = ensureClonedSchemaMap(node, cloned)
 			cloned["additionalProperties"] = nextAddl
 		}
 	}
 	for _, singleKey := range schemaSingleChildKeywords {
 		if child, ok := node[singleKey].(map[string]any); ok {
-			if nextChild, ch := pruneJSONSchemaCOWWithReach(child, depth+1, compactDescs, reach); ch {
+			if nextChild, ch := pruneJSONSchemaCOWWithReach(child, depth+1, compactDescs, strict, "", reach); ch {
 				cloned = ensureClonedSchemaMap(node, cloned)
 				cloned[singleKey] = nextChild
 			}
@@ -2364,7 +2562,7 @@ func pruneJSONSchemaCOWWithReach(node map[string]any, depth int, compactDescs bo
 			var clonedList []any
 			for idx, rawItem := range list {
 				if itemMap, ok := rawItem.(map[string]any); ok {
-					if nextItem, ch := pruneJSONSchemaCOWWithReach(itemMap, depth+1, compactDescs, reach); ch {
+					if nextItem, ch := pruneJSONSchemaCOWWithReach(itemMap, depth+1, compactDescs, strict, "", reach); ch {
 						if clonedList == nil {
 							clonedList = make([]any, len(list))
 							copy(clonedList, list)
@@ -2386,7 +2584,7 @@ func pruneJSONSchemaCOWWithReach(node map[string]any, depth int, compactDescs bo
 	return node, false
 }
 
-func pruneSingleToolHolderCOW(holder map[string]any, schemaKeys []string, compactDescs bool) (map[string]any, bool) {
+func pruneSingleToolHolderCOW(holder map[string]any, schemaKeys []string, compactDescs, strict bool) (map[string]any, bool) {
 	var cloned map[string]any
 	if compactDescs {
 		if desc, ok := holder["description"].(string); ok {
@@ -2398,7 +2596,7 @@ func pruneSingleToolHolderCOW(holder map[string]any, schemaKeys []string, compac
 	}
 	for _, schemaKey := range schemaKeys {
 		if schema, ok := holder[schemaKey].(map[string]any); ok {
-			if nextSchema, ch := pruneJSONSchemaCOW(schema, 0, compactDescs); ch {
+			if nextSchema, ch := pruneJSONSchemaCOWWithStrict(schema, 0, compactDescs, strict); ch {
 				cloned = ensureClonedSchemaMap(holder, cloned)
 				cloned[schemaKey] = nextSchema
 			}
@@ -2415,8 +2613,9 @@ func pruneSingleToolCOW(rawTool any, compactDescs bool) (any, bool) {
 	if !ok {
 		return rawTool, false
 	}
+	outerStrict := isToolHolderStrict(toolMap)
 	if fnMap, ok := toolMap["function"].(map[string]any); ok {
-		nextFn, ch := pruneSingleToolHolderCOW(fnMap, openAIFunctionSchemaKeys, compactDescs)
+		nextFn, ch := pruneSingleToolHolderCOW(fnMap, openAIFunctionSchemaKeys, compactDescs, outerStrict || isToolHolderStrict(fnMap))
 		if !ch {
 			return rawTool, false
 		}
@@ -2424,7 +2623,7 @@ func pruneSingleToolCOW(rawTool any, compactDescs bool) (any, bool) {
 		clonedTool["function"] = nextFn
 		return clonedTool, true
 	}
-	clonedTool, changed := pruneSingleToolHolderCOW(toolMap, topLevelToolSchemaKeys, compactDescs)
+	clonedTool, changed := pruneSingleToolHolderCOW(toolMap, topLevelToolSchemaKeys, compactDescs, outerStrict)
 	if !changed {
 		clonedTool = nil
 	}
@@ -2436,7 +2635,7 @@ func pruneSingleToolCOW(rawTool any, compactDescs bool) (any, bool) {
 				if !ok {
 					continue
 				}
-				if nextDecl, ch := pruneSingleToolHolderCOW(declMap, functionDeclSchemaKeys, compactDescs); ch {
+				if nextDecl, ch := pruneSingleToolHolderCOW(declMap, functionDeclSchemaKeys, compactDescs, outerStrict || isToolHolderStrict(declMap)); ch {
 					if clonedDecls == nil {
 						clonedDecls = make([]any, len(decls))
 						copy(clonedDecls, decls)
@@ -2485,6 +2684,10 @@ func cloneProxyJSONValue(v any) any {
 }
 
 func hasPrunableProxySchemaNode(node map[string]any, depth int, compactDescs bool, reach *schemaReachability) bool {
+	return hasPrunableProxySchemaNodeWithOptions(node, depth, compactDescs, false, "", reach)
+}
+
+func hasPrunableProxySchemaNodeWithOptions(node map[string]any, depth int, compactDescs, strict bool, propKey string, reach *schemaReachability) bool {
 	if node == nil || depth > maxSchemaTraversalDepth {
 		return false
 	}
@@ -2507,14 +2710,16 @@ func hasPrunableProxySchemaNode(node map[string]any, depth int, compactDescs boo
 	if defVal, ok := node["default"]; ok && defVal == nil && !isNullableSchemaNode(node) {
 		return true
 	}
-	if title, ok := node["title"].(string); ok && strings.TrimSpace(title) == "" {
+	if title, ok := node["title"].(string); ok && isPrunableSchemaTitle(title, propKey) {
 		return true
 	}
 	if format, ok := node["format"].(string); ok && strings.TrimSpace(format) == "" {
 		return true
 	}
-	if reqs, ok := node["required"].([]any); ok && len(reqs) == 0 {
-		return true
+	if !strict {
+		if reqs, ok := node["required"].([]any); ok && len(reqs) == 0 {
+			return true
+		}
 	}
 	if allOf, ok := node["allOf"].([]any); ok && len(allOf) == 0 {
 		return true
@@ -2561,7 +2766,11 @@ func hasPrunableProxySchemaNode(node map[string]any, depth int, compactDescs boo
 						return true
 					}
 				}
-				if child, ok := rawChild.(map[string]any); ok && hasPrunableProxySchemaNode(child, depth+1, compactDescs, reach) {
+				childPropKey := ""
+				if mapKey == "properties" {
+					childPropKey = k
+				}
+				if child, ok := rawChild.(map[string]any); ok && hasPrunableProxySchemaNodeWithOptions(child, depth+1, compactDescs, strict, childPropKey, reach) {
 					return true
 				}
 			}
@@ -2569,35 +2778,35 @@ func hasPrunableProxySchemaNode(node map[string]any, depth int, compactDescs boo
 	}
 	if deps, ok := node["dependencies"].(map[string]any); ok && len(deps) > 0 {
 		for _, rawChild := range deps {
-			if child, ok := rawChild.(map[string]any); ok && hasPrunableProxySchemaNode(child, depth+1, compactDescs, reach) {
+			if child, ok := rawChild.(map[string]any); ok && hasPrunableProxySchemaNodeWithOptions(child, depth+1, compactDescs, strict, "", reach) {
 				return true
 			}
 		}
 	}
 	switch items := node["items"].(type) {
 	case map[string]any:
-		if hasPrunableProxySchemaNode(items, depth+1, compactDescs, reach) {
+		if hasPrunableProxySchemaNodeWithOptions(items, depth+1, compactDescs, strict, "", reach) {
 			return true
 		}
 	case []any:
 		for _, rawItem := range items {
-			if itemMap, ok := rawItem.(map[string]any); ok && hasPrunableProxySchemaNode(itemMap, depth+1, compactDescs, reach) {
+			if itemMap, ok := rawItem.(map[string]any); ok && hasPrunableProxySchemaNodeWithOptions(itemMap, depth+1, compactDescs, strict, "", reach) {
 				return true
 			}
 		}
 	}
-	if addl, ok := node["additionalProperties"].(map[string]any); ok && hasPrunableProxySchemaNode(addl, depth+1, compactDescs, reach) {
+	if addl, ok := node["additionalProperties"].(map[string]any); ok && hasPrunableProxySchemaNodeWithOptions(addl, depth+1, compactDescs, strict, "", reach) {
 		return true
 	}
 	for _, singleKey := range schemaSingleChildKeywords {
-		if child, ok := node[singleKey].(map[string]any); ok && hasPrunableProxySchemaNode(child, depth+1, compactDescs, reach) {
+		if child, ok := node[singleKey].(map[string]any); ok && hasPrunableProxySchemaNodeWithOptions(child, depth+1, compactDescs, strict, "", reach) {
 			return true
 		}
 	}
 	for _, listKey := range schemaChildListKeys {
 		if list, ok := node[listKey].([]any); ok {
 			for _, rawItem := range list {
-				if itemMap, ok := rawItem.(map[string]any); ok && hasPrunableProxySchemaNode(itemMap, depth+1, compactDescs, reach) {
+				if itemMap, ok := rawItem.(map[string]any); ok && hasPrunableProxySchemaNodeWithOptions(itemMap, depth+1, compactDescs, strict, "", reach) {
 					return true
 				}
 			}
@@ -2614,8 +2823,8 @@ func hasPrunableToolsListSchemasWithOptions(tools []any, skipCacheControl, compa
 	if compactDescs && visitToolTopLevelDescriptions(tools, skipCacheControl, true, false) {
 		return true
 	}
-	return visitToolsListSchemas(tools, skipCacheControl, true, func(schema map[string]any) bool {
-		return hasPrunableProxySchemaNode(schema, 0, compactDescs, computeSchemaReachability(schema))
+	return visitToolsListSchemasWithStrict(tools, skipCacheControl, true, func(schema map[string]any, strict bool) bool {
+		return hasPrunableProxySchemaNodeWithOptions(schema, 0, compactDescs, strict, "", computeSchemaReachability(schema))
 	})
 }
 
@@ -2628,9 +2837,9 @@ func pruneToolsListSchemasWithOptions(tools []any, skipCacheControl, compactDesc
 	if compactDescs && visitToolTopLevelDescriptions(tools, skipCacheControl, false, true) {
 		mutated = true
 	}
-	if visitToolsListSchemas(tools, skipCacheControl, false, func(schema map[string]any) bool {
+	if visitToolsListSchemasWithStrict(tools, skipCacheControl, false, func(schema map[string]any, strict bool) bool {
 		var undo []schemaUndoEntry
-		pruneJSONSchemaInPlace(schema, 0, compactDescs, &undo)
+		pruneJSONSchemaInPlaceWithStrict(schema, 0, compactDescs, strict, &undo)
 		return len(undo) > 0
 	}) {
 		mutated = true
@@ -2675,14 +2884,18 @@ type schemaUndoEntry struct {
 }
 
 func pruneJSONSchemaInPlace(node map[string]any, depth int, compactDescs bool, undo *[]schemaUndoEntry) {
+	pruneJSONSchemaInPlaceWithStrict(node, depth, compactDescs, false, undo)
+}
+
+func pruneJSONSchemaInPlaceWithStrict(node map[string]any, depth int, compactDescs, strict bool, undo *[]schemaUndoEntry) {
 	var reach *schemaReachability
 	if depth == 0 {
 		reach = computeSchemaReachability(node)
 	}
-	pruneJSONSchemaInPlaceWithReach(node, depth, compactDescs, reach, undo)
+	pruneJSONSchemaInPlaceWithReach(node, depth, compactDescs, strict, "", reach, undo)
 }
 
-func pruneJSONSchemaInPlaceWithReach(node map[string]any, depth int, compactDescs bool, reach *schemaReachability, undo *[]schemaUndoEntry) {
+func pruneJSONSchemaInPlaceWithReach(node map[string]any, depth int, compactDescs, strict bool, propKey string, reach *schemaReachability, undo *[]schemaUndoEntry) {
 	if node == nil || depth > maxSchemaTraversalDepth {
 		return
 	}
@@ -2709,7 +2922,7 @@ func pruneJSONSchemaInPlaceWithReach(node map[string]any, depth int, compactDesc
 		*undo = append(*undo, schemaUndoEntry{m: node, key: "default", prev: defVal})
 		delete(node, "default")
 	}
-	if title, ok := node["title"].(string); ok && strings.TrimSpace(title) == "" {
+	if title, ok := node["title"].(string); ok && isPrunableSchemaTitle(title, propKey) {
 		*undo = append(*undo, schemaUndoEntry{m: node, key: "title", prev: title})
 		delete(node, "title")
 	}
@@ -2717,9 +2930,11 @@ func pruneJSONSchemaInPlaceWithReach(node map[string]any, depth int, compactDesc
 		*undo = append(*undo, schemaUndoEntry{m: node, key: "format", prev: format})
 		delete(node, "format")
 	}
-	if reqs, ok := node["required"].([]any); ok && len(reqs) == 0 {
-		*undo = append(*undo, schemaUndoEntry{m: node, key: "required", prev: reqs})
-		delete(node, "required")
+	if !strict {
+		if reqs, ok := node["required"].([]any); ok && len(reqs) == 0 {
+			*undo = append(*undo, schemaUndoEntry{m: node, key: "required", prev: reqs})
+			delete(node, "required")
+		}
 	}
 	if allOf, ok := node["allOf"].([]any); ok && len(allOf) == 0 {
 		*undo = append(*undo, schemaUndoEntry{m: node, key: "allOf", prev: allOf})
@@ -2777,7 +2992,11 @@ func pruneJSONSchemaInPlaceWithReach(node map[string]any, depth int, compactDesc
 					}
 				}
 				if child, ok := rawChild.(map[string]any); ok {
-					pruneJSONSchemaInPlaceWithReach(child, depth+1, compactDescs, reach, undo)
+					childPropKey := ""
+					if mapKey == "properties" {
+						childPropKey = k
+					}
+					pruneJSONSchemaInPlaceWithReach(child, depth+1, compactDescs, strict, childPropKey, reach, undo)
 				}
 			}
 			if isRootDefBucket && len(m) == 0 {
@@ -2789,40 +3008,40 @@ func pruneJSONSchemaInPlaceWithReach(node map[string]any, depth int, compactDesc
 	if deps, ok := node["dependencies"].(map[string]any); ok && len(deps) > 0 {
 		for _, rawChild := range deps {
 			if child, ok := rawChild.(map[string]any); ok {
-				pruneJSONSchemaInPlaceWithReach(child, depth+1, compactDescs, reach, undo)
+				pruneJSONSchemaInPlaceWithReach(child, depth+1, compactDescs, strict, "", reach, undo)
 			}
 		}
 	}
 	switch items := node["items"].(type) {
 	case map[string]any:
-		pruneJSONSchemaInPlaceWithReach(items, depth+1, compactDescs, reach, undo)
+		pruneJSONSchemaInPlaceWithReach(items, depth+1, compactDescs, strict, "", reach, undo)
 	case []any:
 		for _, rawItem := range items {
 			if itemMap, ok := rawItem.(map[string]any); ok {
-				pruneJSONSchemaInPlaceWithReach(itemMap, depth+1, compactDescs, reach, undo)
+				pruneJSONSchemaInPlaceWithReach(itemMap, depth+1, compactDescs, strict, "", reach, undo)
 			}
 		}
 	}
 	if addl, ok := node["additionalProperties"].(map[string]any); ok {
-		pruneJSONSchemaInPlaceWithReach(addl, depth+1, compactDescs, reach, undo)
+		pruneJSONSchemaInPlaceWithReach(addl, depth+1, compactDescs, strict, "", reach, undo)
 	}
 	for _, singleKey := range schemaSingleChildKeywords {
 		if child, ok := node[singleKey].(map[string]any); ok {
-			pruneJSONSchemaInPlaceWithReach(child, depth+1, compactDescs, reach, undo)
+			pruneJSONSchemaInPlaceWithReach(child, depth+1, compactDescs, strict, "", reach, undo)
 		}
 	}
 	for _, listKey := range schemaChildListKeys {
 		if list, ok := node[listKey].([]any); ok && len(list) > 0 {
 			for _, rawItem := range list {
 				if itemMap, ok := rawItem.(map[string]any); ok {
-					pruneJSONSchemaInPlaceWithReach(itemMap, depth+1, compactDescs, reach, undo)
+					pruneJSONSchemaInPlaceWithReach(itemMap, depth+1, compactDescs, strict, "", reach, undo)
 				}
 			}
 		}
 	}
 }
 
-func pruneSingleToolHolderInPlace(holder map[string]any, schemaKeys []string, compactDescs bool, undo *[]schemaUndoEntry) {
+func pruneSingleToolHolderInPlace(holder map[string]any, schemaKeys []string, compactDescs, strict bool, undo *[]schemaUndoEntry) {
 	if compactDescs {
 		if desc, ok := holder["description"].(string); ok {
 			if trimmed, changed := localCompactToolDescription(desc); changed {
@@ -2833,7 +3052,7 @@ func pruneSingleToolHolderInPlace(holder map[string]any, schemaKeys []string, co
 	}
 	for _, schemaKey := range schemaKeys {
 		if schema, ok := holder[schemaKey].(map[string]any); ok {
-			pruneJSONSchemaInPlace(schema, 0, compactDescs, undo)
+			pruneJSONSchemaInPlaceWithStrict(schema, 0, compactDescs, strict, undo)
 		}
 	}
 }
@@ -2843,16 +3062,17 @@ func pruneSingleToolInPlace(rawTool any, compactDescs bool, undo *[]schemaUndoEn
 	if !ok {
 		return
 	}
+	outerStrict := isToolHolderStrict(toolMap)
 	if fnMap, ok := toolMap["function"].(map[string]any); ok {
-		pruneSingleToolHolderInPlace(fnMap, openAIFunctionSchemaKeys, compactDescs, undo)
+		pruneSingleToolHolderInPlace(fnMap, openAIFunctionSchemaKeys, compactDescs, outerStrict || isToolHolderStrict(fnMap), undo)
 		return
 	}
-	pruneSingleToolHolderInPlace(toolMap, topLevelToolSchemaKeys, compactDescs, undo)
+	pruneSingleToolHolderInPlace(toolMap, topLevelToolSchemaKeys, compactDescs, outerStrict, undo)
 	for _, declKey := range functionDeclListKeys {
 		if decls, ok := toolMap[declKey].([]any); ok {
 			for _, rawDecl := range decls {
 				if declMap, ok := rawDecl.(map[string]any); ok {
-					pruneSingleToolHolderInPlace(declMap, functionDeclSchemaKeys, compactDescs, undo)
+					pruneSingleToolHolderInPlace(declMap, functionDeclSchemaKeys, compactDescs, outerStrict || isToolHolderStrict(declMap), undo)
 				}
 			}
 		}
@@ -2865,12 +3085,8 @@ func rollbackSchemaUndo(undo []schemaUndoEntry) {
 	}
 }
 
-func measureRawToolsTokensContext(ctx context.Context, payload map[string]any, encoding string) int {
-	if payload == nil {
-		return 0
-	}
-	tools, ok := payload["tools"].([]any)
-	if !ok || len(tools) == 0 {
+func measureRawToolSliceTokensContext(ctx context.Context, tools []any, encoding string) int {
+	if len(tools) == 0 {
 		return 0
 	}
 	buf, raw, err := marshalProxyValueToPooledBuf(tools)
@@ -2880,6 +3096,75 @@ func measureRawToolsTokensContext(ctx context.Context, payload map[string]any, e
 	tok := countProxyTokensBytesNoRetain(raw, encoding)
 	releaseProxyMarshalBuf(buf)
 	return tok
+}
+
+func measureRawToolsTokensContext(ctx context.Context, payload map[string]any, encoding string) int {
+	if payload == nil {
+		return 0
+	}
+	tools, ok := payload["tools"].([]any)
+	if !ok || len(tools) == 0 {
+		return 0
+	}
+	return measureRawToolSliceTokensContext(ctx, tools, encoding)
+}
+
+func compactResponsesMCPListToolsSchemas(
+	ctx context.Context,
+	payload map[string]any,
+	skipCacheControl, compactDescs bool,
+	encoding string,
+	readOnly bool,
+) (origTokens int, savedTokens int, ok bool) {
+	if payload == nil {
+		return 0, 0, false
+	}
+	if skipCacheControl && hasOpenAIPromptCacheKey(payload) {
+		return 0, 0, false
+	}
+	inputArr, okInput := payload["input"].([]any)
+	if !okInput || len(inputArr) == 0 {
+		return 0, 0, false
+	}
+	lastCachedInputIdx := -1
+	if skipCacheControl {
+		for i, item := range inputArr {
+			if ctx != nil && ctx.Err() != nil {
+				return 0, 0, false
+			}
+			if itemMap, ok := item.(map[string]any); ok && messageHasCacheControl(itemMap) {
+				lastCachedInputIdx = i
+			}
+		}
+	}
+	for i, item := range inputArr {
+		if ctx != nil && ctx.Err() != nil {
+			break
+		}
+		itemMap, okItem := item.(map[string]any)
+		if !okItem || itemMap["type"] != "mcp_list_tools" {
+			continue
+		}
+		if skipCacheControl && (i < lastCachedInputIdx || hasCacheControl(itemMap)) {
+			continue
+		}
+		mcpTools, okTools := itemMap["tools"].([]any)
+		if !okTools || len(mcpTools) == 0 {
+			continue
+		}
+		oTok, sTok, _, _, prunedTools, okPrune := measurePrunedToolsArtifactCoreWithRaw(
+			ctx, mcpTools, readOnly, skipCacheControl, compactDescs, encoding, false, 0, nil, false, !readOnly,
+		)
+		if !okPrune || sTok <= 0 {
+			continue
+		}
+		if !readOnly && len(prunedTools) > 0 {
+			itemMap["tools"] = prunedTools
+		}
+		origTokens += oTok
+		savedTokens += sTok
+	}
+	return origTokens, savedTokens, savedTokens > 0
 }
 
 func measurePrunedToolsDetailsWithOptions(tools []any, cloneFirst, skipCacheControl, compactDescs bool, encoding string, wantJSON bool) (origTokens int, savedTokens int, beforeJSON string, afterJSON string, ok bool) {

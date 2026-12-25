@@ -35,8 +35,8 @@ import (
 )
 
 const (
-	maxProxyJSONDepth          = 10000
-	maxPooledJSONParserBufCap  = 256 * 1024
+	maxProxyJSONDepth           = 10000
+	maxPooledJSONParserBufCap   = 256 * 1024
 	maxPooledProxyMarshalBufCap = 256 * 1024
 )
 
@@ -927,7 +927,7 @@ func (p *proxyJSONParser) parseObject() (map[string]any, error) {
 		p.pos++
 		if p.skipNestedRawArgs && p.historyMode != historyModeNone && p.depth > 1 {
 			switch key {
-			case "args", "input", "inlineData", "inline_data", "fileData", "executableCode", "executable_code", "codeExecutionResult", "code_execution_result", "summary":
+			case "args", "input", "inlineData", "inline_data", "fileData", "file_data", "executableCode", "executable_code", "codeExecutionResult", "code_execution_result", "summary":
 				p.skipWS()
 				if p.pos < len(p.raw) && (p.raw[p.pos] == '{' || p.raw[p.pos] == '[') {
 					valStart := p.pos
@@ -4550,8 +4550,8 @@ func (s *passthroughScanner) collectContentValue(role string, exact bool, primar
 			if s.pos >= len(s.raw) || s.raw[s.pos] != '{' {
 				return s.skipValue()
 			}
-			var ptS, ptE, txtS, txtE int
-			hasPT, hasTxt := false, false
+			var ptS, ptE, txtS, txtE, outS, outE, errS, errE int
+			hasPT, hasTxt, hasOut, hasErr := false, false, false, false
 			ok := s.walkObject(func(k []byte) bool {
 				if jsonKeyEquals(k, "type") {
 					if s.pos < len(s.raw) && s.raw[s.pos] == '"' {
@@ -4573,17 +4573,47 @@ func (s *passthroughScanner) collectContentValue(role string, exact bool, primar
 					hasTxt = false
 					return s.skipValue()
 				}
+				if role == "tool_result" && jsonKeyEquals(k, "stdout") {
+					if s.pos < len(s.raw) && s.raw[s.pos] == '"' {
+						var okS bool
+						outS, outE, okS = s.scanString()
+						hasOut = okS
+						return okS
+					}
+					hasOut = false
+					return s.skipValue()
+				}
+				if role == "tool_result" && jsonKeyEquals(k, "stderr") {
+					if s.pos < len(s.raw) && s.raw[s.pos] == '"' {
+						var okS bool
+						errS, errE, okS = s.scanString()
+						hasErr = okS
+						return okS
+					}
+					hasErr = false
+					return s.skipValue()
+				}
 				return s.skipValue()
 			})
 			if !ok {
 				return false
 			}
-			if hasPT && hasTxt && (jsonKeyEquals(s.raw[ptS:ptE], "text") || jsonKeyEquals(s.raw[ptS:ptE], "input_text")) {
-				if !jsonStringTokenIsBlank(s.raw[txtS:txtE]) {
-					*totalBytes += int64(txtE - txtS - 2)
+			appendSeg := func(ss, se int) {
+				if !jsonStringTokenIsBlank(s.raw[ss:se]) {
+					*totalBytes += int64(se - ss - 2)
 					if out != nil && (exact || primaryLen == 0) {
-						*out = append(*out, rawPromptSegRef{role: role, start: txtS, end: txtE})
+						*out = append(*out, rawPromptSegRef{role: role, start: ss, end: se})
 					}
+				}
+			}
+			if hasPT && hasTxt && (jsonKeyEquals(s.raw[ptS:ptE], "text") || jsonKeyEquals(s.raw[ptS:ptE], "input_text")) {
+				appendSeg(txtS, txtE)
+			} else if !hasPT && role == "tool_result" {
+				if hasOut {
+					appendSeg(outS, outE)
+				}
+				if hasErr {
+					appendSeg(errS, errE)
 				}
 			}
 			return true
@@ -4778,16 +4808,16 @@ func inspectPassthroughPayload(ctx context.Context, raw []byte, proto string, pr
 
 		// Per-section slices preserve canonical extractProxyPromptSegments ordering
 		// regardless of JSON key order AND support last-key-wins on duplicate top-level keys.
-		sysPrimary       []rawPromptSegRef
-		sysBytes         int64
-		sysSnakePrimary  []rawPromptSegRef
-		sysSnakeBytes    int64
-		inputPrimary     []rawPromptSegRef
-		inputFallback    []rawPromptSegRef
-		inputBytes       int64
-		msgPrimary       []rawPromptSegRef
-		msgFallback      []rawPromptSegRef
-		msgBytes         int64
+		sysPrimary      []rawPromptSegRef
+		sysBytes        int64
+		sysSnakePrimary []rawPromptSegRef
+		sysSnakeBytes   int64
+		inputPrimary    []rawPromptSegRef
+		inputFallback   []rawPromptSegRef
+		inputBytes      int64
+		msgPrimary      []rawPromptSegRef
+		msgFallback     []rawPromptSegRef
+		msgBytes        int64
 	)
 	exactCount := len(raw) <= passthroughExactTokenMaxBodyBytes
 	sc := passthroughScanner{raw: raw}
@@ -4930,15 +4960,19 @@ func inspectPassthroughPayload(ctx context.Context, raw []byte, proto string, pr
 					}
 					return ps.skipValue()
 				case jsonKeyEquals(pk, "function_response"):
+					hasNonText = true
 					if allowFnResp {
 						var okObj bool
 						fnSnakeS, fnSnakeE, hasFnSnake, okObj = scanFnResp()
 						return okObj
 					}
 					return ps.skipValue()
-				case jsonKeyEquals(pk, "inlineData"), jsonKeyEquals(pk, "fileData"),
-					jsonKeyEquals(pk, "functionCall"), jsonKeyEquals(pk, "executableCode"),
-					jsonKeyEquals(pk, "codeExecutionResult"):
+				case jsonKeyEquals(pk, "inlineData"), jsonKeyEquals(pk, "inline_data"),
+					jsonKeyEquals(pk, "fileData"), jsonKeyEquals(pk, "file_data"),
+					jsonKeyEquals(pk, "functionCall"), jsonKeyEquals(pk, "function_call"),
+					jsonKeyEquals(pk, "executableCode"), jsonKeyEquals(pk, "executable_code"),
+					jsonKeyEquals(pk, "codeExecutionResult"), jsonKeyEquals(pk, "code_execution_result"),
+					jsonKeyEquals(pk, "thoughtSignature"), jsonKeyEquals(pk, "thought_signature"):
 					hasNonText = true
 					return ps.skipValue()
 				default:
@@ -5203,7 +5237,12 @@ func inspectPassthroughPayload(ctx context.Context, raw []byte, proto string, pr
 				if !ok {
 					return false
 				}
-				if hasT && jsonKeyEquals(raw[tS:tE], "function_call_output") {
+				if hasT && (jsonKeyEquals(raw[tS:tE], "function_call_output") ||
+					jsonKeyEquals(raw[tS:tE], "local_shell_call_output") ||
+					jsonKeyEquals(raw[tS:tE], "shell_call_output") ||
+					jsonKeyEquals(raw[tS:tE], "custom_tool_call_output") ||
+					jsonKeyEquals(raw[tS:tE], "apply_patch_call_output") ||
+					jsonKeyEquals(raw[tS:tE], "mcp_call")) {
 					if hasO {
 						primaryLen := len(sysPrimary) + len(inputPrimary) + len(msgPrimary)
 						if oIsStr {
@@ -5819,22 +5858,23 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	}
 
 	var (
-		pendingRoleSavings   []proxyRoleSaving
-		mutated              bool
-		origTokens           int
-		savedTokens          int
-		pendingToolCompacted int
-		pendingToolDistilled int
-		localFastSavedEst    int
-		schemaSavedDelta     int
-		prunedToolsRaw       []byte
-		prunedToolsSlice     []any
-		obs                  stageObservationsSnapshot
-		usedLocal            bool
-		usedCache            bool
-		usedLLM              bool
-		valRejected          bool
-		blockStats           proxyBlocksCompileStats
+		pendingRoleSavings      []proxyRoleSaving
+		mutated                 bool
+		origTokens              int
+		savedTokens             int
+		pendingToolCompacted    int
+		pendingToolDistilled    int
+		localFastSavedEst       int
+		schemaSavedDelta        int
+		mcpListToolsSchemaSaved int
+		prunedToolsRaw          []byte
+		prunedToolsSlice        []any
+		obs                     stageObservationsSnapshot
+		usedLocal               bool
+		usedCache               bool
+		usedLLM                 bool
+		valRejected             bool
+		blockStats              proxyBlocksCompileStats
 	)
 
 	if passthroughMode {
@@ -5975,11 +6015,11 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 							appendProxyLogWithPreRedactedBody(ProxyLog{
 								ID: schemaLogID, Timestamp: time.Now().Format("15:04:05"),
 								Protocol: adapter.protocol, Dialect: dialect.Name, Domains: domains, Role: "tools",
-								Mode:          "dry_run",
-								Original:      preBody.origText,
-								Compiled:      preBody.compText,
-								OriginalChars: preBody.origChars,
-								CompiledChars: preBody.compChars,
+								Mode:                "dry_run",
+								Original:            preBody.origText,
+								Compiled:            preBody.compText,
+								OriginalChars:       preBody.origChars,
+								CompiledChars:       preBody.compChars,
 								Decision:            "dry_run_would_adopt",
 								Reason:              "Dry-Run 观察模式：工具定义 Schema 本地无损瘦身可省 Token，实际已原样转发原文",
 								Ratio:               ratio,
@@ -6009,6 +6049,54 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 							})
 							logIDs = append(logIDs, schemaLogID)
 						}
+					}
+				}
+			}
+			if adapter.protocol == "openai" && payload["input"] != nil {
+				mcpSchemaStart := time.Now()
+				if mcpOrig, mcpSaved, okMCP := compactResponsesMCPListToolsSchemas(compileCtx, payload, skipCache, compactSchemaDescs, p.TokenEncoding, dryRun); okMCP && mcpSaved > 0 {
+					mcpDur := time.Since(mcpSchemaStart)
+					mcpListToolsSchemaSaved = mcpSaved
+					origTokens += mcpOrig
+					savedTokens += mcpSaved
+					localFastSavedEst += mcpSaved
+					if !dryRun {
+						mutated = true
+						blockStats.unpatchableMutation = true
+						estCompTotal -= mcpSaved
+						if estCompTotal < 0 {
+							estCompTotal = 0
+						}
+						pendingRoleSavings = append(pendingRoleSavings, proxyRoleSaving{role: "tools", orig: mcpOrig, saved: mcpSaved})
+						recordRequestLocalCompressObservationWithGuard(compileCtx, mcpDur, "local_tool_schema", mcpSaved, "schema_structural_guards", mcpDur)
+						recordRequestBlockReasonWithTokens(compileCtx, "tools", "local_tool_schema", telemetry.ReasonAdoptedLocal, "MCP 工具列表 Schema 本地无损瘦身", "schema_structural_guards", mcpOrig, mcpSaved)
+					} else {
+						recordRequestLocalCompressObservationWithGuard(compileCtx, mcpDur, "local_tool_schema", mcpSaved, "schema_structural_guards", mcpDur)
+						recordRequestBlockReasonWithTokens(compileCtx, "tools", "local_tool_schema", telemetry.ReasonDryRun, "Dry-Run MCP 工具列表 Schema 可省测算", "schema_structural_guards", mcpOrig, mcpSaved)
+					}
+					if len(logIDs) == 0 {
+						ratio, kind, enc := formatLocalFastRatio(mcpOrig, mcpOrig-mcpSaved, p.TokenEncoding)
+						mcpLogID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
+						logMode, decision, reason := "live", "local_fast", "MCP 工具列表 Schema 本地无损瘦身（<1ms），跳过模型往返"
+						if dryRun {
+							logMode, decision, reason = "dry_run", "dry_run_would_adopt", "Dry-Run 观察模式：MCP 工具列表 Schema 本地无损瘦身可省 Token，实际已原样转发原文"
+						}
+						_, snapText := extractProxyPromptSnapshot(adapter.protocol, payload)
+						appendProxyLog(ProxyLog{
+							ID: mcpLogID, Timestamp: time.Now().Format("15:04:05"),
+							Protocol: adapter.protocol, Dialect: dialect.Name, Domains: domains, Role: "tools",
+							Mode:     logMode,
+							Original: snapText, Compiled: snapText,
+							Decision:            decision,
+							Reason:              reason,
+							Ratio:               ratio,
+							MeasurementKind:     kind,
+							MeasurementEncoding: enc,
+							ValidationMethod:    "schema_structural_guards",
+							ElapsedMs:           time.Since(compileStart).Milliseconds(),
+							Strategy:            "local_tool_schema",
+						})
+						logIDs = append(logIDs, mcpLogID)
 					}
 				}
 			}
@@ -6076,7 +6164,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		}
 
 		obs = usageTracker.snapshotObservations()
-		usedLocal = usageTracker.usedLocal.Load() || schemaSavedDelta > 0 || pendingToolCompacted > 0
+		usedLocal = usageTracker.usedLocal.Load() || schemaSavedDelta > 0 || mcpListToolsSchemaSaved > 0 || pendingToolCompacted > 0
 		usedCache = usageTracker.usedCache.Load()
 		usedLLM = obs.llmCompileSucceeded
 		valRejected = usageTracker.valRejected.Load()

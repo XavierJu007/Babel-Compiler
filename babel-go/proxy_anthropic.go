@@ -43,7 +43,7 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 					}
 				}
 			}
-			if tools, ok := payload["tools"].([]any); ok {
+			if tools, ok := payload["tools"].([]any); ok && !opts.excludeToolsFromTotals {
 				estimateToolsDescriptionsTokensWithContext(opts.ctx, tools, opts.tokenEncoding, estOrig, estComp)
 			}
 			proxyMetrics.cachePrefixProtectedTotal.Add(1)
@@ -224,7 +224,9 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 														appendProxyToolResultBlockWithEpochContext(opts.ctx, blocks, toolTracker, txt, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, func(v string) { target["text"] = v }, estOrig, estComp)
 														setLastBlockJSONPath(blocks, prevLen, jsonKeyStep("messages"), jsonIdxStep(i), jsonKeyStep("content"), jsonIdxStep(j), jsonKeyStep("content"), jsonIdxStep(subIdx), jsonKeyStep("text"))
 													}
-												} else if subMap["type"] != "image" && subMap["type"] != "document" {
+												} else if subMap["type"] == "document" || subMap["type"] == "search_result" {
+													accumulateContentBlockTokensWithContext(opts.ctx, subMap, opts.tokenEncoding, estOrig, estComp, 0)
+												} else if subMap["type"] != "image" {
 													accumulateRawJSONValueTokensWithContext(opts.ctx, subMap, opts.tokenEncoding, estOrig, estComp)
 												}
 											}
@@ -236,6 +238,8 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 									accumulateRawContentTokensWithContext(opts.ctx, partMap["content"], opts.tokenEncoding, estOrig, estComp)
 									recordProtectedToolContentToTracker(toolTracker, partMap["content"], turnNum, slotGroup, callID, toolName)
 								}
+							default:
+								accumulateContentBlockTokensWithContext(opts.ctx, partMap, opts.tokenEncoding, estOrig, estComp, 0)
 							}
 						}
 					}
