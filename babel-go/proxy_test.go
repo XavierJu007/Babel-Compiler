@@ -70,6 +70,9 @@ func isolateProxyState(t *testing.T) {
 	oldNegCacheTTL := proxyNegativeCacheTTL
 	oldAutoRepairLiterals := proxyAutoRepairLiterals
 	oldCompressToolDescs := proxyCompressToolDescriptions
+	oldSlimToolDescs := proxySlimToolDescriptions
+	oldAdaptiveBudgetTokens := proxyAdaptiveBudgetTokens
+	oldBypassPrefixCacheGuard := proxyBypassPrefixCacheGuard
 	oldEnableCodeBlockDedup := proxyEnableCodeBlockDedup
 	oldDefaultDomains := append([]string(nil), proxyDefaultDomains...)
 	oldToolResultKeepRecent := proxyToolResultKeepRecent
@@ -122,6 +125,9 @@ func isolateProxyState(t *testing.T) {
 		proxyNegativeCacheTTL = oldNegCacheTTL
 		proxyAutoRepairLiterals = oldAutoRepairLiterals
 		proxyCompressToolDescriptions = oldCompressToolDescs
+		proxySlimToolDescriptions = oldSlimToolDescs
+		proxyAdaptiveBudgetTokens = oldAdaptiveBudgetTokens
+		proxyBypassPrefixCacheGuard = oldBypassPrefixCacheGuard
 		proxyEnableCodeBlockDedup = oldEnableCodeBlockDedup
 		proxyDefaultDomains = oldDefaultDomains
 		proxyToolResultKeepRecent = oldToolResultKeepRecent

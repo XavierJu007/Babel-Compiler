@@ -969,6 +969,9 @@ func newServerMux() *http.ServeMux {
 				CompressToolResults      *bool           `json:"compress_tool_results"`
 				AutoRepairLiterals       *bool           `json:"auto_repair_literals"`
 				CompressToolDescriptions *bool           `json:"compress_tool_descriptions"`
+				SlimToolDescriptions     *bool           `json:"slim_tool_descriptions"`
+				AdaptiveBudgetTokens     *int            `json:"adaptive_budget_tokens"`
+				BypassPrefixCacheGuard   *bool           `json:"bypass_prefix_cache_guard"`
 				ToolResultDistill        json.RawMessage `json:"tool_result_distill"`
 				EnableCodeBlockDedup     *bool           `json:"enable_code_block_dedup"`
 				AsyncWarmup              *bool           `json:"async_warmup"`
@@ -1029,6 +1032,9 @@ func newServerMux() *http.ServeMux {
 					CompressToolResults:      req.CompressToolResults,
 					AutoRepairLiterals:       req.AutoRepairLiterals,
 					CompressToolDescriptions: req.CompressToolDescriptions,
+					SlimToolDescriptions:     req.SlimToolDescriptions,
+					AdaptiveBudgetTokens:     req.AdaptiveBudgetTokens,
+					BypassPrefixCacheGuard:   req.BypassPrefixCacheGuard,
 					ToolResultDistill:        toolResultDistillPtr,
 					EnableCodeBlockDedup:     req.EnableCodeBlockDedup,
 					AsyncWarmup:              req.AsyncWarmup,

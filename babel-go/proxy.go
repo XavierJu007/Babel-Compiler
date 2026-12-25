@@ -5821,11 +5821,21 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	cfg := loadConfigHot()
 	p, profErr := resolveProxyProfile(r, cfg)
 	reqOverrides := extractProxyRequestProfileOverrides(r)
+	isLocalOnly := profErr == nil && resolveActiveRuntimePreset(policy, p) == StrategyPresetLocalOnly
+	bypassCacheGuard := resolveRequestBypassPrefixCacheGuard(r, policy, isLocalOnly, passthroughMode)
 	skipCache := resolveRequestSkipCacheControl(r)
+	if bypassCacheGuard {
+		skipCache = false
+	}
 	compressDev := resolveRequestCompressDeveloper(r)
 	autoRepairLiterals := resolveRequestAutoRepairLiterals(r)
 	compressToolDescs := resolveRequestCompressToolDescriptions(r)
+	slimToolDescs := resolveRequestSlimToolDescriptions(r, policy)
 	toolResultDistill := resolveRequestToolResultDistill(r)
+	adaptiveBudgetTokens := resolveRequestAdaptiveBudgetTokens(r, policy)
+	adaptiveBudget := evaluateAdaptiveBudget(rawBody, adaptiveBudgetTokens, toolResultDistill, policy.ToolResultKeepRecent, isLocalOnly, passthroughMode)
+	effectiveToolResultDistill := adaptiveBudget.EffectiveDistillMode
+	effectiveKeepRecent := adaptiveBudget.EffectiveKeepRecent
 
 	var (
 		payload              map[string]any
@@ -5844,8 +5854,8 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		}
 	} else {
 		var queryPtr *toolWarmDecodeKey
-		if profErr == nil {
-			detOnly := resolveActiveRuntimePreset(policy, p) == StrategyPresetLocalOnly
+		if profErr == nil && !slimToolDescs {
+			detOnly := isLocalOnly
 			if !detOnly && !isCompilerConfigured(p) {
 				fbProf, hasFB, _ := resolveFallbackProfile(cfg, p)
 				if hasFB {
@@ -5964,6 +5974,9 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		hasToolsSpan           bool
 		dryRunCandidatePayload map[string]any
 		toolsHasCacheControl   bool
+		toolDescSlimRes        toolDescSlimResult
+		toolDescSlimDur        time.Duration
+		slimmedToolsRaw        []byte
 	)
 	if passthroughFastOK {
 		estOrigTotal = ptInsp.reqOrigTokens
@@ -6014,7 +6027,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			}
 		}
 		collectPayload := payload
-		if !toolsFast.skipped && dryRun && initialToolsOrig > 0 && compressToolDescs {
+		if !toolsFast.skipped && dryRun && initialToolsOrig > 0 && (compressToolDescs || slimToolDescs) {
 			dryRunCandidatePayload = make(map[string]any, len(payload))
 			for k, v := range payload {
 				dryRunCandidatePayload[k] = v
@@ -6022,25 +6035,41 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			dryRunCandidatePayload["tools"] = cloneProxyJSONValue(payload["tools"])
 			collectPayload = dryRunCandidatePayload
 		}
+		if !passthroughMode && slimToolDescs && initialToolsOrig > 0 && compileCtx.Err() == nil {
+			slimStart := time.Now()
+			toolDescSlimRes = applyDeterministicToolDescSlimmingWithEncoding(compileCtx, collectPayload, adapter.protocol, skipCache, p.TokenEncoding)
+			toolDescSlimDur = time.Since(slimStart)
+		}
 		adapter.collectBlocks(collectPayload, proxyCollectOptions{
 			ctx:                      compileCtx,
 			skipCacheControl:         skipCache,
 			compressDeveloper:        compressDev,
 			compressToolResults:      resolveRequestCompressToolResults(r),
 			compressToolDescriptions: compressToolDescs,
-			toolResultDistill:        toolResultDistill,
-			toolResultKeepRecent:     policy.ToolResultKeepRecent,
+			toolResultDistill:        effectiveToolResultDistill,
+			toolResultKeepRecent:     effectiveKeepRecent,
 			toolResultKeepRecentSet:  true,
 			tokenEncoding:            p.TokenEncoding,
 			excludeToolsFromTotals:   initialToolsOrig > 0,
 		}, &blocks, &estOrigTotal, &estCompTotal)
+		extractDetail := fmt.Sprintf("提取 %d 个候选文本块", len(blocks))
+		var extractEvidence []string
+		if adaptiveBudget.Active {
+			extractDetail += fmt.Sprintf("；触发自适应上下文预算（估算 %d >= %d tok，蒸馏 %s→%s，保留近 %d 轮）", adaptiveBudget.EstimatedTokens, adaptiveBudget.ThresholdTokens, adaptiveBudget.OriginalDistillMode, adaptiveBudget.EffectiveDistillMode, adaptiveBudget.EffectiveKeepRecent)
+			extractEvidence = append(extractEvidence, fmt.Sprintf("adaptive_budget=active (est=%d, threshold=%d, distill=%s, keep_recent=%d)", adaptiveBudget.EstimatedTokens, adaptiveBudget.ThresholdTokens, adaptiveBudget.EffectiveDistillMode, adaptiveBudget.EffectiveKeepRecent))
+		}
+		if bypassCacheGuard {
+			extractDetail += "；已显式绕过缓存前缀保护（bypass_prefix_cache_guard）"
+			extractEvidence = append(extractEvidence, "cache_guard=bypassed")
+		}
 		stageTrace.RecordObservation(pipeline.StageObservation{
 			Stage:       pipeline.StageExtractBlocks,
 			Executed:    true,
 			Status:      pipeline.StageStatusPassed,
 			StartOffset: max(0, extractStart.Sub(compileStart)),
 			Duration:    time.Since(extractStart),
-			Detail:      fmt.Sprintf("提取 %d 个候选文本块", len(blocks)),
+			Detail:      extractDetail,
+			Evidence:    extractEvidence,
 		})
 	}
 
@@ -6125,13 +6154,14 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			warmMetaForPrune = toolsFast.meta
 		}
 		compactSchemaDescs := compressToolDescs && !handledToolDescs
+		toolsMutatedBeforePrune := blockStats.toolDescMutated || toolDescSlimRes.Changed
 		var cachedRedactedLog *cachedToolSchemaRedactedLog
 		if policy.LocalFastPath && compileCtx.Err() == nil {
 			wantToolsLogJSON := len(logIDs) == 0 && (payload["tools"] != nil || toolsFast.skipped)
 			wantRedactedToolsLog := wantToolsLogJSON && isLogRedactEnabled()
 			if !dryRun {
 				schemaStart := time.Now()
-				if schemaOrig, schemaSaved, origToolsJSON, compToolsJSON, cachedPrunedRaw, cachedPrunedTools, redactedLog, ok := compactUnprotectedToolSchemasFastWithRedactedLog(compileCtx, adapter.protocol, payload, skipCache, compactSchemaDescs, p.TokenEncoding, wantToolsLogJSON, wantRedactedToolsLog, toolsHash, rawToolsSpan, hasToolsSpan, false, blockStats.toolDescMutated, initialToolsOrig, warmMetaForPrune); ok && schemaSaved > 0 {
+				if schemaOrig, schemaSaved, origToolsJSON, compToolsJSON, cachedPrunedRaw, cachedPrunedTools, redactedLog, ok := compactUnprotectedToolSchemasFastWithRedactedLog(compileCtx, adapter.protocol, payload, skipCache, compactSchemaDescs, p.TokenEncoding, wantToolsLogJSON, wantRedactedToolsLog, toolsHash, rawToolsSpan, hasToolsSpan, false, toolsMutatedBeforePrune, initialToolsOrig, warmMetaForPrune); ok && schemaSaved > 0 {
 					toolsAfterMeasured = true
 					schemaAfterTok = schemaOrig - schemaSaved
 					prunedToolsRaw = cachedPrunedRaw
@@ -6143,15 +6173,25 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 					mutated = true
 					schemaSavedDelta = schemaSaved
 					localFastSavedEst += schemaSaved
-					pendingRoleSavings = append(pendingRoleSavings, proxyRoleSaving{role: "tools", orig: schemaOrig, saved: schemaSaved})
+					if !toolDescSlimRes.Changed {
+						pendingRoleSavings = append(pendingRoleSavings, proxyRoleSaving{role: "tools", orig: schemaOrig, saved: schemaSaved})
+					}
 					if wantToolsLogJSON && origToolsJSON != "" && compToolsJSON != "" {
-						ratio, kind, enc := formatLocalFastRatio(schemaOrig, schemaOrig-schemaSaved, p.TokenEncoding)
+						logOrigTok := schemaOrig
+						logOrigJSON := origToolsJSON
+						if toolDescSlimRes.Changed && initialToolsOrig > 0 {
+							logOrigTok = initialToolsOrig
+							if len(rawToolsSpan) > 0 {
+								logOrigJSON = string(rawToolsSpan)
+							}
+						}
+						ratio, kind, enc := formatLocalFastRatio(logOrigTok, schemaAfterTok, p.TokenEncoding)
 						schemaLogID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
 						logEntry := ProxyLog{
 							ID: schemaLogID, Timestamp: time.Now().Format("15:04:05"),
 							Protocol: adapter.protocol, Dialect: dialect.Name, Domains: domains, Role: "tools",
 							Mode:     "live",
-							Original: origToolsJSON, Compiled: compToolsJSON,
+							Original: logOrigJSON, Compiled: compToolsJSON,
 							Decision:            "local_fast",
 							Reason:              "工具定义 Schema 本地无损瘦身（<1ms），跳过模型往返",
 							Ratio:               ratio,
@@ -6161,7 +6201,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 							ElapsedMs:           time.Since(compileStart).Milliseconds(),
 							Strategy:            "local_tool_schema",
 						}
-						if redactedLog != nil && wantRedactedToolsLog {
+						if redactedLog != nil && wantRedactedToolsLog && !toolDescSlimRes.Changed {
 							preBody := &redactedLog.liveBody
 							logEntry.Original = preBody.origText
 							logEntry.Compiled = preBody.compText
@@ -6180,7 +6220,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 					dryRunToolsTarget = dryRunCandidatePayload
 				}
 				schemaStart := time.Now()
-				if schemaOrig, schemaSaved, origToolsJSON, _, _, _, redactedLog, ok := compactUnprotectedToolSchemasFastWithRedactedLog(compileCtx, adapter.protocol, dryRunToolsTarget, skipCache, compactSchemaDescs, p.TokenEncoding, wantToolsLogJSON, wantRedactedToolsLog, toolsHash, rawToolsSpan, hasToolsSpan, true, blockStats.toolDescMutated, initialToolsOrig, warmMetaForPrune); ok && schemaSaved > 0 {
+				if schemaOrig, schemaSaved, origToolsJSON, _, _, _, redactedLog, ok := compactUnprotectedToolSchemasFastWithRedactedLog(compileCtx, adapter.protocol, dryRunToolsTarget, skipCache, compactSchemaDescs, p.TokenEncoding, wantToolsLogJSON, wantRedactedToolsLog, toolsHash, rawToolsSpan, hasToolsSpan, true, toolsMutatedBeforePrune, initialToolsOrig, warmMetaForPrune); ok && schemaSaved > 0 {
 					toolsAfterMeasured = true
 					schemaAfterTok = schemaOrig - schemaSaved
 					cachedRedactedLog = redactedLog
@@ -6190,12 +6230,14 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 					schemaSavedDelta = schemaSaved
 					localFastSavedEst += schemaSaved
 					if wantToolsLogJSON {
-						if origToolsJSON == "" && redactedLog == nil && payload["tools"] != nil {
+						if toolDescSlimRes.Changed && len(rawToolsSpan) > 0 {
+							origToolsJSON = string(rawToolsSpan)
+						} else if origToolsJSON == "" && redactedLog == nil && payload["tools"] != nil {
 							if rawOrigTools, err := marshalProxyValue(payload["tools"]); err == nil && len(rawOrigTools) > 0 {
 								origToolsJSON = string(rawOrigTools)
 							}
 						}
-						if redactedLog != nil && wantRedactedToolsLog {
+						if redactedLog != nil && wantRedactedToolsLog && !toolDescSlimRes.Changed {
 							ratio, kind, enc := formatLocalFastRatio(initialToolsOrig, schemaAfterTok, p.TokenEncoding)
 							schemaLogID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
 							preBody := &redactedLog.dryRunBody
@@ -6291,8 +6333,8 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		// Populate warm toolsHash skip-decode metadata when tools had no cache_control,
 		// no tool description mutated, and either mode is strictly deterministic or zero
 		// tool description blocks qualified for LLM compilation.
-		if !toolsFast.skipped && warmToolsQueryValid && hasToolsSpan && len(rawToolsSpan) > 0 && len(rawToolsSpan) <= maxToolSchemaArtifactRawBytes &&
-			initialToolsOrig > 0 && !blockStats.toolDescMutated && !toolsHasCacheControl && compileCtx.Err() == nil &&
+		if !toolsFast.skipped && !slimToolDescs && warmToolsQueryValid && hasToolsSpan && len(rawToolsSpan) > 0 && len(rawToolsSpan) <= maxToolSchemaArtifactRawBytes &&
+			initialToolsOrig > 0 && !toolsMutatedBeforePrune && !toolsHasCacheControl && compileCtx.Err() == nil &&
 			!isToolSchemaCacheProtected(adapter.protocol, payload, skipCache) &&
 			(warmToolsQuery.deterministicOnly || !handledToolDescs) {
 			storeKey := warmToolsQuery
@@ -6324,7 +6366,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			finalToolsTok := initialToolsOrig
 			if toolsAfterMeasured {
 				finalToolsTok = schemaAfterTok
-			} else if blockStats.toolDescMutated {
+			} else if blockStats.toolDescMutated || toolDescSlimRes.Changed {
 				finalToolsTok = measureRawToolsTokensContext(compileCtx, toolsTarget, p.TokenEncoding)
 			}
 			if finalToolsTok > initialToolsOrig {
@@ -6338,12 +6380,79 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 				estCompTotal += finalToolsTok
 			}
 			if toolsSaved > 0 {
-				if schemaSavedDelta > 0 {
+				if schemaSavedDelta > 0 || toolDescSlimRes.Changed {
 					origTokens += initialToolsOrig
 				} else {
 					origTokens += min(initialToolsOrig, blockStats.toolDescOrig)
 				}
 				savedTokens += toolsSaved
+			}
+			if toolDescSlimRes.Changed && toolsSaved > 0 {
+				slimExtraSaved := toolsSaved - schemaSavedDelta
+				if slimExtraSaved < 0 {
+					slimExtraSaved = 0
+				}
+				if slimExtraSaved > 0 {
+					localFastSavedEst += slimExtraSaved
+				}
+				obsSaved := toolDescSlimRes.TokensSaved
+				if obsSaved <= 0 {
+					obsSaved = slimExtraSaved
+				}
+				if !dryRun {
+					mutated = true
+					pendingRoleSavings = append(pendingRoleSavings, proxyRoleSaving{role: "tools", orig: initialToolsOrig, saved: toolsSaved})
+					recordRequestLocalCompressObservationWithGuard(compileCtx, toolDescSlimDur, "local_tool_desc_slim", obsSaved, "local_guards", toolDescSlimDur)
+					recordRequestBlockReasonWithTokens(compileCtx, "tools", "local_tool_desc_slim", telemetry.ReasonAdoptedLocal, fmt.Sprintf("MCP 工具描述确定性瘦身（%d 项，省 %d 字节）", toolDescSlimRes.SlimmedCount, toolDescSlimRes.BytesSaved), "local_guards", toolDescSlimRes.TokensOrig, obsSaved)
+					if schemaSavedDelta == 0 && !blockStats.toolDescMutated && hasToolsSpan && payload["tools"] != nil {
+						if encodedTools, encErr := marshalProxyValue(payload["tools"]); encErr == nil && len(encodedTools) > 0 {
+							slimmedToolsRaw = encodedTools
+						}
+					}
+				} else {
+					recordRequestLocalCompressObservationWithGuard(compileCtx, toolDescSlimDur, "local_tool_desc_slim", obsSaved, "local_guards", toolDescSlimDur)
+					recordRequestBlockReasonWithTokens(compileCtx, "tools", "local_tool_desc_slim", telemetry.ReasonDryRun, fmt.Sprintf("Dry-Run MCP 工具描述确定性瘦身可省测算（%d 项，省 %d 字节）", toolDescSlimRes.SlimmedCount, toolDescSlimRes.BytesSaved), "local_guards", toolDescSlimRes.TokensOrig, obsSaved)
+				}
+				if len(logIDs) == 0 {
+					origToolsJSON := string(rawToolsSpan)
+					if origToolsJSON == "" && payload["tools"] != nil {
+						if rawOrig, encErr := marshalProxyValue(payload["tools"]); encErr == nil {
+							origToolsJSON = string(rawOrig)
+						}
+					}
+					compToolsJSON := origToolsJSON
+					logMode, decision, reason := "dry_run", "dry_run_would_adopt", "Dry-Run 观察模式：MCP 工具描述确定性瘦身可省 Token，实际已原样转发原文"
+					if !dryRun {
+						logMode, decision, reason = "live", "local_fast", fmt.Sprintf("MCP 工具描述确定性瘦身（<1ms，%d 项省 %d 字节），跳过模型往返", toolDescSlimRes.SlimmedCount, toolDescSlimRes.BytesSaved)
+						if len(slimmedToolsRaw) > 0 {
+							compToolsJSON = string(slimmedToolsRaw)
+						} else if payload["tools"] != nil {
+							if rawComp, encErr := marshalProxyValue(payload["tools"]); encErr == nil {
+								compToolsJSON = string(rawComp)
+							}
+						}
+					}
+					if origToolsJSON != "" {
+						ratio, kind, enc := formatLocalFastRatio(initialToolsOrig, finalToolsTok, p.TokenEncoding)
+						slimLogID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
+						appendProxyLog(ProxyLog{
+							ID: slimLogID, Timestamp: time.Now().Format("15:04:05"),
+							Protocol: adapter.protocol, Dialect: dialect.Name, Domains: domains, Role: "tools",
+							Mode:                logMode,
+							Original:            origToolsJSON,
+							Compiled:            compToolsJSON,
+							Decision:            decision,
+							Reason:              reason,
+							Ratio:               ratio,
+							MeasurementKind:     kind,
+							MeasurementEncoding: enc,
+							ValidationMethod:    "local_guards",
+							ElapsedMs:           time.Since(compileStart).Milliseconds(),
+							Strategy:            "local_tool_desc_slim",
+						})
+						logIDs = append(logIDs, slimLogID)
+					}
+				}
 			}
 		}
 		if localFastSavedEst > savedTokens {
@@ -6351,11 +6460,10 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		}
 
 		obs = usageTracker.snapshotObservations()
-		usedLocal = usageTracker.usedLocal.Load() || schemaSavedDelta > 0 || mcpListToolsSchemaSaved > 0 || pendingToolCompacted > 0
+		usedLocal = usageTracker.usedLocal.Load() || schemaSavedDelta > 0 || mcpListToolsSchemaSaved > 0 || pendingToolCompacted > 0 || (toolDescSlimRes.Changed && toolDescSlimRes.TokensSaved > 0)
 		usedCache = usageTracker.usedCache.Load()
 		usedLLM = obs.llmCompileSucceeded
 		valRejected = usageTracker.valRejected.Load()
-		isLocalOnly := resolveActiveRuntimePreset(policy, p) == StrategyPresetLocalOnly
 
 		if usedLocal || pendingToolDistilled > 0 {
 			localMethod := strings.Join(obs.localCompressMethods, "+")
@@ -6888,11 +6996,16 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		}
 		var extraSpanBacking [1]jsonRawSpanPatch
 		var extraSpans []jsonRawSpanPatch
-		if schemaSavedDelta > 0 && hasToolsSpan && !blockStats.toolDescMutated && len(prunedToolsRaw) > 0 {
-			extraSpanBacking[0] = jsonRawSpanPatch{start: toolsSpanStart, end: toolsSpanEnd, encoded: prunedToolsRaw}
-			extraSpans = extraSpanBacking[:1]
+		if hasToolsSpan && !blockStats.toolDescMutated {
+			if schemaSavedDelta > 0 && len(prunedToolsRaw) > 0 {
+				extraSpanBacking[0] = jsonRawSpanPatch{start: toolsSpanStart, end: toolsSpanEnd, encoded: prunedToolsRaw}
+				extraSpans = extraSpanBacking[:1]
+			} else if toolDescSlimRes.Changed && len(slimmedToolsRaw) > 0 {
+				extraSpanBacking[0] = jsonRawSpanPatch{start: toolsSpanStart, end: toolsSpanEnd, encoded: slimmedToolsRaw}
+				extraSpans = extraSpanBacking[:1]
+			}
 		}
-		if !blockStats.unpatchableMutation && (len(blockStats.patches) > 0 || len(extraSpans) > 0) && (schemaSavedDelta == 0 || len(extraSpans) > 0) {
+		if !blockStats.unpatchableMutation && (len(blockStats.patches) > 0 || len(extraSpans) > 0) && ((schemaSavedDelta == 0 && !toolDescSlimRes.Changed) || len(extraSpans) > 0) {
 			if patched, patchedPoolBuf, ok := patchJSONRawBodyWithSpansAlloc(rawBody, blockStats.patches, extraSpans, acquireProxyBodyBuf); ok {
 				modifiedBody = patched
 				modifiedBodyPoolBuf = patchedPoolBuf
@@ -7241,6 +7354,12 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	setDiagnosticHeader(w.Header(), "X-Babel-Request-Id", requestID)
 	setDiagnosticHeader(w.Header(), "X-Babel-Status", babelStatus)
 	setDiagnosticHeader(w.Header(), "X-Babel-Compile-Ms", fmt.Sprintf("%d", compileElapsedMS))
+	if adaptiveBudget.Active {
+		setDiagnosticHeader(w.Header(), "X-Babel-Adaptive-Budget", "active")
+	}
+	if bypassCacheGuard {
+		setDiagnosticHeader(w.Header(), "X-Babel-Cache-Guard", "bypassed")
+	}
 	if reqOrigTokens > 0 {
 		setDiagnosticHeader(w.Header(), "X-Babel-Request-Original-Tokens", strconv.Itoa(reqOrigTokens))
 		setDiagnosticHeader(w.Header(), "X-Babel-Request-Sent-Tokens", strconv.Itoa(reqSentTokens))
