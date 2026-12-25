@@ -215,7 +215,7 @@ export default function SavingsBreakdownPanel({
         </div>
       </div>
 
-      <div className="p-4">
+      <div className={groupBy === 'protocol_role' ? '' : 'p-4'}>
         {groupBy === 'client' && (
           clientRows.length === 0 && unattributedCost <= 0 ? (
             <EmptyState headingAs="h3" title="暂无按客户端分组数据" description="收到代理请求后将按客户端来源自动聚合。" />
@@ -463,7 +463,7 @@ export default function SavingsBreakdownPanel({
         )}
 
         {groupBy === 'source' && (
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 font-mono text-xs tabular-nums">
+          <div className="grid grid-cols-1 divide-y divide-[var(--border-hairline)] font-mono text-xs tabular-nums sm:grid-cols-3 sm:divide-x sm:divide-y-0">
             {[
               {
                 label: '本地确定性压缩',
@@ -488,7 +488,7 @@ export default function SavingsBreakdownPanel({
               return (
                 <div
                   key={item.label}
-                  className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] p-3 space-y-1.5"
+                  className="space-y-1.5 py-3 first:pt-0 last:pb-0 sm:px-4 sm:py-0 sm:first:pl-0 sm:last:pr-0"
                 >
                   <StatusTag tone={item.tone} label={item.label} />
                   <div className="text-lg font-semibold text-[var(--text-primary)]">
@@ -504,7 +504,7 @@ export default function SavingsBreakdownPanel({
         )}
 
         {groupBy === 'cache' && (
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 font-mono text-xs tabular-nums">
+          <div className="grid grid-cols-1 divide-y divide-[var(--border-hairline)] font-mono text-xs tabular-nums sm:grid-cols-2 sm:divide-x sm:divide-y-0">
             {[
               {
                 label: '缓存命中复用 (0 编译开销)',
@@ -524,7 +524,7 @@ export default function SavingsBreakdownPanel({
               return (
                 <div
                   key={item.label}
-                  className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] p-3 space-y-1.5"
+                  className="space-y-1.5 py-3 first:pt-0 last:pb-0 sm:px-4 sm:py-0 sm:first:pl-0 sm:last:pr-0"
                 >
                   <StatusTag tone={item.tone} label={item.label} />
                   <div className="text-lg font-semibold text-[var(--text-primary)]">
@@ -540,10 +540,10 @@ export default function SavingsBreakdownPanel({
         )}
 
         {groupBy === 'protocol_role' && (
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          <div className="grid grid-cols-1 divide-y divide-[var(--border-hairline)] lg:grid-cols-2 lg:divide-x lg:divide-y-0">
             {/* Protocol Breakdown with Drill-Down */}
-            <section aria-label="当前会话实时协议分布" className="babel-hairline-panel overflow-hidden">
-              <div className="flex items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-surface-2)] px-4 py-2.5">
+            <section aria-label="当前会话实时协议分布" className="min-w-0">
+              <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-4 py-2.5">
                 <h2 className="m-0 text-[15px] font-semibold text-[var(--text-primary)]">当前会话实时协议分布</h2>
                 <span className="font-mono text-xs text-[var(--text-muted)] tabular-nums">
                   {protocolEntries.length} 个协议
@@ -645,8 +645,8 @@ export default function SavingsBreakdownPanel({
             </section>
 
             {/* Role Breakdown with Drill-Down */}
-            <section aria-label="当前会话实时角色块分布" className="babel-hairline-panel overflow-hidden">
-              <div className="flex items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-surface-2)] px-4 py-2.5">
+            <section aria-label="当前会话实时角色块分布" className="min-w-0">
+              <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-4 py-2.5">
                 <h2 className="m-0 text-[15px] font-semibold text-[var(--text-primary)]">当前会话实时角色块分布</h2>
                 <span className="font-mono text-xs text-[var(--text-muted)] tabular-nums">
                   {roleEntries.length} 类角色
