@@ -252,6 +252,14 @@ func currentAuthToken() -> String? {
 
 // MARK: - API Models
 
+struct HealthzGuardrailAlert: Decodable, Equatable, Sendable {
+    let kind: String?
+    let severity: String?
+    let detail: String?
+    let timestamp: String?
+    let model: String?
+}
+
 struct HealthzResponse: Decodable, Sendable {
     let status: String
     let version: String?
@@ -263,6 +271,10 @@ struct HealthzResponse: Decodable, Sendable {
     let proxySpeed: ProxySpeedInfo?
     let metrics: HealthzMetrics?
     let roi: HealthzROI?
+    let guardrailAlertsTotal: Int?
+    let latestGuardrailAlert: HealthzGuardrailAlert?
+    let hourlySpendUSD: Double?
+    let dailySpendUSD: Double?
 
     enum CodingKeys: String, CodingKey {
         case status
@@ -275,6 +287,10 @@ struct HealthzResponse: Decodable, Sendable {
         case proxySpeed = "proxy_speed"
         case metrics
         case roi
+        case guardrailAlertsTotal = "guardrail_alerts_total"
+        case latestGuardrailAlert = "latest_guardrail_alert"
+        case hourlySpendUSD = "hourly_spend_usd"
+        case dailySpendUSD = "daily_spend_usd"
     }
 
     var resolvedProxyMode: String {
@@ -439,9 +455,29 @@ struct TraySnapshot: Equatable, Sendable {
     var netSavedUSD24h: Double = 0
     var ledgerAuthRequired: Bool = false
     var version: String = ""
+    var guardrailAlertsTotal: Int = 0
+    var latestGuardrailAlert: HealthzGuardrailAlert? = nil
+    var acknowledgedGuardrailAlertsCount: Int = 0
 
     var isOnline: Bool {
         connection == .onlineManaged || connection == .onlineExternal
+    }
+
+    var hasUnacknowledgedGuardrailAlert: Bool {
+        isOnline && guardrailAlertsTotal > 0 && guardrailAlertsTotal > acknowledgedGuardrailAlertsCount
+    }
+
+    mutating func applyGuardrailSummary(alertsTotal: Int?, latestAlert: HealthzGuardrailAlert?) {
+        let total = max(0, alertsTotal ?? 0)
+        if total < acknowledgedGuardrailAlertsCount {
+            acknowledgedGuardrailAlertsCount = total
+        }
+        guardrailAlertsTotal = total
+        latestGuardrailAlert = total > 0 ? latestAlert : nil
+    }
+
+    mutating func acknowledgeGuardrailAlerts() {
+        acknowledgedGuardrailAlertsCount = max(acknowledgedGuardrailAlertsCount, guardrailAlertsTotal)
     }
 }
 
@@ -504,35 +540,97 @@ func displayPresetLabel(_ preset: String) -> String {
 }
 
 func formatStatusBarTitle(snapshot: TraySnapshot) -> String {
+    let baseTitle: String
     switch snapshot.connection {
     case .starting:
-        return "Babel"
+        baseTitle = "Babel"
     case .offline, .unverifiedListener:
-        return "离线"
+        baseTitle = "离线"
     case .onlineManaged, .onlineExternal:
         switch snapshot.proxyMode {
         case "passthrough":
-            return "暂停"
+            baseTitle = "暂停"
         case "dry_run":
             if snapshot.dryRunPotentialTokens24h > 0 {
                 let pct = max(0, min(99, Int(snapshot.dryRunPotentialRatePct24h.rounded())))
                 if pct > 0 {
-                    return "Dry -\(pct)% · \(formatCompactTokens(snapshot.dryRunPotentialTokens24h))"
+                    baseTitle = "Dry -\(pct)% · \(formatCompactTokens(snapshot.dryRunPotentialTokens24h))"
+                } else {
+                    baseTitle = "Dry -\(formatCompactTokens(snapshot.dryRunPotentialTokens24h))"
                 }
-                return "Dry -\(formatCompactTokens(snapshot.dryRunPotentialTokens24h))"
+            } else {
+                baseTitle = "Dry-Run"
             }
-            return "Dry-Run"
         default:
             if snapshot.savedTokens24h > 0 {
                 let pct = max(0, min(99, Int(snapshot.savingsRatePct24h.rounded())))
                 if pct > 0 {
-                    return "-\(pct)% · \(formatCompactTokens(snapshot.savedTokens24h))"
+                    baseTitle = "-\(pct)% · \(formatCompactTokens(snapshot.savedTokens24h))"
+                } else {
+                    baseTitle = "-\(formatCompactTokens(snapshot.savedTokens24h))"
                 }
-                return "-\(formatCompactTokens(snapshot.savedTokens24h))"
+            } else {
+                baseTitle = "Babel"
             }
-            return "Babel"
         }
     }
+
+    if snapshot.hasUnacknowledgedGuardrailAlert {
+        if baseTitle == "Babel" {
+            return "⚠ 护栏"
+        }
+        return "⚠ 护栏 · \(baseTitle)"
+    }
+    return baseTitle
+}
+
+func displayGuardrailKindLabel(_ kind: String?) -> String {
+    let trimmed = (kind ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    switch trimmed.lowercased() {
+    case "loop_detected":
+        return "死循环检测"
+    case "hourly_budget":
+        return "小时预算超限"
+    case "daily_budget":
+        return "每日预算超限"
+    case "":
+        return "安全护栏"
+    default:
+        return trimmed
+    }
+}
+
+func sanitizeMenuInlineText(_ raw: String, maxLength: Int) -> String {
+    let cleaned = raw
+        .components(separatedBy: .controlCharacters)
+        .joined(separator: " ")
+        .split(whereSeparator: { $0.isWhitespace })
+        .joined(separator: " ")
+    if cleaned.count <= maxLength {
+        return cleaned
+    }
+    if maxLength <= 1 {
+        return String(cleaned.prefix(max(0, maxLength)))
+    }
+    return String(cleaned.prefix(maxLength - 1)) + "…"
+}
+
+func formatGuardrailAlertLine(snapshot: TraySnapshot) -> String? {
+    guard snapshot.hasUnacknowledgedGuardrailAlert else {
+        return nil
+    }
+    let count = snapshot.guardrailAlertsTotal
+    guard let alert = snapshot.latestGuardrailAlert else {
+        return "⚠ 护栏告警 (\(count))"
+    }
+    let kindLabel = displayGuardrailKindLabel(alert.kind)
+    let sevRaw = (alert.severity ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let sevTag = (sevRaw == "blocked" || sevRaw == "block") ? "[已拦截] " : ""
+    let detail = sanitizeMenuInlineText(alert.detail ?? "", maxLength: 44)
+    if detail.isEmpty {
+        return "⚠ 护栏告警 (\(count))：\(sevTag)\(kindLabel)"
+    }
+    return "⚠ 护栏告警 (\(count))：\(sevTag)\(kindLabel) · \(detail)"
 }
 
 func formatStatusLine(snapshot: TraySnapshot, target: ServeTarget) -> String {
@@ -811,6 +909,8 @@ final class BabelTrayAppDelegate: NSObject, NSApplicationDelegate {
     private let statusMenuItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let savingsMenuItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let policyMenuItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let guardrailAlertMenuItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let acknowledgeGuardrailMenuItem = NSMenuItem(title: "确认忽略护栏告警", action: #selector(acknowledgeGuardrailAlert), keyEquivalent: "")
     private let openConsoleMenuItem = NSMenuItem(title: "打开 Web 控制台", action: #selector(openWebConsole), keyEquivalent: "")
     private let restartMenuItem = NSMenuItem(title: "重启托管代理", action: #selector(restartManagedProxy), keyEquivalent: "")
 
@@ -878,9 +978,16 @@ final class BabelTrayAppDelegate: NSObject, NSApplicationDelegate {
         statusMenuItem.isEnabled = false
         savingsMenuItem.isEnabled = false
         policyMenuItem.isEnabled = false
+        guardrailAlertMenuItem.isEnabled = false
+        guardrailAlertMenuItem.isHidden = true
+        acknowledgeGuardrailMenuItem.target = self
+        acknowledgeGuardrailMenuItem.isEnabled = false
+        acknowledgeGuardrailMenuItem.isHidden = true
         menu.addItem(statusMenuItem)
         menu.addItem(savingsMenuItem)
         menu.addItem(policyMenuItem)
+        menu.addItem(guardrailAlertMenuItem)
+        menu.addItem(acknowledgeGuardrailMenuItem)
         menu.addItem(.separator())
 
         openConsoleMenuItem.target = self
@@ -1132,6 +1239,10 @@ final class BabelTrayAppDelegate: NSObject, NSApplicationDelegate {
         snapshot.proxyMode = health.resolvedProxyMode
         snapshot.strategyPreset = health.resolvedPreset
         snapshot.version = health.version ?? ""
+        snapshot.applyGuardrailSummary(
+            alertsTotal: health.guardrailAlertsTotal,
+            latestAlert: health.latestGuardrailAlert
+        )
 
         // Keep fallback counters from /healthz if ledger hasn't responded yet.
         if let m = health.metrics,
@@ -1199,15 +1310,33 @@ final class BabelTrayAppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - UI Sync
 
     private func refreshUI() {
+        let alertLine = formatGuardrailAlertLine(snapshot: snapshot)
+
         if let button = statusItem?.button {
             let label = formatStatusBarTitle(snapshot: snapshot)
             button.title = " " + label
-            button.toolTip = "\(formatStatusLine(snapshot: snapshot, target: target)) | \(formatPolicyLine(snapshot: snapshot))"
+            if let alertLine {
+                button.toolTip = "\(alertLine) | \(formatStatusLine(snapshot: snapshot, target: target))"
+            } else {
+                button.toolTip = "\(formatStatusLine(snapshot: snapshot, target: target)) | \(formatPolicyLine(snapshot: snapshot))"
+            }
         }
 
         statusMenuItem.title = formatStatusLine(snapshot: snapshot, target: target)
         savingsMenuItem.title = formatSavingsLine(snapshot: snapshot)
         policyMenuItem.title = formatPolicyLine(snapshot: snapshot)
+
+        if let alertLine {
+            guardrailAlertMenuItem.title = alertLine
+            guardrailAlertMenuItem.isHidden = false
+            acknowledgeGuardrailMenuItem.isHidden = false
+            acknowledgeGuardrailMenuItem.isEnabled = true
+        } else {
+            guardrailAlertMenuItem.title = ""
+            guardrailAlertMenuItem.isHidden = true
+            acknowledgeGuardrailMenuItem.isHidden = true
+            acknowledgeGuardrailMenuItem.isEnabled = false
+        }
 
         let canMutate = snapshot.isOnline && !snapshot.ledgerAuthRequired
         for (key, item) in modeItems {
@@ -1225,6 +1354,11 @@ final class BabelTrayAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     // MARK: - Menu Actions
+
+    @objc private func acknowledgeGuardrailAlert() {
+        snapshot.acknowledgeGuardrailAlerts()
+        refreshUI()
+    }
 
     @objc private func openWebConsole() {
         NSWorkspace.shared.open(target.consoleURL)
@@ -1394,8 +1528,21 @@ func runSmokeCheck() -> Int32 {
     guard let healthz = try? JSONDecoder().decode(HealthzResponse.self, from: Data(sampleHealthz.utf8)),
           healthz.status == "ok",
           healthz.resolvedProxyMode == "active",
-          healthz.resolvedPreset == "balanced" else {
-        return fail("failed to decode sample /healthz JSON")
+          healthz.resolvedPreset == "balanced",
+          healthz.guardrailAlertsTotal == nil,
+          healthz.latestGuardrailAlert == nil else {
+        return fail("failed to decode legacy /healthz JSON")
+    }
+
+    let sampleHealthzWithGuardrails = """
+    {"status":"ok","version":"v4.0.0","proxy_mode":"active","effective_preset":"balanced","proxy_speed":{"dry_run":false,"proxy_mode":"active"},"guardrail_alerts_total":2,"latest_guardrail_alert":{"kind":"loop_detected","severity":"blocked","detail":"Repeated error 5x in 120s","timestamp":"2026-12-25T14:22:05Z"},"hourly_spend_usd":0.42,"daily_spend_usd":2.85}
+    """
+    guard let guardHealthz = try? JSONDecoder().decode(HealthzResponse.self, from: Data(sampleHealthzWithGuardrails.utf8)),
+          guardHealthz.guardrailAlertsTotal == 2,
+          guardHealthz.latestGuardrailAlert?.kind == "loop_detected",
+          guardHealthz.latestGuardrailAlert?.severity == "blocked",
+          guardHealthz.latestGuardrailAlert?.detail == "Repeated error 5x in 120s" else {
+        return fail("failed to decode v4.0.0 guardrail /healthz JSON")
     }
 
     let sampleLedger = """
@@ -1449,6 +1596,52 @@ func runSmokeCheck() -> Int32 {
     guard formatStatusBarTitle(snapshot: snap) == "Babel" else {
         return fail("idle title mismatch: \(formatStatusBarTitle(snapshot: snap))")
     }
+
+    // Guardrail alert badge, menu line, local acknowledgment, newer-alert re-trigger, and server reset
+    snap.applyGuardrailSummary(alertsTotal: guardHealthz.guardrailAlertsTotal, latestAlert: guardHealthz.latestGuardrailAlert)
+    guard snap.hasUnacknowledgedGuardrailAlert,
+          formatStatusBarTitle(snapshot: snap) == "⚠ 护栏" else {
+        return fail("guardrail idle title mismatch: \(formatStatusBarTitle(snapshot: snap))")
+    }
+    snap.savedTokens24h = 12_400
+    snap.savingsRatePct24h = 34.0
+    guard formatStatusBarTitle(snapshot: snap) == "⚠ 护栏 · -34% · 12.4k" else {
+        return fail("guardrail active title mismatch: \(formatStatusBarTitle(snapshot: snap))")
+    }
+    guard let alertMenuLine = formatGuardrailAlertLine(snapshot: snap),
+          alertMenuLine.contains("⚠ 护栏告警 (2)"),
+          alertMenuLine.contains("[已拦截]"),
+          alertMenuLine.contains("死循环检测") else {
+        return fail("guardrail menu line mismatch: \(String(describing: formatGuardrailAlertLine(snapshot: snap)))")
+    }
+    snap.acknowledgeGuardrailAlerts()
+    guard !snap.hasUnacknowledgedGuardrailAlert,
+          formatStatusBarTitle(snapshot: snap) == "-34% · 12.4k",
+          formatGuardrailAlertLine(snapshot: snap) == nil else {
+        return fail("guardrail acknowledge did not clear badge: \(formatStatusBarTitle(snapshot: snap))")
+    }
+    snap.applyGuardrailSummary(
+        alertsTotal: 3,
+        latestAlert: HealthzGuardrailAlert(kind: "hourly_budget", severity: "warn", detail: "Spend $1.20 >= $1.00", timestamp: "2026-12-25T14:30:00Z", model: nil)
+    )
+    guard snap.hasUnacknowledgedGuardrailAlert,
+          formatStatusBarTitle(snapshot: snap) == "⚠ 护栏 · -34% · 12.4k",
+          formatGuardrailAlertLine(snapshot: snap)?.contains("小时预算超限") == true else {
+        return fail("newer guardrail alert did not re-trigger badge")
+    }
+    snap.acknowledgeGuardrailAlerts()
+    snap.applyGuardrailSummary(alertsTotal: 0, latestAlert: nil)
+    snap.applyGuardrailSummary(
+        alertsTotal: 1,
+        latestAlert: HealthzGuardrailAlert(kind: "daily_budget", severity: "warn", detail: "Daily budget exceeded", timestamp: "2026-12-25T15:00:00Z", model: nil)
+    )
+    guard snap.hasUnacknowledgedGuardrailAlert,
+          formatStatusBarTitle(snapshot: snap) == "⚠ 护栏 · -34% · 12.4k" else {
+        return fail("guardrail reset -> new alert did not trigger badge")
+    }
+    snap.applyGuardrailSummary(alertsTotal: 0, latestAlert: nil)
+
+    snap.savedTokens24h = 0
     snap.proxyMode = "passthrough"
     guard formatStatusBarTitle(snapshot: snap) == "暂停" else {
         return fail("passthrough title mismatch: \(formatStatusBarTitle(snapshot: snap))")
