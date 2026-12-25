@@ -799,6 +799,28 @@ export default function RequestInspectorDrawer({
     return effectiveRecord?.elapsed_ms;
   }, [effectiveRecord?.elapsed_ms, siblings]);
 
+  const upstreamRoute = useMemo(() => {
+    const direct = effectiveRecord?.upstream_route?.trim();
+    if (direct) return direct;
+    return siblings.find((s) => Boolean(s.upstream_route?.trim()))?.upstream_route?.trim() || '';
+  }, [effectiveRecord?.upstream_route, siblings]);
+
+  const upstreamFailovers = useMemo(() => {
+    if (
+      typeof effectiveRecord?.upstream_failovers === 'number' &&
+      Number.isFinite(effectiveRecord.upstream_failovers) &&
+      effectiveRecord.upstream_failovers > 0
+    ) {
+      return Math.floor(effectiveRecord.upstream_failovers);
+    }
+    for (const s of siblings) {
+      if (typeof s.upstream_failovers === 'number' && Number.isFinite(s.upstream_failovers) && s.upstream_failovers > 0) {
+        return Math.floor(s.upstream_failovers);
+      }
+    }
+    return 0;
+  }, [effectiveRecord?.upstream_failovers, siblings]);
+
   const hasRealStages = useMemo(
     () => Boolean(requestStages && requestStages.length > 0),
     [requestStages],
@@ -929,6 +951,8 @@ export default function RequestInspectorDrawer({
           strategy: effectiveRecord.strategy || '',
           validation_method: effectiveRecord.validation_method || '',
           upstream_status: effectiveRecord.upstream_status ?? null,
+          ...(upstreamRoute ? { upstream_route: upstreamRoute } : {}),
+          ...(upstreamFailovers > 0 ? { upstream_failovers: upstreamFailovers } : {}),
           elapsed_ms: effectiveRecord.elapsed_ms ?? null,
           ratio: effectiveRecord.ratio || '',
           metering,
@@ -1015,9 +1039,24 @@ export default function RequestInspectorDrawer({
           <div className="flex min-w-0 flex-1 flex-wrap items-start justify-between gap-2.5">
             <div className="min-w-0 space-y-0.5">
               <div className="flex flex-wrap items-center gap-2">
-                <h2 className="m-0 text-[15px] font-semibold text-[var(--text-primary)]">{title}</h2>
+                <h2 className="m-0 text-balance text-[15px] font-semibold text-[var(--text-primary)]">{title}</h2>
                 {effectiveRecord && <StatusTag tone={meta.tone} label={meta.label} />}
                 {effectiveRecord?.cache_hit && <StatusTag tone="cache" label="缓存命中" />}
+                {upstreamRoute && (
+                  <StatusTag
+                    data-testid="inspector-upstream-route"
+                    tone="info"
+                    label={`路由 ${upstreamRoute}`}
+                    className="max-w-full min-w-0 break-all"
+                  />
+                )}
+                {upstreamFailovers > 0 && (
+                  <StatusTag
+                    data-testid="inspector-upstream-failovers"
+                    tone="warn"
+                    label={`故障切换 ×${upstreamFailovers}`}
+                  />
+                )}
               </div>
               {effectiveRecord && (
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-xs text-[var(--text-muted)] tabular-nums">

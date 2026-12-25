@@ -630,4 +630,106 @@ describe('SettingsView', () => {
     expect(configPathEl.parentElement?.className).toContain('flex-wrap');
     expect(configPathEl.parentElement?.className).toContain('min-w-0');
   });
+
+  it('hydrates upstream_routes, preserves saved route keys on save, adds new routes, and tests matching via /api/routes/test', async () => {
+    const configWithRoutes: ConfigResponse = {
+      ...BASE_CONFIG,
+      profiles: {
+        ...BASE_CONFIG.profiles,
+        main: {
+          ...BASE_CONFIG.profiles.main,
+          fallback_profile: '',
+          upstream_routes: [
+            {
+              id: 'claude-primary',
+              name: 'Claude 主备线',
+              protocol: 'anthropic',
+              model_pattern: 'claude-*',
+              enabled: true,
+              primary: {
+                url: 'https://api.anthropic.com',
+                api_key_configured: true,
+                api_key_masked: 'sk-ant-***99',
+                api_key_source: 'inline',
+              },
+              fallbacks: [
+                {
+                  url: 'https://relay.example.com',
+                  model_rewrite: 'anthropic/claude-sonnet-4',
+                  api_key_configured: true,
+                  api_key_source: 'env',
+                  api_key_env_ref: 'env:RELAY_KEY',
+                },
+              ],
+            },
+          ],
+        },
+      },
+    };
+
+    vi.spyOn(apiClient, 'getConfig').mockResolvedValue(configWithRoutes);
+    const saveSpy = vi.spyOn(apiClient, 'saveConfig').mockResolvedValue({ status: 'ok' });
+    const testRoutesSpy = vi.spyOn(apiClient, 'testRoutes').mockResolvedValue({
+      matched: true,
+      route_id: 'claude-primary',
+      route_name: 'Claude 主备线',
+      candidates: [
+        { url: 'https://api.anthropic.com', auth_mode: 'route_inline', role: 'primary' },
+        {
+          url: 'https://relay.example.com',
+          model_rewrite: 'anthropic/claude-sonnet-4',
+          auth_mode: 'route_env',
+          role: 'fallback',
+        },
+      ],
+    });
+
+    render(
+      <ToastProvider>
+        <SettingsView health={MOCK_HEALTH} authRevision={0} />
+      </ToastProvider>,
+    );
+
+    const routesSection = await screen.findByTestId('upstream-routes-section');
+    expect(routesSection).toHaveTextContent('Claude 主备线');
+    expect(routesSection).toHaveTextContent('备线 1 条');
+
+    // Run inline route match simulation
+    fireEvent.click(screen.getByRole('button', { name: '模拟路由匹配' }));
+    await waitFor(() => {
+      expect(testRoutesSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId('route-test-result')).toHaveTextContent('命中自定义路由：Claude 主备线');
+    });
+
+    // Toggle route disabled and save -> sends upstream_routes with keep_existing_api_key: true
+    fireEvent.click(screen.getByLabelText('启用路由 Claude 主备线'));
+    expect(screen.getByText('有未保存更改')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '保存并激活方案' }));
+    await waitFor(() => {
+      expect(saveSpy).toHaveBeenCalledTimes(1);
+    });
+
+    const payload = saveSpy.mock.calls[0][0];
+    expect(payload.upstream_routes).toEqual([
+      {
+        id: 'claude-primary',
+        name: 'Claude 主备线',
+        protocol: 'anthropic',
+        model_pattern: 'claude-*',
+        enabled: false,
+        primary: {
+          url: 'https://api.anthropic.com',
+          keep_existing_api_key: true,
+        },
+        fallbacks: [
+          {
+            url: 'https://relay.example.com',
+            model_rewrite: 'anthropic/claude-sonnet-4',
+            keep_existing_api_key: true,
+          },
+        ],
+      },
+    ]);
+  });
 });

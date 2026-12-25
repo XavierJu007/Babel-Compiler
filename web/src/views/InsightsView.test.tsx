@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { BabelApiError, apiClient } from '../api/client';
-import type { HealthResponse, SavingsSeries } from '../api/types';
+import type { HealthResponse, SavingsSeries, XRayReport } from '../api/types';
 import InsightsView from './InsightsView';
 
 function makeHealth(): HealthResponse {
@@ -383,5 +383,84 @@ describe('InsightsView', () => {
     fireEvent.click(screen.getByRole('tab', { name: '1h' }));
     const alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent(/管理接口需要鉴权：未提供管理口令/);
+  });
+
+  it('synchronizes ContextXRayPanel with active 1h/24h/7d range tabs and handles unavailable endpoint gracefully', async () => {
+    const emptySeries: SavingsSeries = {
+      range: '24h',
+      step_seconds: 3600,
+      start: 1700000000,
+      end: 1700003600,
+      points: [],
+      totals: {
+        orig_tokens: 0,
+        saved_tokens: 0,
+        ratio_pct: 0,
+        proxy_saved: 0,
+        compile_saved: 0,
+        dry_run_orig: 0,
+        dry_run_saved: 0,
+        events: 0,
+      },
+      note: '',
+    };
+    const xray24h: XRayReport = {
+      range: '24h',
+      requests_analyzed: 18,
+      total_tokens: 60000,
+      saved_tokens: 15000,
+      composition: {
+        system_prompt: 10000,
+        tool_schemas: 24000,
+        file_reads: 12000,
+        shell_logs: 6000,
+        conversation: 8000,
+      },
+      mcp_servers: [
+        {
+          server: 'jira-mcp',
+          defined_tools: 16,
+          called_tools: 0,
+          unused_tools: 16,
+          call_count: 0,
+          avg_tokens_per_turn: 2100,
+          total_tokens: 21000,
+          wasted_tokens: 21000,
+          is_zombie: true,
+        },
+      ],
+      file_hotspots: [],
+      recommendations: [],
+      updated_at: '2026-12-25T10:00:00Z',
+    };
+    const xray7d: XRayReport = {
+      ...xray24h,
+      range: '7d',
+      requests_analyzed: 120,
+      total_tokens: 420000,
+      saved_tokens: 140000,
+    };
+
+    vi.spyOn(apiClient, 'getSavings').mockResolvedValue(emptySeries);
+    const getXRaySpy = vi
+      .spyOn(apiClient, 'getXRay')
+      .mockResolvedValueOnce(xray24h)
+      .mockResolvedValueOnce(xray7d);
+
+    render(<InsightsView health={makeHealth()} authRevision={0} />);
+
+    const xrayPanel = await screen.findByTestId('context-xray-panel');
+    await waitFor(() => {
+      expect(getXRaySpy).toHaveBeenCalledWith('24h', expect.any(AbortSignal));
+      expect(xrayPanel).toHaveTextContent('已分析 18 次请求');
+      expect(xrayPanel).toHaveTextContent('jira-mcp');
+    });
+
+    fireEvent.click(screen.getByRole('tab', { name: '7d' }));
+    await waitFor(() => {
+      expect(getXRaySpy).toHaveBeenCalledWith('7d', expect.any(AbortSignal));
+      expect(xrayPanel).toHaveTextContent('已分析 120 次请求');
+      expect(xrayPanel).toHaveTextContent('(近 7 天)');
+    });
   });
 });

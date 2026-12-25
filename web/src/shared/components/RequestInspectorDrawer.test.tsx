@@ -541,4 +541,54 @@ describe('RequestInspectorDrawer H1 Waterfall, Token-Role Delta Bar & Simulator 
     fireEvent.click(within(errBox).getByRole('button', { name: '重试' }));
     expect(onRetrySibling).toHaveBeenCalledTimes(1);
   });
+
+  it('displays upstream_route and amber upstream_failovers tag in the metadata header when present', () => {
+    const record: ProxyLog = {
+      id: 'route-log-1',
+      timestamp: '2026-12-25 11:00:00',
+      protocol: 'anthropic',
+      upstream_model: 'claude-sonnet-4',
+      upstream_route: 'Claude-Primary-Relay',
+      upstream_failovers: 2,
+      dialect: 'babel',
+      role: 'system',
+      decision: 'adopted',
+      ratio: '-32.0%',
+      cache_hit: false,
+      redacted: false,
+      elapsed_ms: 210,
+      original: 'System prompt payload',
+      compiled: 'Compact prompt',
+    };
+
+    const { rerender } = render(
+      <ToastProvider>
+        <RequestInspectorDrawer open loading={false} error={null} record={record} onClose={vi.fn()} />
+      </ToastProvider>,
+    );
+
+    const routeTag = screen.getByTestId('inspector-upstream-route');
+    expect(routeTag).toHaveTextContent('路由 Claude-Primary-Relay');
+    expect(routeTag.className).toContain('min-w-0');
+    expect(routeTag.className).toContain('break-all');
+
+    const failoverTag = screen.getByTestId('inspector-upstream-failovers');
+    expect(failoverTag).toHaveTextContent('故障切换 ×2');
+    expect(failoverTag.className).toContain('text-[var(--status-warn)]');
+
+    // When upstream_failovers is 0 or omitted, failover tag must NOT render
+    rerender(
+      <ToastProvider>
+        <RequestInspectorDrawer
+          open
+          loading={false}
+          error={null}
+          record={{ ...record, id: 'route-log-2', upstream_failovers: 0 }}
+          onClose={vi.fn()}
+        />
+      </ToastProvider>,
+    );
+    expect(screen.getByTestId('inspector-upstream-route')).toHaveTextContent('路由 Claude-Primary-Relay');
+    expect(screen.queryByTestId('inspector-upstream-failovers')).not.toBeInTheDocument();
+  });
 });

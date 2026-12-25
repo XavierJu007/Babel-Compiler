@@ -10,8 +10,10 @@ import type {
   ProxyBreakdown,
   SavingsRange,
   SavingsSeries,
+  XRayReport,
 } from '../../api/types';
 import { escapeCSVCell } from '../../components/history/exportUtils';
+import ContextXRayPanel from '../../components/insights/ContextXRayPanel';
 import SavingsChart, { type SavingsChartMode } from '../../components/insights/SavingsChart';
 import { clampNonNegative, formatExactTokens } from '../../components/insights/chartUtils';
 import { triggerBlobDownload } from '../../components/proxy/formatters';
@@ -417,6 +419,15 @@ export default function InsightsPage({ health: propHealth, authRevision, onNavig
     paused: isOffline,
   });
 
+  const xrayQuery = useServerQuery<XRayReport, readonly ['xray', SavingsRange]>({
+    queryKey: ['xray', range] as const,
+    queryFn: (signal) => apiClient.getXRay(range, signal),
+    deps: [authRevision],
+    pollIntervalMs: 30000,
+    paused: isOffline,
+    reportOfflineOnNetworkError: false,
+  });
+
   const series = savingsQuery.data;
   const totals = series?.totals;
   const coverage = series?.coverage ?? null;
@@ -427,6 +438,8 @@ export default function InsightsPage({ health: propHealth, authRevision, onNavig
   const displayedRangeLabel = RANGE_LABEL[displayedRange];
   const requestedRangeLabel = RANGE_LABEL[range];
   const isPreviousData = savingsQuery.isPreviousData;
+  const xrayDisplayedRange: SavingsRange = xrayQuery.dataKey?.[1] ?? range;
+  const xrayDisplayedRangeLabel = RANGE_LABEL[xrayDisplayedRange];
 
   // Strictly separate the 4 independent metrics (P1-01) — never sum compile_saved into proxy_actual!
   const proxyActual = useMemo<ProxyActualMetrics>(() => {
@@ -642,7 +655,10 @@ export default function InsightsPage({ health: propHealth, authRevision, onNavig
             size="sm"
             variant="secondary"
             disabled={isOffline}
-            onClick={() => void savingsQuery.refetch({ silent: false })}
+            onClick={() => {
+              void savingsQuery.refetch({ silent: false });
+              void xrayQuery.refetch({ silent: false });
+            }}
           >
             <RefreshCw className="h-3 w-3" aria-hidden="true" />
             <span>刷新</span>
@@ -897,6 +913,18 @@ export default function InsightsPage({ health: propHealth, authRevision, onNavig
           />
         )}
       </div>
+
+      {/* Context Bloat X-Ray Panel (Milestone 2 v3.0.0 — synchronized with active range) */}
+      <ContextXRayPanel
+        report={xrayQuery.data}
+        rangeLabel={xrayDisplayedRangeLabel}
+        loading={xrayQuery.loading}
+        refreshing={xrayQuery.refreshing}
+        error={xrayQuery.error}
+        isPreviousData={xrayQuery.isPreviousData}
+        requestedRangeLabel={requestedRangeLabel}
+        onRetry={() => void xrayQuery.refetch({ silent: false })}
+      />
 
       {/* Why Not Compressed Distribution (Audit Section 8.2) */}
       <WhyNotCompressedPanel items={series?.why_not_compressed} />
