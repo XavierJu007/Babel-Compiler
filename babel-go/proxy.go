@@ -5991,6 +5991,33 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		routeLogName = sanitizeRouteLogName(matchedRouteName)
 		routeHeaderName = formatUpstreamRouteHeaderValue(matchedRouteName, matchedRouteID)
 	}
+	guardDec := evaluateRequestGuardrails(routeProto, upstreamModel, payload)
+	if guardDec.HardBlock {
+		guardLogID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
+		appendProxyLog(ProxyLog{
+			ID:               guardLogID,
+			Timestamp:        time.Now().Format("15:04:05"),
+			Protocol:         adapter.protocol,
+			Role:             "request",
+			RequestID:        requestID,
+			ClientName:       clientName,
+			UpstreamModel:    upstreamModel,
+			UpstreamRoute:    routeLogName,
+			GuardAlert:       guardDec.LogAlert,
+			UpstreamStatus:   http.StatusTooManyRequests,
+			Mode:             string(reqProxyMode),
+			Original:         "(请求已被防失控护栏拦截，未发往上游或编译器)",
+			Compiled:         "(请求已被防失控护栏拦截，未发往上游或编译器)",
+			Decision:         "guardrail_blocked",
+			Reason:           guardDec.BlockMessage,
+			ReasonDetail:     guardDec.BlockMessage,
+			ValidationMethod: "none",
+			Strategy:         "guardrail",
+		})
+		writeGuardrailBlockResponse(w, adapter.protocol, requestID, guardDec)
+		emitProxyTerminalLog(adapter.protocol, "guardrail_blocked", 0, 0, 0, 0, http.StatusTooManyRequests, time.Since(reqStartedAt).Milliseconds())
+		return
+	}
 	if !passthroughMode {
 		// If the non-tools parts of the payload carry cache_control / prompt_cache_key /
 		// cachedContent, lazily materialize payload["tools"] so every protocol adapter's
@@ -7229,6 +7256,14 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 
 	upstreamFailovers := 0
 	translatedProtoLabel := ""
+	fastTierModel := ""
+	tierRoutedHeader := ""
+	if !dryRun && !passthroughMode {
+		if fm, fu, _, ok := evaluateFastTierRouting(r, routeProto, upstreamModel, payload, reqOrigTokens); ok {
+			candidates = applyFastTierCandidateOverride(candidates, fm, fu)
+			fastTierModel = fm
+		}
+	}
 	var finalizeOnce sync.Once
 	finalizeTelemetry := func(upOK bool, upStatus int, finalOutcome string, realUsage proxyUpstreamUsage) {
 		finalizeOnce.Do(func() {
@@ -7280,7 +7315,11 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 				reasonLabel, reasonDetail = telemetry.ReasonMeta(reasonCode)
 			}
 
-			consumerPricing, consumerPricingBasis := resolveConsumerPricingSnapshot(p, adapter.protocol, upstreamModel)
+			pricingModel := upstreamModel
+			if tierRoutedHeader != "" && fastTierModel != "" {
+				pricingModel = fastTierModel
+			}
+			consumerPricing, consumerPricingBasis := resolveConsumerPricingSnapshot(p, adapter.protocol, pricingModel)
 			tokenEnc := normalizeTokenEncoding(p.TokenEncoding)
 			localSrc := "heuristic"
 			if tokenEnc != "estimate" && !passthroughHeuristic {
@@ -7388,8 +7427,8 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 				BlockReasons:  obs.blockReasons,
 				Metering:      &metering,
 			})
-			if routeLogName != "" || upstreamFailovers > 0 || translatedProtoLabel != "" {
-				applyRouteMetaWithTranslationToProxyLogs(logIDs, routeLogName, upstreamFailovers, translatedProtoLabel)
+			if routeLogName != "" || upstreamFailovers > 0 || translatedProtoLabel != "" || tierRoutedHeader != "" || guardDec.LogAlert != "" {
+				applyProxyLogRoutingAndGuardMeta(logIDs, routeLogName, upstreamFailovers, translatedProtoLabel, tierRoutedHeader, guardDec.LogAlert)
 			}
 			if !dryRun && !passthroughMode && !budgetExceeded && mcpFilterRes.FilteredCount > 0 {
 				applyMCPFilterMetaToProxyLogs(logIDs, mcpFilterRes.FilteredCount)
@@ -7409,6 +7448,9 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	upstreamFailovers = failovers
 	if winningTargetProto != "" && winningTargetProto != routeProto {
 		translatedProtoLabel = formatTranslatedProtocolHeader(routeProto, winningTargetProto)
+	}
+	if fastTierModel != "" && strings.EqualFold(strings.TrimSpace(winningModel), fastTierModel) {
+		tierRoutedHeader = formatTierRoutedHeader(upstreamModel, fastTierModel)
 	}
 	if err != nil {
 		if r.Context().Err() != nil {
@@ -7439,6 +7481,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		setDiagnosticHeader(w.Header(), "X-Babel-Request-Id", requestID)
 		setDiagnosticHeader(w.Header(), "X-Babel-Status", "upstream_error")
 		emitUpstreamRouteHeaders(w.Header(), routeHeaderName, upstreamFailovers)
+		emitGuardrailAndTierHeaders(w.Header(), guardDec, tierRoutedHeader)
 		if reqOrigTokens > 0 {
 			setDiagnosticHeader(w.Header(), "X-Babel-Request-Original-Tokens", strconv.Itoa(reqOrigTokens))
 			setDiagnosticHeader(w.Header(), "X-Babel-Request-Sent-Tokens", strconv.Itoa(reqSentTokens))
@@ -7556,6 +7599,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	setDiagnosticHeader(w.Header(), "X-Babel-Status", babelStatus)
 	setDiagnosticHeader(w.Header(), "X-Babel-Compile-Ms", fmt.Sprintf("%d", compileElapsedMS))
 	emitUpstreamRouteHeaders(w.Header(), routeHeaderName, upstreamFailovers)
+	emitGuardrailAndTierHeaders(w.Header(), guardDec, tierRoutedHeader)
 	if adaptiveBudget.Active {
 		setDiagnosticHeader(w.Header(), "X-Babel-Adaptive-Budget", "active")
 	}

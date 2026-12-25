@@ -195,7 +195,11 @@ var cliKnownSubcommands = []string{
 	"ledger",
 	"stats",
 	"serve",
+	"top",
 	"route",
+	"guard",
+	"xray",
+	"statusline",
 	"config",
 	"cache",
 	"version",
@@ -351,8 +355,12 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 		return runCLILedger(rest[1:], stdout, stderr)
 	case "serve":
 		return runCLIServe(rest[1:], stdout, stderr)
+	case "top":
+		return runCLITop(rest[1:], stdin, stdout, stderr)
 	case "route":
 		return runCLIRoute(rest[1:], stdout, stderr)
+	case "guard":
+		return runCLIGuard(rest[1:], stdout, stderr)
 	case "xray":
 		return runCLIXRay(rest[1:], stdout, stderr)
 	case "statusline":
@@ -1710,9 +1718,11 @@ func printRootHelp(stdout, stderr io.Writer) {
 			enTitle: "Proxy & Runtime",
 			entries: []helpEntry{
 				{"status", "查看代理运行状态、指标、ROI 与版本更新提示", "Show running proxy status, metrics, ROI & update notice"},
+				{"top", "纯 Go 实时终端驾驶舱：动态查看节省、延迟、僵尸 MCP 与护栏告警（--once 单帧模式）", "Pure-Go live terminal cockpit for savings, latency, zombie MCPs & guardrail alerts (--once)"},
 				{"ledger", "查看代理成本与节省账本（别名 stats；支持 --range/--json/--csv 与离线回退）", "Show proxy cost ledger & savings ROI (alias stats; --range/--json/--csv, offline fallback)"},
 				{"daemon", "列出或停止本机运行中的 Babel 代理实例（list / stop）", "List or stop running local Babel proxy daemons (list / stop)"},
-				{"route", "管理多上游智能路由与首字节前故障转移规则（list / add / remove / test）", "Manage multi-upstream smart routes & pre-first-byte failover (list / add / remove / test)"},
+				{"route", "管理多上游智能路由、跨协议转换与首字节前故障转移规则（list / add / remove / test）", "Manage multi-upstream routes, cross-protocol translation & pre-first-byte failover (list / add / remove / test)"},
+				{"guard", "管理防失控护栏（死循环检测、USD 预算）与显式快模型分流（status / set / reset）", "Manage runaway-loop & USD budget guardrails and opt-in fast-tier routing (status / set / reset)"},
 				{"mcp-filter", "管理 MCP 工具主动屏蔽与按需动态注入策略（list / block / unblock / mode）", "Manage active MCP tool pruning & dynamic injection policy (list / block / unblock / mode)"},
 				{"service", "生成、安装或卸载用户级系统后台服务（print / install / uninstall）", "Print, install, or uninstall OS background service unit"},
 			},
@@ -2116,20 +2126,38 @@ func printSubcommandHelp(topic string, stdout, stderr io.Writer) bool {
 	case "route":
 		printTopic(
 			"babel route <list|add|remove|test> [flags]",
-			"管理多上游模型路由与首字节前故障转移规则（不借用编译模型密钥）。",
-			"Manage multi-upstream model routing rules & pre-first-byte failover (never borrows compiler key).",
+			"管理多上游模型路由、跨协议流式转换（--target-protocol）与首字节前故障转移规则（不借用编译模型密钥）。",
+			"Manage multi-upstream model routing rules, cross-protocol streaming translation (--target-protocol) & pre-first-byte failover (never borrows compiler key).",
 			[][2]string{
 				{"list [--profile p] [--json]", cliText("列出当前配置方案的全部上游路由（密钥已脱敏）", "List saved upstream routes for the profile (keys redacted)")},
-				{"add --name n --protocol p --model glob --url u", cliText("新增路由规则（支持 --fallback 重复指定、--api-key env:VAR、--model-rewrite）", "Add route (--fallback repeatable, --api-key env:VAR, --model-rewrite)")},
+				{"add --name n --protocol p --model glob --url u", cliText("新增路由规则（支持 --target-protocol openai|anthropic|gemini、--fallback 重复指定、--api-key env:VAR、--model-rewrite）", "Add route (--target-protocol openai|anthropic|gemini, repeatable --fallback, --api-key env:VAR, --model-rewrite)")},
 				{"remove <id-or-name>", cliText("按 ID 或名称移除指定路由规则", "Remove a route by ID or name")},
 				{"test --protocol p --model m [--json]", cliText("离线模拟路由匹配并预览主备目标链", "Dry-run route matching and preview primary/fallback chain")},
 			},
 			[]string{
 				"babel route list --json",
-				"babel route add --name claude-ha --protocol anthropic --model 'claude-*' --url https://api.anthropic.com --fallback https://backup.example.com --api-key env:ANTHROPIC_KEY",
+				"babel route add --name claude-to-ds --protocol anthropic --model 'claude-*' --url https://api.deepseek.com/v1 --target-protocol openai --model-rewrite deepseek-chat --api-key env:DEEPSEEK_API_KEY",
 				"babel route test --protocol anthropic --model claude-sonnet-4 --json",
-				"babel route remove claude-ha",
+				"babel route remove claude-to-ds",
 			},
+		)
+		return true
+	case "guard":
+		printGuardUsage(stdout)
+		return true
+	case "top":
+		printTopic(
+			"babel top [--serve host:port] [--range 1h|24h|7d] [--interval 1s] [--once] [--no-color]",
+			"零外部依赖纯 Go 终端实时驾驶舱：展示实时节省、延迟、僵尸 MCP 热点、护栏花费/告警与最近请求，支持按键切换窗口与代理模式。",
+			"Zero-dependency pure-Go terminal cockpit showing live savings, latency, zombie MCPs, guardrail spend/alerts, and recent requests.",
+			[][2]string{
+				{"--serve <host:port>", cliText("本地环回代理地址（默认 BABEL_SERVE_ADDR 或 127.0.0.1:8080）", "Loopback proxy address (default BABEL_SERVE_ADDR or 127.0.0.1:8080)")},
+				{"--range <1h|24h|7d>", cliText("初始统计窗口（默认 24h）", "Initial stats window (default 24h)")},
+				{"--interval <dur>", cliText("刷新周期（默认 1s，最小 250ms）", "Refresh interval (default 1s, min 250ms)")},
+				{"--once", cliText("渲染单帧后立即退出（适合脚本与 CI）", "Render a single frame and exit 0 (great for scripts/CI)")},
+				{"--no-color", cliText("禁用 ANSI 颜色输出", "Disable ANSI colors")},
+			},
+			[]string{"babel top", "babel top --once --no-color", "babel top --serve 127.0.0.1:8081 --range 1h"},
 		)
 		return true
 	case "xray":

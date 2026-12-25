@@ -891,3 +891,117 @@ func TestGuardrailConcurrencyRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestProxyGuardrailsAndFastTierEndToEnd(t *testing.T) {
+	isolateProxyState(t)
+
+	var seenModels []string
+	var mu sync.Mutex
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		m, _ := body["model"].(string)
+		mu.Lock()
+		seenModels = append(seenModels, m)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-1","object":"chat.completion","model":"` + m + `","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":32,"completion_tokens":4,"total_tokens":36}}`))
+	}))
+	defer upstream.Close()
+	t.Setenv("BABEL_UPSTREAM_URL", upstream.URL)
+
+	// 1. Configure loop threshold=2 (warn-only) + opt-in fast-tier routing to gpt-4o-mini.
+	if _, _, err := updateGuardrailAndTierConfig(
+		&guardrailConfigPatch{
+			LoopDetectionEnabled: boolPtr(true),
+			LoopThreshold:        intPtr(2),
+			LoopHardStop:         boolPtr(false),
+		},
+		&tierRoutingConfigPatch{
+			Enabled:   boolPtr(true),
+			FastModel: stringPtr("gpt-4o-mini"),
+		},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Simple short prompt -> fast-tier routed to gpt-4o-mini with X-Babel-Tier-Routed header & ProxyLog.TierRouted.
+	simpleBody := `{"model":"gpt-4o","messages":[{"role":"user","content":"What is 2+2?"}]}`
+	reqSimple := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(simpleBody))
+	reqSimple.Header.Set("Authorization", "Bearer user-key")
+	recSimple := httptest.NewRecorder()
+	openAIProxyHandler(recSimple, reqSimple)
+	if recSimple.Code != http.StatusOK {
+		t.Fatalf("simple request status=%d body=%s", recSimple.Code, recSimple.Body.String())
+	}
+	if got := recSimple.Header().Get("X-Babel-Tier-Routed"); got != "gpt-4o->gpt-4o-mini" {
+		t.Fatalf("expected X-Babel-Tier-Routed=gpt-4o->gpt-4o-mini, got %q", got)
+	}
+	mu.Lock()
+	if len(seenModels) != 1 || seenModels[0] != "gpt-4o-mini" {
+		mu.Unlock()
+		t.Fatalf("expected upstream model gpt-4o-mini, got %v", seenModels)
+	}
+	mu.Unlock()
+
+	// 3. Repeated identical tool failure (2x) -> warn-only X-Babel-Guard-Alert (still HTTP 200, NOT fast-tier because tools active).
+	loopBody := `{"model":"gpt-4o","messages":[{"role":"user","content":"fix tests"},{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"bash","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_1","name":"bash","content":"FAIL: TestAuth\nexit status 1"}]}`
+	for attempt := 1; attempt <= 2; attempt++ {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(loopBody))
+		req.Header.Set("Authorization", "Bearer user-key")
+		rec := httptest.NewRecorder()
+		openAIProxyHandler(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("attempt %d status=%d body=%s", attempt, rec.Code, rec.Body.String())
+		}
+		if rec.Header().Get("X-Babel-Tier-Routed") != "" {
+			t.Fatalf("tool-active request should not fast-tier route, got %q", rec.Header().Get("X-Babel-Tier-Routed"))
+		}
+		if attempt == 2 && !strings.Contains(rec.Header().Get("X-Babel-Guard-Alert"), "loop_detected") {
+			t.Fatalf("expected X-Babel-Guard-Alert on 2nd failure, got %q", rec.Header().Get("X-Babel-Guard-Alert"))
+		}
+	}
+
+	// 4. Enable opt-in loop_hard_stop -> 3rd identical failure returns HTTP 429 WITHOUT hitting upstream!
+	if _, _, err := updateGuardrailAndTierConfig(&guardrailConfigPatch{LoopHardStop: boolPtr(true)}, nil); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	beforeBlockHits := len(seenModels)
+	mu.Unlock()
+	reqBlock := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(loopBody))
+	reqBlock.Header.Set("Authorization", "Bearer user-key")
+	recBlock := httptest.NewRecorder()
+	openAIProxyHandler(recBlock, reqBlock)
+	if recBlock.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on hard stop, got %d (%s)", recBlock.Code, recBlock.Body.String())
+	}
+	if recBlock.Header().Get("X-Babel-Status") != "guardrail_blocked" {
+		t.Fatalf("expected X-Babel-Status=guardrail_blocked, got %q", recBlock.Header().Get("X-Babel-Status"))
+	}
+	if !strings.Contains(recBlock.Header().Get("X-Babel-Guard-Alert"), "severity=blocked") {
+		t.Fatalf("expected blocked X-Babel-Guard-Alert, got %q", recBlock.Header().Get("X-Babel-Guard-Alert"))
+	}
+	mu.Lock()
+	afterBlockHits := len(seenModels)
+	mu.Unlock()
+	if afterBlockHits != beforeBlockHits {
+		t.Fatalf("hard-stopped request must not hit upstream (before=%d after=%d)", beforeBlockHits, afterBlockHits)
+	}
+
+	// 5. Verify ProxyLogs captured both TierRouted and GuardAlert cleanly.
+	logsMutex.RLock()
+	var sawTier, sawGuard bool
+	for _, entry := range proxyLogs {
+		if entry.TierRouted == "gpt-4o->gpt-4o-mini" {
+			sawTier = true
+		}
+		if strings.Contains(entry.GuardAlert, "loop_detected") {
+			sawGuard = true
+		}
+	}
+	logsMutex.RUnlock()
+	if !sawTier || !sawGuard {
+		t.Fatalf("expected ProxyLogs with TierRouted & GuardAlert, got sawTier=%v sawGuard=%v", sawTier, sawGuard)
+	}
+}

@@ -21,6 +21,7 @@ func isolateProxyState(t *testing.T) {
 	resetAllTelemetryState()
 	resetProxyXRayTracker()
 	resetMCPFilterState()
+	resetProxyGuardrailsState()
 	validationCache.Reset()
 	negativeCache.Reset()
 	proxyMetrics.validatorCallsTotal.Store(0)
@@ -137,6 +138,7 @@ func isolateProxyState(t *testing.T) {
 		proxyPolicyMu.Unlock()
 		resetServerRuntimeOverrides()
 		resetProxyBreakdownMetrics()
+		resetProxyGuardrailsState()
 		proxyTerminalLogEnabled.Store(false)
 	})
 }

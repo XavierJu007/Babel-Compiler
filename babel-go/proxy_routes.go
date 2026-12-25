@@ -1037,7 +1037,11 @@ func executeStructuredCandidates(
 		if crossProto {
 			return upResp, failovers, targetProto, effModel, nil, upResp.StatusCode
 		}
-		return upResp, failovers, "", "", nil, upResp.StatusCode
+		winModel := strings.TrimSpace(cand.ModelRewrite)
+		if winModel == "" {
+			winModel = strings.TrimSpace(upstreamModel)
+		}
+		return upResp, failovers, "", winModel, nil, upResp.StatusCode
 	}
 	return nil, failovers, "", "", fmt.Errorf("无可用上游目标"), http.StatusBadGateway
 }
@@ -1431,6 +1435,8 @@ type pendingProxyLogRouteMeta struct {
 	route              string
 	failovers          int
 	translatedProtocol string
+	tierRouted         string
+	guardAlert         string
 }
 
 var (
@@ -1446,13 +1452,19 @@ func clearPendingLogRouteMeta() {
 }
 
 func applyRouteMetaToProxyLogs(logIDs []string, routeName string, failovers int) {
-	applyRouteMetaWithTranslationToProxyLogs(logIDs, routeName, failovers, "")
+	applyProxyLogRoutingAndGuardMeta(logIDs, routeName, failovers, "", "", "")
 }
 
 func applyRouteMetaWithTranslationToProxyLogs(logIDs []string, routeName string, failovers int, translatedProtocol string) {
+	applyProxyLogRoutingAndGuardMeta(logIDs, routeName, failovers, translatedProtocol, "", "")
+}
+
+func applyProxyLogRoutingAndGuardMeta(logIDs []string, routeName string, failovers int, translatedProtocol, tierRouted, guardAlert string) {
 	safeRoute := sanitizeRouteLogName(routeName)
 	safeTranslated := sanitizeRouteHeaderValue(translatedProtocol)
-	if len(logIDs) == 0 || (safeRoute == "" && failovers <= 0 && safeTranslated == "") {
+	safeTier := sanitizeGuardHeaderValue(tierRouted)
+	safeAlert := sanitizeGuardLabel(guardAlert, 160)
+	if len(logIDs) == 0 || (safeRoute == "" && failovers <= 0 && safeTranslated == "" && safeTier == "" && safeAlert == "") {
 		return
 	}
 	idSet := make(map[string]bool, len(logIDs))
@@ -1481,6 +1493,12 @@ func applyRouteMetaWithTranslationToProxyLogs(logIDs []string, routeName string,
 		if safeTranslated != "" {
 			proxyLogs[i].TranslatedProtocol = safeTranslated
 		}
+		if safeTier != "" {
+			proxyLogs[i].TierRouted = safeTier
+		}
+		if safeAlert != "" {
+			proxyLogs[i].GuardAlert = safeAlert
+		}
 	}
 	for id := range idSet {
 		if matched[id] {
@@ -1493,6 +1511,8 @@ func applyRouteMetaWithTranslationToProxyLogs(logIDs []string, routeName string,
 			route:              safeRoute,
 			failovers:          failovers,
 			translatedProtocol: safeTranslated,
+			tierRouted:         safeTier,
+			guardAlert:         safeAlert,
 		}
 	}
 	for len(pendingLogRouteMeta) > maxPendingLogRouteMeta && len(pendingLogRouteMetaOrder) > 0 {
@@ -1522,6 +1542,12 @@ func hydrateProxyLogRouteMetaSingle(entry *ProxyLog) {
 	if entry.TranslatedProtocol == "" && meta.translatedProtocol != "" {
 		entry.TranslatedProtocol = meta.translatedProtocol
 	}
+	if entry.TierRouted == "" && meta.tierRouted != "" {
+		entry.TierRouted = meta.tierRouted
+	}
+	if entry.GuardAlert == "" && meta.guardAlert != "" {
+		entry.GuardAlert = meta.guardAlert
+	}
 }
 
 func hydrateProxyLogRouteMeta(entries []ProxyLog) {
@@ -1546,6 +1572,12 @@ func hydrateProxyLogRouteMeta(entries []ProxyLog) {
 		}
 		if entries[i].TranslatedProtocol == "" && meta.translatedProtocol != "" {
 			entries[i].TranslatedProtocol = meta.translatedProtocol
+		}
+		if entries[i].TierRouted == "" && meta.tierRouted != "" {
+			entries[i].TierRouted = meta.tierRouted
+		}
+		if entries[i].GuardAlert == "" && meta.guardAlert != "" {
+			entries[i].GuardAlert = meta.guardAlert
 		}
 	}
 	logsMutex.RUnlock()

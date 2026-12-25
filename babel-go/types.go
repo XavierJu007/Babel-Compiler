@@ -315,6 +315,8 @@ type ProxyLog struct {
 	UpstreamRoute       string                   `json:"upstream_route,omitempty"`
 	UpstreamFailovers   int                      `json:"upstream_failovers,omitempty"`
 	TranslatedProtocol  string                   `json:"translated_protocol,omitempty"`
+	TierRouted          string                   `json:"tier_routed,omitempty"`
+	GuardAlert          string                   `json:"guard_alert,omitempty"`
 	MCPFilteredTools    int                      `json:"mcp_filtered_tools,omitempty"`
 	Mode                string                   `json:"mode,omitempty"` // live | dry_run | passthrough
 	ReasonCode          telemetry.ReasonCode     `json:"reason_code,omitempty"`

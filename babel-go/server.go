@@ -888,6 +888,7 @@ func newServerMux() *http.ServeMux {
 	mux.HandleFunc("/api/routes/test", handleAPIRoutesTest)
 	mux.HandleFunc("/api/xray", handleAPIXRay)
 	mux.HandleFunc("/api/xray/mcp-policy", handleAPIXRayMCPPolicy)
+	mux.HandleFunc("/api/guardrails", handleAPIGuardrails)
 
 	mux.HandleFunc("/api/analyze", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -1737,6 +1738,7 @@ func newServerMux() *http.ServeMux {
 	if st := snapshotPrewarmWatcherStatus(); st.Enabled {
 		healthPayload["prewarm_watcher"] = st
 	}
+	applyGuardrailHealthSummary(healthPayload)
 	json.NewEncoder(w).Encode(healthPayload)
 	})
 
