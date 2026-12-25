@@ -55,11 +55,57 @@ func flushProxyXRaySnapshot() error {
 	return proxyXRayTracker.Flush(path)
 }
 
+type xrayDefinedToolEntry struct {
+	server   string
+	toolName string
+	tokens   int64
+}
+
+func precomputeXRayTools(tools []any) []xrayDefinedToolEntry {
+	if len(tools) == 0 {
+		return nil
+	}
+	sc := newXRayPayloadScanner()
+	sc.scanToolsArray(tools)
+	if len(sc.servers) == 0 {
+		return nil
+	}
+	out := make([]xrayDefinedToolEntry, 0, len(tools))
+	for _, acc := range sc.servers {
+		names := sortedMapKeys(acc.definedNames)
+		totalCount := len(names) + acc.definedCount
+		if totalCount <= 0 {
+			continue
+		}
+		perTool := acc.tokens / int64(totalCount)
+		rem := acc.tokens - perTool*int64(totalCount)
+		for i, name := range names {
+			tok := perTool
+			if i == 0 {
+				tok += rem
+			}
+			out = append(out, xrayDefinedToolEntry{server: acc.server, toolName: name, tokens: tok})
+		}
+		for i := 0; i < acc.definedCount; i++ {
+			tok := perTool
+			if len(names) == 0 && i == 0 {
+				tok += rem
+			}
+			out = append(out, xrayDefinedToolEntry{server: acc.server, toolName: "", tokens: tok})
+		}
+	}
+	return out
+}
+
 // recordProxyXRaySnapshot performs a fast (<0.3ms) privacy-safe structural scan of a proxy
 // request payload across OpenAI Chat, OpenAI Responses, Anthropic, and Gemini, recording only
 // token composition, MCP tool-server usage counters, and sanitized file-read hotspots.
 func recordProxyXRaySnapshot(protocol, model string, payload map[string]any, totalTokens, savedTokens int64, coldPassthrough bool, fileSavedByPath map[string]int64) {
-	evt := buildProxyXRayEvent(protocol, model, payload, totalTokens, savedTokens, coldPassthrough, fileSavedByPath, time.Now().UTC())
+	recordProxyXRaySnapshotWithPrecomputedTools(protocol, model, payload, nil, totalTokens, savedTokens, coldPassthrough, fileSavedByPath, false)
+}
+
+func recordProxyXRaySnapshotWithPrecomputedTools(protocol, model string, payload map[string]any, precomputedTools []xrayDefinedToolEntry, totalTokens, savedTokens int64, coldPassthrough bool, fileSavedByPath map[string]int64, postMutated bool) {
+	evt := buildProxyXRayEventWithPrecomputedTools(protocol, model, payload, precomputedTools, totalTokens, savedTokens, coldPassthrough, fileSavedByPath, postMutated, time.Now().UTC())
 	proxyXRayTracker.Record(evt)
 	if isStatePersistenceWritable() {
 		if snapPath := xraySnapshotFilePath(); snapPath != "" {
@@ -257,6 +303,10 @@ func (s *xrayPayloadScanner) recordToolResult(callID, toolName, explicitPath str
 }
 
 func buildProxyXRayEvent(protocol, model string, payload map[string]any, totalTokens, savedTokens int64, coldPassthrough bool, fileSavedByPath map[string]int64, now time.Time) telemetry.XRayEvent {
+	return buildProxyXRayEventWithPrecomputedTools(protocol, model, payload, nil, totalTokens, savedTokens, coldPassthrough, fileSavedByPath, false, now)
+}
+
+func buildProxyXRayEventWithPrecomputedTools(protocol, model string, payload map[string]any, precomputedTools []xrayDefinedToolEntry, totalTokens, savedTokens int64, coldPassthrough bool, fileSavedByPath map[string]int64, postMutated bool, now time.Time) telemetry.XRayEvent {
 	proto := normalizeXRayProtocol(protocol, payload)
 	sc := newXRayPayloadScanner()
 
@@ -270,6 +320,11 @@ func buildProxyXRayEvent(protocol, model string, payload map[string]any, totalTo
 			sc.scanGemini(payload)
 		default:
 			sc.scanOpenAIChat(payload)
+		}
+	}
+	if len(precomputedTools) > 0 && payload["tools"] == nil {
+		for _, entry := range precomputedTools {
+			sc.recordDefinedTool(entry.server, entry.toolName, entry.tokens)
 		}
 	}
 
@@ -291,6 +346,14 @@ func buildProxyXRayEvent(protocol, model string, payload map[string]any, totalTo
 					totalTokens: saved,
 				}
 				sc.files[sanPath] = fAcc
+				if postMutated {
+					sc.comp.FileReads += saved
+				}
+			} else if postMutated {
+				// Payload was already compacted in-place, so scanned tokens reflect remaining size;
+				// add saved back to reconstruct pre-compaction file tokens accurately.
+				fAcc.totalTokens += saved
+				sc.comp.FileReads += saved
 			}
 			fAcc.savedTokens += saved
 			if fAcc.totalTokens < fAcc.savedTokens {

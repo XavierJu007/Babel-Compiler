@@ -352,6 +352,10 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 		return runCLIServe(rest[1:], stdout, stderr)
 	case "route":
 		return runCLIRoute(rest[1:], stdout, stderr)
+	case "xray":
+		return runCLIXRay(rest[1:], stdout, stderr)
+	case "statusline":
+		return runCLIStatusline(rest[1:], stdin, stdout, stderr)
 	case "config":
 		return runCLIConfig(rest[1:], stdout, stderr)
 	case "cache":
@@ -2103,6 +2107,32 @@ func printSubcommandHelp(topic string, stdout, stderr io.Writer) bool {
 				"babel route test --protocol anthropic --model claude-sonnet-4 --json",
 				"babel route remove claude-ha",
 			},
+		)
+		return true
+	case "xray":
+		printTopic(
+			"babel xray [--range 1h|24h|7d] [--serve host:port] [--json]",
+			"查看上下文 Token 构成、MCP 僵尸工具榜、重复读文件热点与减脂建议。",
+			"Inspect context token composition, zombie MCP tool servers, repeated file-read hotspots, and savings tips.",
+			[][2]string{
+				{"--range <1h|24h|7d>", cliText("统计时间窗口（默认 24h）", "Time range window (default 24h)")},
+				{"--serve <host:port>", cliText("本地代理地址（默认 127.0.0.1:8080，离线自动回退快照）", "Loopback proxy address (default 127.0.0.1:8080; offline snapshot fallback)")},
+				{"--json", cliText("输出与 /api/xray 对齐的 JSON 报告", "Output JSON report matching /api/xray")},
+			},
+			[]string{"babel xray", "babel xray --range 7d", "babel xray --json"},
+		)
+		return true
+	case "statusline":
+		printTopic(
+			"babel statusline [--format claude|shell|json] [--range 1h|24h|7d] [--serve host:port]",
+			"毫秒级输出实时省下 Token/金额的状态栏片段（适用于 Claude Code statusLine 与 Shell Prompt）。",
+			"Sub-15ms live savings statusline snippet for Claude Code statusLine and shell prompts.",
+			[][2]string{
+				{"--format <claude|shell|json>", cliText("输出格式（默认 shell；Claude Code 接入请用 claude）", "Output format (default shell; use claude for Claude Code statusLine)")},
+				{"--range <1h|24h|7d>", cliText("统计窗口（默认 24h）", "Range window (default 24h)")},
+				{"--serve <host:port>", cliText("本地代理地址（默认 127.0.0.1:8080，绝不阻塞退出码恒为 0）", "Loopback proxy address (default 127.0.0.1:8080; never blocks, always exits 0)")},
+			},
+			[]string{"babel statusline --format claude", "babel install --target claude --statusline"},
 		)
 		return true
 	case "version":

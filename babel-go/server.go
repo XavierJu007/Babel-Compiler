@@ -875,6 +875,7 @@ func newServerMux() *http.ServeMux {
 	mux.HandleFunc("/api/test/upstream", handleTestUpstream)
 	mux.HandleFunc("/api/test/proxy", handleTestProxy)
 	mux.HandleFunc("/api/routes/test", handleAPIRoutesTest)
+	mux.HandleFunc("/api/xray", handleAPIXRay)
 
 	mux.HandleFunc("/api/analyze", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -1919,6 +1920,7 @@ func startEmbeddedProxyServer(opts serverStartOpts) (string, func(), <-chan erro
 			startSavingsFlusher()
 			loadAuditHistory()
 			startAuditHistoryFlusher()
+			_ = loadProxyXRaySnapshot()
 			startedFlushers = true
 		} else {
 			note := "检测到另一运行中的 Babel 实例持有持久化写入锁，当前实例已降级为只读隔离模式（不写回共享账本/历史/缓存）"
@@ -1934,6 +1936,7 @@ func startEmbeddedProxyServer(opts serverStartOpts) (string, func(), <-chan erro
 			if !hasInProcessPrimary {
 				loadSavingsHistory()
 				loadAuditHistory()
+				_ = loadProxyXRaySnapshot()
 			}
 		}
 	}
@@ -1993,6 +1996,7 @@ func startEmbeddedProxyServer(opts serverStartOpts) (string, func(), <-chan erro
 			if startedFlushers {
 				stopSavingsFlusher()
 				stopAuditHistoryFlusher()
+				_ = flushProxyXRaySnapshot()
 			}
 			stateLock.Release()
 			unregisterOwnership()

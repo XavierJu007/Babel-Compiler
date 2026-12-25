@@ -19,6 +19,7 @@ func isolateProxyState(t *testing.T) {
 	resetProxyBreakdownMetrics()
 	resetWarmupAdmissionCache()
 	resetAllTelemetryState()
+	resetProxyXRayTracker()
 	validationCache.Reset()
 	negativeCache.Reset()
 	proxyMetrics.validatorCallsTotal.Store(0)

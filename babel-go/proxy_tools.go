@@ -1589,6 +1589,7 @@ func appendProxyToolResultBlockWithEpochAndTargetContext(ctx context.Context, bl
 			localOnly:         true,
 			distillMode:       distillMode,
 			skipLocalCompress: skipLocalCompress,
+			fileTargetPath:    target.Path,
 		})
 	} else {
 		t := countProxyTokensContext(ctx, text, encoding)
@@ -4076,6 +4077,7 @@ type toolWarmDecodeMeta struct {
 	origTokens            int
 	hadCollectedToolDescs bool
 	pruneKey              toolSchemaPruneKey
+	xrayTools             []xrayDefinedToolEntry
 	redactedLog           atomic.Pointer[cachedToolSchemaRedactedLog]
 }
 

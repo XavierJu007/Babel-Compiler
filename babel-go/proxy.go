@@ -3364,6 +3364,7 @@ type proxyTextBlock struct {
 	precompiledCompTok   int
 	precompiledDistilled bool
 	precompiledStrategy  string
+	fileTargetPath       string
 }
 
 func setLastBlockJSONPath(blocks *[]proxyTextBlock, prevLen int, steps ...jsonPathStep) {
@@ -3680,6 +3681,7 @@ type proxyBlocksCompileStats struct {
 	patches             []jsonStringPatch
 	unpatchableMutation bool
 	warmupAdoptions     []pendingWarmupAdoption
+	fileSavedByPath     map[string]int64
 }
 
 func compileProxyBlocksWithPolicy(ctx context.Context, protocol string, blocks []proxyTextBlock, p Profile, dialect Dialect, domains []string, preloadedCfg *Config, logIDs *[]string, estOrig, estComp *int, dryRun, autoRepairLiterals bool, pendingRoleSavings *[]proxyRoleSaving) (bool, int, int, int, int) {
@@ -3730,6 +3732,12 @@ func compileProxyBlocksCore(ctx context.Context, protocol string, blocks []proxy
 				}
 				if r.toolDistilled {
 					stats.toolDistilled++
+				}
+				if b.fileTargetPath != "" && saved > 0 {
+					if stats.fileSavedByPath == nil {
+						stats.fileSavedByPath = make(map[string]int64, 4)
+					}
+					stats.fileSavedByPath[b.fileTargetPath] += int64(saved)
 				}
 				if pendingRoleSavings != nil {
 					*pendingRoleSavings = append(*pendingRoleSavings, proxyRoleSaving{role: b.role, orig: r.origTok, saved: saved})
@@ -6402,10 +6410,15 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 				compactDescs:     compactSchemaDescs,
 				encoding:         normalizeTokenEncoding(p.TokenEncoding),
 			}
+			var precomputedXRayTools []xrayDefinedToolEntry
+			if rawTools, ok := payload["tools"].([]any); ok && len(rawTools) > 0 {
+				precomputedXRayTools = precomputeXRayTools(rawTools)
+			}
 			meta := &toolWarmDecodeMeta{
 				origTokens:            initialToolsOrig,
 				hadCollectedToolDescs: handledToolDescs,
 				pruneKey:              pruneKey,
+				xrayTools:             precomputedXRayTools,
 			}
 			if cachedRedactedLog != nil {
 				meta.redactedLog.Store(cachedRedactedLog)
@@ -7234,6 +7247,18 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			if mode != "dry_run" && upOK && evt.OriginalTokens > 0 {
 				proxyMetrics.totalOrigTokensTotal.Add(uint64(evt.OriginalTokens))
 				proxyMetrics.totalSentTokensTotal.Add(uint64(evt.SentTokens))
+			}
+			if upOK && evt.OriginalTokens > 0 {
+				var warmXRayTools []xrayDefinedToolEntry
+				if toolsFast.skipped && toolsFast.meta != nil {
+					warmXRayTools = toolsFast.meta.xrayTools
+				}
+				coldPassthrough := !usedCache && !mutated && evt.SavedTokens == 0 && mode == "live"
+				var xrayFileSaved map[string]int64
+				if !dryRun && !passthroughMode && mutated && len(blockStats.fileSavedByPath) > 0 {
+					xrayFileSaved = blockStats.fileSavedByPath
+				}
+				recordProxyXRaySnapshotWithPrecomputedTools(adapter.protocol, upstreamModel, payload, warmXRayTools, evt.OriginalTokens, evt.SavedTokens, coldPassthrough, xrayFileSaved, !dryRun && !passthroughMode && mutated)
 			}
 			metering := evt.BuildMetering()
 			enrichProxyLogsInspector(logIDs, inspectorUpdatePayload{
