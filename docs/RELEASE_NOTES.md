@@ -1,6 +1,16 @@
-# Babel-Compiler Release Notes & Upgrade Guide (`v2.4.0`)
+# Babel-Compiler Release Notes & Upgrade Guide (`v2.5.0`)
 
-> **Release status**: `VERSION` is **`v2.4.0`**. See `.github/RELEASE_NOTES.md` for the published release summary and binary download table.
+> **Release status**: `VERSION` is **`v2.5.0`**. See `.github/RELEASE_NOTES.md` for the published release summary and binary download table.
+
+---
+
+## What's New in `v2.5.0` / `v2.5.0` 核心更新
+
+- **Modern 2025–2026 Coding-Agent Protocols & Strict-Mode Safety**: Added OpenAI Strict Mode (`"strict": true`) `"required": []` guard, full 2025–2026 OpenAI Responses tool handling (`local_shell_call*`, `shell_call*`, `custom_tool_call*`, `apply_patch_call*`, `mcp_call`, `mcp_list_tools`), Anthropic auto-cache & full block accounting (`tool_result`, `server_tool_use`, `web_search_tool_result`, `mcp_tool_*`, `document`, `search_result`), Gemini `thoughtSignature`/snake_case protection + `functionResponse.parts`/nested MCP compaction, and FastMCP/Pydantic lossless redundant `"title"` pruning alongside `$defs`/`definitions` schema GC and OpenAPI noise pruning.
+- **Structure-Preserving JSON & Tool Distiller Pack + XML Context Dedup**: Added structure-preserving distillation for JSON-wrapped MCP/Shell tool outputs (preserving valid JSON wrappers without mid-slicing), new coding-agent distillers (`BuildKit RUN` step folding, `ruff`, `biome`, `golangci-lint`, `uv`/`yarn` Berry/`bun`, `git status`/`git log`, Terraform `plan` `(known after apply)`), expanded Rust/Clippy/ESLint/`tsc`/Gradle/Maven/`kubectl`/`gh`/`curl`/Vite/Next/Rollup distillers, and cross-turn `<system-reminder>` / `<environment_context>` XML tag dedup.
+- **Web Console Observability, Simulation & Onboarding**: Shipped the 3-step Guided Verification Onboarding Stepper, telemetry-reactive 3D Semantic Lattice, Request Inspector Waterfall Timeline & Token-Role Delta Bar with one-click "Simulate Policy in Compiler" into Side-by-Side Policy Compare (`PolicyComparePanel`), redacted & formula-safe Cost Ledger CSV/JSON export, Breakdown → History drill-down, auth-isolated weak ETag `304` polling (`Vary: Authorization`), and flattened Insights/Settings surfaces.
+- **CLI & MCP Ergonomics**: Added `babel ledger` (alias `babel stats`, `--range 1h|24h|7d`, `--json`, `--csv`, HMAC loopback probe + offline ledger fallback), `babel wrap --preset <local_only|instant|balanced> --tool-result-distill <off|epoch|aggressive>` isolated per-session policy flags, `babel install` `claude-desktop --mcp` & opt-in `--target shell` (`zsh`/`bash`/`fish`/`pwsh`), and MCP Resources (`babel://domains`, `babel://config/summary`) + multimodal/multi-turn `babel_preview_compaction` (`text`, `content[]`, `messages[]`).
+- **Verified Performance & Quality Gates (`v2.4.0` → `v2.5.0`, Apple M6 medians)**: `BenchmarkAuditHistoryQuery_10k` **21.7× faster** (`451.8µs → 20.8µs`), `BenchmarkRepeatedMCPTools_80` **6.18× faster / -47.3% mem** (`1.03ms / 104KB → 166.6µs / 54.8KB`), `BenchmarkProxyPassthrough_100KB` **2.84× faster / -34.9% mem**, `ProxyRealWorkload` **1.98×–2.24× faster / -29.1% to -32.2% allocs** (up to `-25.2%` mem), and `BenchmarkAuditHistoryPersistAndLoad_10k` **1.52× faster / -41.7% mem**; verified by 10M+ cumulative Go fuzz execs (0 crashes), 9/9 Go `-race` packages + 10/10 real-binary `TestReal*` suites, 29/29 Web Vitest suites (175/175 tests), and 36/36 live Playwright Chromium `--cdp` Impeccable checks.
 
 ---
 
@@ -107,7 +117,7 @@
 
 When cutting the next official release from `main`, apply all steps together in one synchronized release commit:
 
-1. Update `VERSION` from `v2.4.0` to the target semantic version (e.g. `v2.4.1` or `v2.5.0-rc.1`).
+1. Update `VERSION` from `v2.5.0` to the target semantic version (e.g. `v2.5.1` or `v2.6.0-rc.1`).
 2. Update version fields and archive URLs in `packaging/homebrew/babel-compiler.rb` and `packaging/scoop/babel-compiler.json` (placeholder hashes are replaced automatically in release artifacts by `babel-release -sync-manifests-from`).
 3. Finalize release notes into `.github/RELEASE_NOTES.md` (updating package table filenames to match `VERSION`).
 4. Rebuild embedded UI (`cd web && npm run build`) and verify `go vet ./...`, `go test -race -count=1 ./...` (including `cmd/babel-release` version/manifest/docs alignment tests), and full `babel-eval` gates.
