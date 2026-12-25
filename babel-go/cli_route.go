@@ -114,6 +114,9 @@ func runCLIRouteList(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "%2d. [%s] %-18s | id=%-16s | proto=%-9s | model=%s\n",
 			i+1, state, r.Name, r.ID, r.Protocol, r.ModelPattern)
 		fmt.Fprintf(stdout, "    primary: %s [auth=%s]", r.Primary.URL, authDesc)
+		if r.Primary.TargetProtocol != "" {
+			fmt.Fprintf(stdout, " [target=%s]", r.Primary.TargetProtocol)
+		}
 		if r.Primary.ModelRewrite != "" {
 			fmt.Fprintf(stdout, " [rewrite=%s]", r.Primary.ModelRewrite)
 		}
@@ -124,6 +127,9 @@ func runCLIRouteList(args []string, stdout, stderr io.Writer) int {
 				fbAuth += " (" + fb.APIKeyMasked + ")"
 			}
 			fmt.Fprintf(stdout, "    fallback#%d: %s [auth=%s]", j+1, fb.URL, fbAuth)
+			if fb.TargetProtocol != "" {
+				fmt.Fprintf(stdout, " [target=%s]", fb.TargetProtocol)
+			}
 			if fb.ModelRewrite != "" {
 				fmt.Fprintf(stdout, " [rewrite=%s]", fb.ModelRewrite)
 			}
@@ -135,15 +141,16 @@ func runCLIRouteList(args []string, stdout, stderr io.Writer) int {
 
 func runCLIRouteAdd(args []string, stdout, stderr io.Writer) int {
 	reordered := reorderFlagsBeforePositionals(args, map[string]bool{
-		"id":            true,
-		"name":          true,
-		"protocol":      true,
-		"model":         true,
-		"url":           true,
-		"fallback":      true,
-		"api-key":       true,
-		"model-rewrite": true,
-		"profile":       true,
+		"id":              true,
+		"name":            true,
+		"protocol":        true,
+		"target-protocol": true,
+		"model":           true,
+		"url":             true,
+		"fallback":        true,
+		"api-key":         true,
+		"model-rewrite":   true,
+		"profile":         true,
 	})
 	fs := flag.NewFlagSet("route add", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -152,6 +159,7 @@ func runCLIRouteAdd(args []string, stdout, stderr io.Writer) int {
 	idFlag := fs.String("id", "", "optional unique route ID")
 	nameFlag := fs.String("name", "", "route display name")
 	protoFlag := fs.String("protocol", "", "protocol: openai | anthropic | gemini | responses | *")
+	targetProtoFlag := fs.String("target-protocol", "", "optional cross-protocol target: openai | anthropic | gemini")
 	modelFlag := fs.String("model", "", "model glob pattern (e.g. claude-*, gpt-5*, *)")
 	urlFlag := fs.String("url", "", "primary upstream URL")
 	var fallbacks cliRouteStringSliceFlag
@@ -185,6 +193,10 @@ func runCLIRouteAdd(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return writeUsageErr(err.Error())
 	}
+	targetProto, err := normalizeRouteTargetProtocol(*targetProtoFlag)
+	if err != nil {
+		return writeUsageErr(err.Error())
+	}
 	pattern, err := validateRouteModelPattern(*modelFlag)
 	if err != nil {
 		return writeUsageErr(err.Error())
@@ -196,7 +208,7 @@ func runCLIRouteAdd(args []string, stdout, stderr io.Writer) int {
 	if err := validateOutboundURL(primaryURL); err != nil {
 		return writeUsageErr(fmt.Sprintf("%s: %v", cliText("主上游地址无效", "invalid primary URL"), err))
 	}
-	modelRewrite, err := validateRouteModelRewrite(*modelRewriteFlag, proto)
+	modelRewrite, err := validateRouteModelRewrite(*modelRewriteFlag, effectiveCandidateProtocol(proto, targetProto))
 	if err != nil {
 		return writeUsageErr(err.Error())
 	}
@@ -269,9 +281,10 @@ func runCLIRouteAdd(args []string, stdout, stderr io.Writer) int {
 		Protocol:     proto,
 		ModelPattern: pattern,
 		Primary: UpstreamRouteTarget{
-			URL:          primaryURL,
-			APIKey:       apiKeyVal,
-			ModelRewrite: modelRewrite,
+			URL:            primaryURL,
+			APIKey:         apiKeyVal,
+			ModelRewrite:   modelRewrite,
+			TargetProtocol: targetProto,
 		},
 		Fallbacks: fbTargets,
 		Enabled:   !*disabledFlag,
@@ -473,6 +486,9 @@ func runCLIRouteTest(args []string, stdout, stderr io.Writer) int {
 	}
 	for i, c := range res.Candidates {
 		fmt.Fprintf(stdout, "  %d. [%-8s] %s [auth=%s]", i+1, c.Role, c.URL, c.AuthMode)
+		if c.TargetProtocol != "" {
+			fmt.Fprintf(stdout, " [target=%s]", c.TargetProtocol)
+		}
 		if c.ModelRewrite != "" {
 			fmt.Fprintf(stdout, " [rewrite=%s]", c.ModelRewrite)
 		}

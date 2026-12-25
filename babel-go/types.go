@@ -27,9 +27,10 @@ type ModelRateMap map[string]ModelRate
 // for an UpstreamRoute. Empty APIKey preserves the caller's auth headers unchanged;
 // Babel NEVER borrows the Role-2 compiler API key for upstream routing.
 type UpstreamRouteTarget struct {
-	URL          string `json:"url"`
-	APIKey       string `json:"api_key,omitempty"`       // optional: "" forwards client auth; supports "env:VAR" or secret; NEVER borrows Role-2 compiler key!
-	ModelRewrite string `json:"model_rewrite,omitempty"` // optional target model rewrite (e.g. "anthropic/claude-sonnet-4")
+	URL            string `json:"url"`
+	APIKey         string `json:"api_key,omitempty"`         // optional: "" forwards client auth; supports "env:VAR" or secret; NEVER borrows Role-2 compiler key!
+	ModelRewrite   string `json:"model_rewrite,omitempty"`   // optional target model rewrite (e.g. "anthropic/claude-sonnet-4")
+	TargetProtocol string `json:"target_protocol,omitempty"` // optional cross-protocol target: "" (same-protocol) | "openai" | "anthropic" | "gemini"
 }
 
 // UpstreamRoute defines a model-glob + protocol routing rule with ordered
@@ -49,6 +50,7 @@ type UpstreamRoute struct {
 type SafeUpstreamRouteTarget struct {
 	URL              string `json:"url"`
 	ModelRewrite     string `json:"model_rewrite,omitempty"`
+	TargetProtocol   string `json:"target_protocol,omitempty"`
 	APIKeyConfigured bool   `json:"api_key_configured"`
 	APIKeyMasked     string `json:"api_key_masked,omitempty"`
 	APIKeySource     string `json:"api_key_source,omitempty"` // "env" | "inline" | "client_passthrough"
@@ -74,6 +76,7 @@ type UpstreamRouteTargetInput struct {
 	KeepExistingAPIKey bool   `json:"keep_existing_api_key,omitempty"`
 	ClearAPIKey        bool   `json:"clear_api_key,omitempty"`
 	ModelRewrite       string `json:"model_rewrite,omitempty"`
+	TargetProtocol     string `json:"target_protocol,omitempty"`
 }
 
 // UpstreamRouteInput represents an incoming route payload from POST /api/config
@@ -91,10 +94,11 @@ type UpstreamRouteInput struct {
 // RouteTestCandidate describes a single resolved target in POST /api/routes/test
 // and `babel route test` output without ever exposing any credentials.
 type RouteTestCandidate struct {
-	URL          string `json:"url"`
-	ModelRewrite string `json:"model_rewrite,omitempty"`
-	AuthMode     string `json:"auth_mode"` // "client_passthrough" | "route_env" | "route_inline"
-	Role         string `json:"role"`      // "primary" | "fallback"
+	URL            string `json:"url"`
+	ModelRewrite   string `json:"model_rewrite,omitempty"`
+	TargetProtocol string `json:"target_protocol,omitempty"`
+	AuthMode       string `json:"auth_mode"` // "client_passthrough" | "route_env" | "route_inline"
+	Role           string `json:"role"`      // "primary" | "fallback"
 }
 
 // RouteTestResponse is the dry-run routing simulation result returned by
@@ -310,6 +314,7 @@ type ProxyLog struct {
 	UpstreamModel       string                   `json:"upstream_model,omitempty"`
 	UpstreamRoute       string                   `json:"upstream_route,omitempty"`
 	UpstreamFailovers   int                      `json:"upstream_failovers,omitempty"`
+	TranslatedProtocol  string                   `json:"translated_protocol,omitempty"`
 	MCPFilteredTools    int                      `json:"mcp_filtered_tools,omitempty"`
 	Mode                string                   `json:"mode,omitempty"` // live | dry_run | passthrough
 	ReasonCode          telemetry.ReasonCode     `json:"reason_code,omitempty"`

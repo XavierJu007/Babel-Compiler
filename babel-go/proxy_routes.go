@@ -15,6 +15,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"unicode"
+
+	"github.com/XavierJu007/Babel-Compiler/internal/protocol"
 )
 
 const (
@@ -29,10 +31,11 @@ const (
 )
 
 type resolvedUpstreamCandidate struct {
-	URL          string
-	APIKey       string
-	ModelRewrite string
-	Role         string // "primary" | "fallback"
+	URL            string
+	APIKey         string
+	ModelRewrite   string
+	TargetProtocol string // "" (same-protocol) | "openai" | "anthropic" | "gemini"
+	Role           string // "primary" | "fallback"
 }
 
 // matchModelGlob matches model against pattern using case-insensitive '*' (zero or
@@ -272,8 +275,9 @@ func generateUpstreamRouteID(name string, used map[string]bool) string {
 
 func buildSafeUpstreamRouteTarget(t UpstreamRouteTarget) SafeUpstreamRouteTarget {
 	out := SafeUpstreamRouteTarget{
-		URL:          sanitizeURLCredentialsForDisplay(strings.TrimSpace(t.URL)),
-		ModelRewrite: strings.TrimSpace(t.ModelRewrite),
+		URL:            sanitizeURLCredentialsForDisplay(strings.TrimSpace(t.URL)),
+		ModelRewrite:   strings.TrimSpace(t.ModelRewrite),
+		TargetProtocol: strings.ToLower(strings.TrimSpace(t.TargetProtocol)),
 	}
 	trimmedKey := strings.TrimSpace(t.APIKey)
 	switch {
@@ -360,7 +364,12 @@ func mergeUpstreamRouteTargetInput(
 	if err := validateOutboundURL(rawURL); err != nil {
 		return UpstreamRouteTarget{}, fmt.Errorf("路由目标地址无效: %v", err)
 	}
-	modelRewrite, err := validateRouteModelRewrite(in.ModelRewrite, proto)
+	targetProto, err := normalizeRouteTargetProtocol(in.TargetProtocol)
+	if err != nil {
+		return UpstreamRouteTarget{}, err
+	}
+	effProto := effectiveCandidateProtocol(proto, targetProto)
+	modelRewrite, err := validateRouteModelRewrite(in.ModelRewrite, effProto)
 	if err != nil {
 		return UpstreamRouteTarget{}, err
 	}
@@ -425,9 +434,10 @@ func mergeUpstreamRouteTargetInput(
 	}
 
 	return UpstreamRouteTarget{
-		URL:          rawURL,
-		APIKey:       finalKey,
-		ModelRewrite: modelRewrite,
+		URL:            rawURL,
+		APIKey:         finalKey,
+		ModelRewrite:   modelRewrite,
+		TargetProtocol: targetProto,
 	}, nil
 }
 
@@ -605,10 +615,11 @@ func resolveUpstreamCandidatesDetailed(r *http.Request, protocol, model string, 
 		}
 		cands := make([]resolvedUpstreamCandidate, 0, 1+len(route.Fallbacks))
 		cands = append(cands, resolvedUpstreamCandidate{
-			URL:          primaryURL,
-			APIKey:       strings.TrimSpace(route.Primary.APIKey),
-			ModelRewrite: strings.TrimSpace(route.Primary.ModelRewrite),
-			Role:         "primary",
+			URL:            primaryURL,
+			APIKey:         strings.TrimSpace(route.Primary.APIKey),
+			ModelRewrite:   strings.TrimSpace(route.Primary.ModelRewrite),
+			TargetProtocol: strings.ToLower(strings.TrimSpace(route.Primary.TargetProtocol)),
+			Role:           "primary",
 		})
 		for _, fb := range route.Fallbacks {
 			fbURL := strings.TrimSpace(fb.URL)
@@ -616,10 +627,11 @@ func resolveUpstreamCandidatesDetailed(r *http.Request, protocol, model string, 
 				continue
 			}
 			cands = append(cands, resolvedUpstreamCandidate{
-				URL:          fbURL,
-				APIKey:       strings.TrimSpace(fb.APIKey),
-				ModelRewrite: strings.TrimSpace(fb.ModelRewrite),
-				Role:         "fallback",
+				URL:            fbURL,
+				APIKey:         strings.TrimSpace(fb.APIKey),
+				ModelRewrite:   strings.TrimSpace(fb.ModelRewrite),
+				TargetProtocol: strings.ToLower(strings.TrimSpace(fb.TargetProtocol)),
+				Role:           "fallback",
 			})
 		}
 		rName := firstNonEmpty(strings.TrimSpace(route.Name), strings.TrimSpace(route.ID))
@@ -774,6 +786,10 @@ func drainAndCloseResponseBody(resp *http.Response) {
 // candidate is syntactically valid, passes outbound SSRF checks, and is not a
 // self-loop. Single-candidate configs preserve exact 400 / 508 pre-flight errors.
 func preValidateUpstreamCandidates(r *http.Request, routeProto string, candidates []resolvedUpstreamCandidate, profName string) (int, string, bool) {
+	return preValidateUpstreamCandidatesWithContext(r, routeProto, "", false, candidates, profName)
+}
+
+func preValidateUpstreamCandidatesWithContext(r *http.Request, routeProto, model string, isStream bool, candidates []resolvedUpstreamCandidate, profName string) (int, string, bool) {
 	if len(candidates) == 0 {
 		return http.StatusBadRequest, missingUpstreamMessageForProtocol(routeProto, profName), false
 	}
@@ -782,7 +798,21 @@ func preValidateUpstreamCandidates(r *http.Request, routeProto string, candidate
 		sawSelfLoop     bool
 	)
 	for _, cand := range candidates {
-		targetURL, err := buildCandidateTargetURL(r, routeProto, cand)
+		var (
+			targetURL string
+			err       error
+		)
+		if isCrossProtocolCandidate(routeProto, cand) {
+			tp := effectiveCandidateProtocol(routeProto, cand.TargetProtocol)
+			effModel := model
+			if tp == "gemini" && strings.TrimSpace(effModel) == "" && strings.TrimSpace(cand.ModelRewrite) == "" {
+				// Model may be absent in oversize/direct pre-flight; validate base URL syntax & SSRF.
+				effModel = "model"
+			}
+			targetURL, err = buildTranslatedCandidateURL(r, tp, effModel, isStream, cand)
+		} else {
+			targetURL, err = buildCandidateTargetURL(r, routeProto, cand)
+		}
 		if err != nil {
 			if firstInvalidErr == nil {
 				firstInvalidErr = err
@@ -812,36 +842,82 @@ func preValidateUpstreamCandidates(r *http.Request, routeProto string, candidate
 
 // executeStructuredCandidates executes ordered primary+fallback candidates with
 // strict pre-first-byte failover. It NEVER retries after returning a response to
-// the caller (before headers/bytes are written to w), and runs per-candidate SSRF,
-// self-loop, APIKey isolation, and non-mutating model_rewrite checks on every attempt.
+// the caller (before headers/bytes are written to w), preserves zero-overhead
+// same-protocol forwarding when TargetProtocol is empty or matches routeProto,
+// and performs on-the-fly cross-protocol translation when TargetProtocol differs.
 func executeStructuredCandidates(
 	r *http.Request,
 	adapter proxyProtocolAdapter,
 	routeProto string,
+	upstreamModel string,
 	candidates []resolvedUpstreamCandidate,
 	baseBody []byte,
 	baseBodyHolder *pooledBodyHolder,
 	isStream bool,
-) (resp *http.Response, failovers int, finalErr error, errHTTPStatus int) {
+) (resp *http.Response, failovers int, winningTargetProto string, winningModel string, finalErr error, errHTTPStatus int) {
 	client := newProxyForwardHTTPClient()
 	errHTTPStatus = http.StatusBadGateway
 
 	for idx, cand := range candidates {
 		hasMore := idx < len(candidates)-1
-		targetURL, err := buildCandidateTargetURL(r, routeProto, cand)
-		if err != nil {
-			finalErr = fmt.Errorf("上游地址无效: %v", err)
-			errHTTPStatus = http.StatusBadGateway
-			if len(candidates) == 1 {
-				errHTTPStatus = http.StatusBadRequest
+		crossProto := isCrossProtocolCandidate(routeProto, cand)
+
+		var (
+			targetURL     string
+			targetProto   string
+			effModel      string
+			reqBody       io.ReadCloser
+			contentLength int64
+			getBody       func() (io.ReadCloser, error)
+			err           error
+		)
+		if crossProto {
+			var translatedBody []byte
+			targetURL, translatedBody, targetProto, effModel, err = translateRequestForCandidate(r, routeProto, cand, baseBody, upstreamModel, isStream)
+			if err != nil {
+				var ufErr *protocol.UnsupportedFeatureError
+				if errors.As(err, &ufErr) {
+					finalErr = ufErr
+					errHTTPStatus = http.StatusBadRequest
+				} else {
+					finalErr = fmt.Errorf("跨协议请求转换失败: %v", err)
+					errHTTPStatus = http.StatusBadGateway
+					if len(candidates) == 1 {
+						errHTTPStatus = http.StatusBadRequest
+					}
+				}
+				if hasMore {
+					failovers++
+					continue
+				}
+				return nil, failovers, "", "", finalErr, errHTTPStatus
 			}
-			if hasMore {
-				failovers++
-				continue
+			bodyCopy := translatedBody
+			reqBody = io.NopCloser(bytes.NewReader(bodyCopy))
+			contentLength = int64(len(bodyCopy))
+			getBody = func() (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(bodyCopy)), nil
 			}
-			return nil, failovers, finalErr, errHTTPStatus
+		} else {
+			targetURL, err = buildCandidateTargetURL(r, routeProto, cand)
+			if err != nil {
+				finalErr = fmt.Errorf("上游地址无效: %v", err)
+				errHTTPStatus = http.StatusBadGateway
+				if len(candidates) == 1 {
+					errHTTPStatus = http.StatusBadRequest
+				}
+				if hasMore {
+					failovers++
+					continue
+				}
+				return nil, failovers, "", "", finalErr, errHTTPStatus
+			}
 		}
+
 		if err := validateOutboundURL(targetURL); err != nil {
+			if reqBody != nil {
+				_ = reqBody.Close()
+			}
 			finalErr = fmt.Errorf("上游地址无效: %v", err)
 			errHTTPStatus = http.StatusBadGateway
 			if len(candidates) == 1 {
@@ -851,53 +927,53 @@ func executeStructuredCandidates(
 				failovers++
 				continue
 			}
-			return nil, failovers, finalErr, errHTTPStatus
+			return nil, failovers, "", "", finalErr, errHTTPStatus
 		}
 		if isProxySelfTarget(r, targetURL) {
+			if reqBody != nil {
+				_ = reqBody.Close()
+			}
 			finalErr = fmt.Errorf("代理上游地址指向当前 Babel 自身监听地址，已拒绝循环转发")
 			errHTTPStatus = http.StatusLoopDetected
 			if hasMore {
 				failovers++
 				continue
 			}
-			return nil, failovers, finalErr, errHTTPStatus
+			return nil, failovers, "", "", finalErr, errHTTPStatus
 		}
 
-		var (
-			reqBody       io.ReadCloser
-			contentLength int64
-			getBody       func() (io.ReadCloser, error)
-		)
-		if rwModel := strings.TrimSpace(cand.ModelRewrite); rwModel != "" && routeProto != "gemini" {
-			rewritten, rwErr := rewriteJSONBodyModel(baseBody, rwModel)
-			if rwErr != nil {
-				finalErr = fmt.Errorf("模型重写失败: %v", rwErr)
-				errHTTPStatus = http.StatusBadGateway
-				if hasMore {
-					failovers++
-					continue
+		if !crossProto {
+			if rwModel := strings.TrimSpace(cand.ModelRewrite); rwModel != "" && routeProto != "gemini" {
+				rewritten, rwErr := rewriteJSONBodyModel(baseBody, rwModel)
+				if rwErr != nil {
+					finalErr = fmt.Errorf("模型重写失败: %v", rwErr)
+					errHTTPStatus = http.StatusBadGateway
+					if hasMore {
+						failovers++
+						continue
+					}
+					return nil, failovers, "", "", finalErr, errHTTPStatus
 				}
-				return nil, failovers, finalErr, errHTTPStatus
-			}
-			bodyCopy := rewritten
-			reqBody = io.NopCloser(bytes.NewReader(bodyCopy))
-			contentLength = int64(len(bodyCopy))
-			getBody = func() (io.ReadCloser, error) {
-				return io.NopCloser(bytes.NewReader(bodyCopy)), nil
-			}
-		} else if baseBodyHolder != nil {
-			rBody, bErr := baseBodyHolder.NewReader()
-			if bErr != nil {
-				return nil, failovers, bErr, http.StatusInternalServerError
-			}
-			reqBody = rBody
-			contentLength = int64(len(baseBody))
-			getBody = baseBodyHolder.NewReader
-		} else {
-			reqBody = io.NopCloser(bytes.NewReader(baseBody))
-			contentLength = int64(len(baseBody))
-			getBody = func() (io.ReadCloser, error) {
-				return io.NopCloser(bytes.NewReader(baseBody)), nil
+				bodyCopy := rewritten
+				reqBody = io.NopCloser(bytes.NewReader(bodyCopy))
+				contentLength = int64(len(bodyCopy))
+				getBody = func() (io.ReadCloser, error) {
+					return io.NopCloser(bytes.NewReader(bodyCopy)), nil
+				}
+			} else if baseBodyHolder != nil {
+				rBody, bErr := baseBodyHolder.NewReader()
+				if bErr != nil {
+					return nil, failovers, "", "", bErr, http.StatusInternalServerError
+				}
+				reqBody = rBody
+				contentLength = int64(len(baseBody))
+				getBody = baseBodyHolder.NewReader
+			} else {
+				reqBody = io.NopCloser(bytes.NewReader(baseBody))
+				contentLength = int64(len(baseBody))
+				getBody = func() (io.ReadCloser, error) {
+					return io.NopCloser(bytes.NewReader(baseBody)), nil
+				}
 			}
 		}
 
@@ -910,27 +986,40 @@ func executeStructuredCandidates(
 				failovers++
 				continue
 			}
-			return nil, failovers, finalErr, errHTTPStatus
+			return nil, failovers, "", "", finalErr, errHTTPStatus
 		}
 		proxyReq.ContentLength = contentLength
 		proxyReq.GetBody = getBody
-		adapter.prepareHeaders(proxyReq.Header, r.Header)
-		configureProxyUpstreamAcceptEncoding(proxyReq.Header, r.Header, isStream)
-		if err := applyCandidateAuthHeaders(proxyReq.Header, routeProto, cand.APIKey); err != nil {
-			_ = reqBody.Close()
-			finalErr = fmt.Errorf("上游路由凭据解析失败: %v", err)
-			errHTTPStatus = http.StatusBadGateway
-			if hasMore {
-				failovers++
-				continue
+		if crossProto {
+			if err := prepareCrossProtocolRequestHeaders(proxyReq.Header, r.Header, r, routeProto, targetProto, cand.APIKey); err != nil {
+				_ = reqBody.Close()
+				finalErr = fmt.Errorf("上游路由凭据解析失败: %v", err)
+				errHTTPStatus = http.StatusBadGateway
+				if hasMore {
+					failovers++
+					continue
+				}
+				return nil, failovers, "", "", finalErr, errHTTPStatus
 			}
-			return nil, failovers, finalErr, errHTTPStatus
+		} else {
+			adapter.prepareHeaders(proxyReq.Header, r.Header)
+			configureProxyUpstreamAcceptEncoding(proxyReq.Header, r.Header, isStream)
+			if err := applyCandidateAuthHeaders(proxyReq.Header, routeProto, cand.APIKey); err != nil {
+				_ = reqBody.Close()
+				finalErr = fmt.Errorf("上游路由凭据解析失败: %v", err)
+				errHTTPStatus = http.StatusBadGateway
+				if hasMore {
+					failovers++
+					continue
+				}
+				return nil, failovers, "", "", finalErr, errHTTPStatus
+			}
 		}
 
 		upResp, doErr := client.Do(proxyReq)
 		if doErr != nil {
 			if r.Context().Err() != nil {
-				return nil, failovers, doErr, 0
+				return nil, failovers, "", "", doErr, 0
 			}
 			finalErr = doErr
 			errHTTPStatus = http.StatusBadGateway
@@ -938,16 +1027,19 @@ func executeStructuredCandidates(
 				failovers++
 				continue
 			}
-			return nil, failovers, finalErr, errHTTPStatus
+			return nil, failovers, "", "", finalErr, errHTTPStatus
 		}
 		if isRetryableUpstreamStatus(upResp.StatusCode) && hasMore && r.Context().Err() == nil {
 			drainAndCloseResponseBody(upResp)
 			failovers++
 			continue
 		}
-		return upResp, failovers, nil, upResp.StatusCode
+		if crossProto {
+			return upResp, failovers, targetProto, effModel, nil, upResp.StatusCode
+		}
+		return upResp, failovers, "", "", nil, upResp.StatusCode
 	}
-	return nil, failovers, fmt.Errorf("无可用上游目标"), http.StatusBadGateway
+	return nil, failovers, "", "", fmt.Errorf("无可用上游目标"), http.StatusBadGateway
 }
 
 // peekJSONModelPrefix scans a JSON object prefix at depth 1 for a top-level
@@ -1117,6 +1209,15 @@ func streamPassthroughCandidates(
 
 	for idx, cand := range candidates {
 		hasMore := idx < len(candidates)-1
+		if isCrossProtocolCandidate(routeProto, cand) {
+			lastErr = fmt.Errorf("跨协议路由目标 (%s -> %s) 不支持 X-Babel-Bypass / 超大请求体直通，请关闭旁路或配置同协议目标", routeProto, cand.TargetProtocol)
+			lastErrStatus = http.StatusBadRequest
+			if hasMore {
+				failovers++
+				continue
+			}
+			break
+		}
 		targetURL, err := buildCandidateTargetURL(r, routeProto, cand)
 		if err != nil {
 			lastErr = fmt.Errorf("上游地址无效: %v", err)
@@ -1327,8 +1428,9 @@ func emitUpstreamRouteHeaders(h http.Header, routeHeaderName string, failovers i
 // ==================== ProxyLog Route Telemetry Sync ====================
 
 type pendingProxyLogRouteMeta struct {
-	route     string
-	failovers int
+	route              string
+	failovers          int
+	translatedProtocol string
 }
 
 var (
@@ -1344,8 +1446,13 @@ func clearPendingLogRouteMeta() {
 }
 
 func applyRouteMetaToProxyLogs(logIDs []string, routeName string, failovers int) {
+	applyRouteMetaWithTranslationToProxyLogs(logIDs, routeName, failovers, "")
+}
+
+func applyRouteMetaWithTranslationToProxyLogs(logIDs []string, routeName string, failovers int, translatedProtocol string) {
 	safeRoute := sanitizeRouteLogName(routeName)
-	if len(logIDs) == 0 || (safeRoute == "" && failovers <= 0) {
+	safeTranslated := sanitizeRouteHeaderValue(translatedProtocol)
+	if len(logIDs) == 0 || (safeRoute == "" && failovers <= 0 && safeTranslated == "") {
 		return
 	}
 	idSet := make(map[string]bool, len(logIDs))
@@ -1371,6 +1478,9 @@ func applyRouteMetaToProxyLogs(logIDs []string, routeName string, failovers int)
 		if failovers > 0 {
 			proxyLogs[i].UpstreamFailovers = failovers
 		}
+		if safeTranslated != "" {
+			proxyLogs[i].TranslatedProtocol = safeTranslated
+		}
 	}
 	for id := range idSet {
 		if matched[id] {
@@ -1380,8 +1490,9 @@ func applyRouteMetaToProxyLogs(logIDs []string, routeName string, failovers int)
 			pendingLogRouteMetaOrder = append(pendingLogRouteMetaOrder, id)
 		}
 		pendingLogRouteMeta[id] = pendingProxyLogRouteMeta{
-			route:     safeRoute,
-			failovers: failovers,
+			route:              safeRoute,
+			failovers:          failovers,
+			translatedProtocol: safeTranslated,
 		}
 	}
 	for len(pendingLogRouteMeta) > maxPendingLogRouteMeta && len(pendingLogRouteMetaOrder) > 0 {
@@ -1408,6 +1519,9 @@ func hydrateProxyLogRouteMetaSingle(entry *ProxyLog) {
 	if entry.UpstreamFailovers == 0 && meta.failovers > 0 {
 		entry.UpstreamFailovers = meta.failovers
 	}
+	if entry.TranslatedProtocol == "" && meta.translatedProtocol != "" {
+		entry.TranslatedProtocol = meta.translatedProtocol
+	}
 }
 
 func hydrateProxyLogRouteMeta(entries []ProxyLog) {
@@ -1430,6 +1544,9 @@ func hydrateProxyLogRouteMeta(entries []ProxyLog) {
 		if entries[i].UpstreamFailovers == 0 && meta.failovers > 0 {
 			entries[i].UpstreamFailovers = meta.failovers
 		}
+		if entries[i].TranslatedProtocol == "" && meta.translatedProtocol != "" {
+			entries[i].TranslatedProtocol = meta.translatedProtocol
+		}
 	}
 	logsMutex.RUnlock()
 }
@@ -1448,10 +1565,11 @@ func evaluateRouteTest(proto, model string, p Profile) RouteTestResponse {
 	outCands := make([]RouteTestCandidate, 0, len(cands))
 	for _, c := range cands {
 		outCands = append(outCands, RouteTestCandidate{
-			URL:          sanitizeURLCredentialsForDisplay(c.URL),
-			ModelRewrite: strings.TrimSpace(c.ModelRewrite),
-			AuthMode:     routeCandidateAuthMode(c.APIKey),
-			Role:         c.Role,
+			URL:            sanitizeURLCredentialsForDisplay(c.URL),
+			ModelRewrite:   strings.TrimSpace(c.ModelRewrite),
+			TargetProtocol: strings.ToLower(strings.TrimSpace(c.TargetProtocol)),
+			AuthMode:       routeCandidateAuthMode(c.APIKey),
+			Role:           c.Role,
 		})
 	}
 	return RouteTestResponse{

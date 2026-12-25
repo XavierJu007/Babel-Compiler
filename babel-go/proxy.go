@@ -5731,7 +5731,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			}
 		}
 		candidates, directRouteID, directRouteName, directNamedRoute := resolveUpstreamCandidatesDetailed(r, routeProto, directModel, p)
-		if errStatus, errMsg, ok := preValidateUpstreamCandidates(r, routeProto, candidates, p.Name); !ok {
+		if errStatus, errMsg, ok := preValidateUpstreamCandidatesWithContext(r, routeProto, directModel, isStreamingProxyRequest(r), candidates, p.Name); !ok {
 			writeProxyError(w, adapter.protocol, errStatus, "invalid_request_error", errMsg)
 			return
 		}
@@ -5980,7 +5980,8 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	}
 	// Resolve and validate upstream candidates before any generation or audit request.
 	candidates, matchedRouteID, matchedRouteName, matchedNamedRoute := resolveUpstreamCandidatesDetailed(r, routeProto, upstreamModel, p)
-	if errStatus, errMsg, ok := preValidateUpstreamCandidates(r, routeProto, candidates, p.Name); !ok {
+	preStreamHint := isStreamingProxyRequest(r) || isGeminiStreamGeneratePath(r.URL.Path)
+	if errStatus, errMsg, ok := preValidateUpstreamCandidatesWithContext(r, routeProto, upstreamModel, preStreamHint, candidates, p.Name); !ok {
 		writeProxyError(w, adapter.protocol, errStatus, "invalid_request_error", errMsg)
 		return
 	}
@@ -7227,6 +7228,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	}
 
 	upstreamFailovers := 0
+	translatedProtoLabel := ""
 	var finalizeOnce sync.Once
 	finalizeTelemetry := func(upOK bool, upStatus int, finalOutcome string, realUsage proxyUpstreamUsage) {
 		finalizeOnce.Do(func() {
@@ -7386,8 +7388,8 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 				BlockReasons:  obs.blockReasons,
 				Metering:      &metering,
 			})
-			if routeLogName != "" || upstreamFailovers > 0 {
-				applyRouteMetaToProxyLogs(logIDs, routeLogName, upstreamFailovers)
+			if routeLogName != "" || upstreamFailovers > 0 || translatedProtoLabel != "" {
+				applyRouteMetaWithTranslationToProxyLogs(logIDs, routeLogName, upstreamFailovers, translatedProtoLabel)
 			}
 			if !dryRun && !passthroughMode && !budgetExceeded && mcpFilterRes.FilteredCount > 0 {
 				applyMCPFilterMetaToProxyLogs(logIDs, mcpFilterRes.FilteredCount)
@@ -7403,8 +7405,11 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		})
 	}
 
-	resp, failovers, err, errHTTPStatus := executeStructuredCandidates(r, adapter, routeProto, candidates, modifiedBody, bodyHolder, isStream)
+	resp, failovers, winningTargetProto, winningModel, err, errHTTPStatus := executeStructuredCandidates(r, adapter, routeProto, upstreamModel, candidates, modifiedBody, bodyHolder, isStream)
 	upstreamFailovers = failovers
+	if winningTargetProto != "" && winningTargetProto != routeProto {
+		translatedProtoLabel = formatTranslatedProtocolHeader(routeProto, winningTargetProto)
+	}
 	if err != nil {
 		if r.Context().Err() != nil {
 			recordProxyProtocolStats(adapter.protocol, 0)
@@ -7423,7 +7428,12 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		}
 		proxyMetrics.upstreamErrorTotal.Add(1)
 		if len(logIDs) > 0 {
-			markProxyLogsUpstreamOutcomeWithStatus(logIDs, "upstream_error", "上游转发失败，未计入有效节省", errHTTPStatus)
+			note := "上游转发失败，未计入有效节省"
+			var ufErr *protocol.UnsupportedFeatureError
+			if errors.As(err, &ufErr) {
+				note = "跨协议转换拒绝不支持特性：" + ufErr.Error()
+			}
+			markProxyLogsUpstreamOutcomeWithStatus(logIDs, "upstream_error", note, errHTTPStatus)
 		}
 		finalizeTelemetry(false, errHTTPStatus, "upstream_error", proxyUpstreamUsage{})
 		setDiagnosticHeader(w.Header(), "X-Babel-Request-Id", requestID)
@@ -7569,6 +7579,16 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			setDiagnosticHeader(w.Header(), "X-Babel-Original-Tokens", strconv.Itoa(origTokens))
 			setDiagnosticHeader(w.Header(), "X-Babel-Saved-Tokens", strconv.Itoa(savedTokens))
 		}
+	}
+	if translatedProtoLabel != "" {
+		setDiagnosticHeader(w.Header(), "X-Babel-Translated-Protocol", translatedProtoLabel)
+		responseModel := firstNonEmpty(strings.TrimSpace(winningModel), strings.TrimSpace(upstreamModel))
+		handleTranslatedProxyResponse(
+			w, r, adapter, routeProto, winningTargetProto, responseModel,
+			resp, respBody, isStream, upstreamOK, reqStartedAt,
+			logIDs, estOrigTotal, estCompTotal, bookSuccess, failMidStream,
+		)
+		return
 	}
 	w.WriteHeader(resp.StatusCode)
 
