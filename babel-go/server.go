@@ -518,7 +518,7 @@ func newServerMux() *http.ServeMux {
 			}
 			cacheMutex.RLock()
 			cacheCount := len(diskCache)
-			cacheBytes := diskCacheApproxBytesLocked()
+			cacheBytes := diskCacheBytesLocked()
 			cacheMutex.RUnlock()
 
 			effProfile, _ := resolveEffectiveServerProfile(cfg)
@@ -1612,7 +1612,7 @@ func newServerMux() *http.ServeMux {
 		}
 		cacheMutex.RLock()
 		cacheCount := len(diskCache)
-		cacheBytes := diskCacheApproxBytesLocked()
+		cacheBytes := diskCacheBytesLocked()
 		cacheMutex.RUnlock()
 		cfgHot := loadConfigHot()
 		effProfile, effUpstream := syncServerCircuitBreakers(cfgHot)

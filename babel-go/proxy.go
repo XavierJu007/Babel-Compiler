@@ -53,10 +53,12 @@ var (
 )
 
 type proxyJSONParser struct {
-	raw   []byte
-	pos   int
-	depth int
-	buf   []byte
+	raw               []byte
+	pos               int
+	depth             int
+	buf               []byte
+	skipNestedRawArgs bool
+	inMessageHistory  bool
 }
 
 func (p *proxyJSONParser) skipWS() {
@@ -521,11 +523,28 @@ func (p *proxyJSONParser) parseObject() (map[string]any, error) {
 			return nil, fmt.Errorf("expected ':' in JSON object at offset %d", p.pos)
 		}
 		p.pos++
-		val, err := p.parseValue()
-		if err != nil {
-			return nil, err
+		if p.skipNestedRawArgs && p.inMessageHistory && p.depth > 1 {
+			switch key {
+			case "args", "input", "inlineData", "fileData", "executableCode", "codeExecutionResult", "summary":
+				p.skipWS()
+				if p.pos < len(p.raw) && (p.raw[p.pos] == '{' || p.raw[p.pos] == '[') {
+					valStart := p.pos
+					if valEnd, ok := skipJSONValue(p.raw, valStart); ok {
+						p.pos = valEnd
+						m[key] = json.RawMessage(p.raw[valStart:valEnd])
+						goto afterObjField
+					}
+				}
+			}
 		}
-		m[key] = val
+		{
+			val, err := p.parseValue()
+			if err != nil {
+				return nil, err
+			}
+			m[key] = val
+		}
+	afterObjField:
 		p.skipWS()
 		if p.pos >= len(p.raw) {
 			return nil, fmt.Errorf("unexpected end of JSON object")
@@ -686,7 +705,11 @@ func (p *proxyJSONParser) parseTopLevelObjectWithToolsFastPath(query *toolWarmDe
 			}
 		}
 		{
+			if p.skipNestedRawArgs && (key == "messages" || key == "input" || key == "contents") {
+				p.inMessageHistory = true
+			}
 			val, err := p.parseValue()
+			p.inMessageHistory = false
 			if err != nil {
 				return nil, toolsFastDecodeResult{}, err
 			}
@@ -732,7 +755,7 @@ func decodeProxyJSONValue(raw []byte) (any, error) {
 
 func decodeProxyPayloadWithToolsFastPath(raw []byte, query *toolWarmDecodeKey) (map[string]any, toolsFastDecodeResult, error) {
 	bufPtr := proxyJSONParserBufPool.Get().(*[]byte)
-	p := proxyJSONParser{raw: raw, buf: (*bufPtr)[:0]}
+	p := proxyJSONParser{raw: raw, buf: (*bufPtr)[:0], skipNestedRawArgs: true}
 	defer func() {
 		if cap(p.buf) <= maxPooledJSONParserBufCap {
 			*bufPtr = p.buf[:0]
@@ -1042,7 +1065,7 @@ func makeToolResultMemoCacheKey(encoding, distillMode string, keywords []string,
 		customMode = true
 	}
 	key := toolResultMemoKey{
-		sum:  sha256SumString(text),
+		sum:  maphash128KeyBytes(text),
 		enc:  encID,
 		mode: modeID,
 	}
@@ -4810,9 +4833,19 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		var cachedLogBefore, cachedLogAfter string
 		if policy.LocalFastPath && compileCtx.Err() == nil {
 			wantToolsLogJSON := len(logIDs) == 0 && (payload["tools"] != nil || toolsFast.skipped)
+			canReuseRawToolsBefore := hasToolsSpan && len(rawToolsSpan) > 0 && !blockStats.toolDescMutated && initialToolsOrig > 0
+			wantCoreToolsJSON := wantToolsLogJSON && !canReuseRawToolsBefore
 			if !dryRun {
 				schemaStart := time.Now()
-				if schemaOrig, schemaSaved, origToolsJSON, compToolsJSON, cachedPrunedRaw, cachedPrunedTools, ok := compactUnprotectedToolSchemasFast(compileCtx, adapter.protocol, payload, skipCache, compactSchemaDescs, p.TokenEncoding, wantToolsLogJSON, toolsHash, rawToolsSpan, hasToolsSpan, false, blockStats.toolDescMutated, initialToolsOrig, warmMetaForPrune); ok && schemaSaved > 0 {
+				if schemaOrig, schemaSaved, origToolsJSON, compToolsJSON, cachedPrunedRaw, cachedPrunedTools, ok := compactUnprotectedToolSchemasFast(compileCtx, adapter.protocol, payload, skipCache, compactSchemaDescs, p.TokenEncoding, wantCoreToolsJSON, toolsHash, rawToolsSpan, hasToolsSpan, false, blockStats.toolDescMutated, initialToolsOrig, warmMetaForPrune); ok && schemaSaved > 0 {
+					if wantToolsLogJSON && canReuseRawToolsBefore {
+						if origToolsJSON == "" {
+							origToolsJSON = string(rawToolsSpan)
+						}
+						if compToolsJSON == "" && len(cachedPrunedRaw) > 0 {
+							compToolsJSON = string(cachedPrunedRaw)
+						}
+					}
 					toolsAfterMeasured = true
 					schemaAfterTok = schemaOrig - schemaSaved
 					prunedToolsRaw = cachedPrunedRaw

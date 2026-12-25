@@ -57,6 +57,13 @@ func diskCacheApproxBytesLocked() int64 {
 	return total
 }
 
+func diskCacheBytesLocked() int64 {
+	if diskCacheTrackedValid && len(diskCache) == diskCacheTrackedLen && diskCacheMapPtrLocked() == diskCacheTrackedMapPtr {
+		return diskCacheTrackedBytes
+	}
+	return diskCacheApproxBytesLocked()
+}
+
 func diskCacheMapPtrLocked() uintptr {
 	return reflect.ValueOf(diskCache).Pointer()
 }

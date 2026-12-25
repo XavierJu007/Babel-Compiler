@@ -8,8 +8,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -188,18 +188,54 @@ var (
 	auditHistoryFlusherMu      sync.Mutex
 	auditHistoryFlusherStop    chan struct{}
 	auditHistoryFlusherDone    chan struct{}
-
-	ratioTokenPairRE = regexp.MustCompile(`(\d+)\s*→\s*(\d+)`)
+	auditHistoryPathCache      atomic.Pointer[auditHistoryPathCacheEntry]
 )
 
+type auditHistoryPathCacheEntry struct {
+	override string
+	envCfg   string
+	home     string
+	path     string
+}
+
+func isASCIIWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f'
+}
+
 func parseRatioTokenPair(ratio string) (origTok, compTok int) {
-	m := ratioTokenPairRE.FindStringSubmatch(ratio)
-	if len(m) != 3 {
-		return 0, 0
+	const arrow = "→"
+	for searchFrom := 0; searchFrom < len(ratio); {
+		rel := strings.Index(ratio[searchFrom:], arrow)
+		if rel < 0 {
+			return 0, 0
+		}
+		arrowPos := searchFrom + rel
+		leftEnd := arrowPos
+		for leftEnd > 0 && isASCIIWhitespace(ratio[leftEnd-1]) {
+			leftEnd--
+		}
+		leftStart := leftEnd
+		for leftStart > 0 && ratio[leftStart-1] >= '0' && ratio[leftStart-1] <= '9' {
+			leftStart--
+		}
+		rightStart := arrowPos + len(arrow)
+		for rightStart < len(ratio) && isASCIIWhitespace(ratio[rightStart]) {
+			rightStart++
+		}
+		rightEnd := rightStart
+		for rightEnd < len(ratio) && ratio[rightEnd] >= '0' && ratio[rightEnd] <= '9' {
+			rightEnd++
+		}
+		if leftStart < leftEnd && rightStart < rightEnd {
+			o, errO := strconv.Atoi(ratio[leftStart:leftEnd])
+			c, errC := strconv.Atoi(ratio[rightStart:rightEnd])
+			if errO == nil && errC == nil {
+				return o, c
+			}
+		}
+		searchFrom = arrowPos + len(arrow)
 	}
-	_, _ = fmt.Sscanf(m[1], "%d", &origTok)
-	_, _ = fmt.Sscanf(m[2], "%d", &compTok)
-	return origTok, compTok
+	return 0, 0
 }
 
 // sanitizeAuditText unconditionally redacts secrets/URL credentials before storing
@@ -222,7 +258,28 @@ func auditHistoryFilePath() string {
 	return filepath.Join(home, ".babel_audit_history.json")
 }
 
+func auditHistoryFilePathCached() string {
+	curOverride := currentConfigPathOverride()
+	curEnv := strings.TrimSpace(os.Getenv("BABEL_CONFIG"))
+	curHome := os.Getenv("HOME")
+	if cached := auditHistoryPathCache.Load(); cached != nil &&
+		cached.override == curOverride &&
+		cached.envCfg == curEnv &&
+		cached.home == curHome {
+		return cached.path
+	}
+	p := auditHistoryFilePath()
+	auditHistoryPathCache.Store(&auditHistoryPathCacheEntry{
+		override: curOverride,
+		envCfg:   curEnv,
+		home:     curHome,
+		path:     p,
+	})
+	return p
+}
+
 func (m *auditHistoryManager) resetLocked() {
+	auditHistoryPathCache.Store(nil)
 	m.entries = nil
 	m.head = 0
 	m.firstNonEvicted = 0
@@ -1245,7 +1302,7 @@ func (m *auditHistoryManager) buildStorageSnapshotLocked(active int, logicalByte
 		"dedup_saved_bytes": dedupSaved,
 		"max_bytes":         auditHistoryMaxBytes,
 		"evicted_bodies":    evictedCount,
-		"file_path":         auditHistoryFilePath(),
+		"file_path":         auditHistoryFilePathCached(),
 	}
 }
 
@@ -1902,13 +1959,30 @@ func saveAuditHistoryErr() (bool, error) {
 			blobsSnap = append(blobsSnap, auditBlobSnapshot{hash: hash, text: ref.text})
 		}
 	}
+	rawEntries := make([]AuditHistoryEntry, active)
+	if active > 0 {
+		copy(rawEntries, auditHistory.entries[auditHistory.head:])
+	}
+	snapSeq := auditHistory.dirtySeq
+	auditHistory.mu.RUnlock()
+
 	var extraBlobs map[string]string
-	entriesSnap := make([]persistedAuditEntry, 0, active)
-	for i := len(auditHistory.entries) - 1; i >= auditHistory.head; i-- {
-		e := &auditHistory.entries[i]
+	var localTextHashes map[string]string
+	entriesSnap := make([]persistedAuditEntry, 0, len(rawEntries))
+	for i := len(rawEntries) - 1; i >= 0; i-- {
+		e := &rawEntries[i]
 		origHash := e.origHash
 		if origHash == "" && e.Original != "" {
-			origHash = sha256Hex(e.Original)
+			if localTextHashes != nil {
+				origHash = localTextHashes[e.Original]
+			}
+			if origHash == "" {
+				origHash = sha256Hex(e.Original)
+				if localTextHashes == nil {
+					localTextHashes = make(map[string]string)
+				}
+				localTextHashes[e.Original] = origHash
+			}
 			if extraBlobs == nil {
 				extraBlobs = make(map[string]string)
 			}
@@ -1919,7 +1993,16 @@ func saveAuditHistoryErr() (bool, error) {
 			if e.Compiled == e.Original && origHash != "" {
 				compHash = origHash
 			} else {
-				compHash = sha256Hex(e.Compiled)
+				if localTextHashes != nil {
+					compHash = localTextHashes[e.Compiled]
+				}
+				if compHash == "" {
+					compHash = sha256Hex(e.Compiled)
+					if localTextHashes == nil {
+						localTextHashes = make(map[string]string)
+					}
+					localTextHashes[e.Compiled] = compHash
+				}
 				if extraBlobs == nil {
 					extraBlobs = make(map[string]string)
 				}
@@ -1973,8 +2056,6 @@ func saveAuditHistoryErr() (bool, error) {
 			CompHash:                    compHash,
 		})
 	}
-	snapSeq := auditHistory.dirtySeq
-	auditHistory.mu.RUnlock()
 
 	if len(extraBlobs) > 0 {
 		existing := make(map[string]int, len(blobsSnap))

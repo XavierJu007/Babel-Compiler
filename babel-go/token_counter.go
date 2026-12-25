@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
+	"hash/maphash"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -648,9 +650,24 @@ func countExactTokensViaPieces(text string, encID uint8, codec tokenizer.Codec) 
 	return total, nil
 }
 
+var (
+	localMaphashSeed1 = maphash.MakeSeed()
+	localMaphashSeed2 = maphash.MakeSeed()
+)
+
 func sha256SumString(text string) [32]byte {
 	// sha256.Sum256 only reads the slice synchronously without mutating or retaining it.
 	return sha256.Sum256(unsafe.Slice(unsafe.StringData(text), len(text)))
+}
+
+// maphash128KeyBytes computes a process-local 128-bit maphash + text length
+// packed into [32]byte for in-memory-only LRU lookups (never persisted to disk).
+func maphash128KeyBytes(text string) [32]byte {
+	var out [32]byte
+	binary.LittleEndian.PutUint64(out[0:8], maphash.String(localMaphashSeed1, text))
+	binary.LittleEndian.PutUint64(out[8:16], maphash.String(localMaphashSeed2, text))
+	binary.LittleEndian.PutUint64(out[16:24], uint64(len(text)))
+	return out
 }
 
 func countExactTokens(text, encoding string) (int, error) {
@@ -674,7 +691,7 @@ func countExactTokens(text, encoding string) (int, error) {
 	if encoding == "o200k_base" {
 		encID = 2
 	}
-	key := tokenCountCacheKey{sum: sha256SumString(text), enc: encID}
+	key := tokenCountCacheKey{sum: maphash128KeyBytes(text), enc: encID}
 	if cached, ok := tokenCountCache.Get(key); ok {
 		return cached, nil
 	}
