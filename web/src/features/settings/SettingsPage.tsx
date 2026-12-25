@@ -42,9 +42,15 @@ import UpstreamSettings from './sections/UpstreamSettings';
 import VerificationSettings from './sections/VerificationSettings';
 import {
   createEmptyDraft,
+  createEmptyMCPToolPolicyDraft,
   duplicateRouteDraftsForNewProfile,
+  hasMCPPolicyConfigured,
+  mcpPolicyDraftToInput,
   profileToDraft,
   routeDraftToInput,
+  safeMCPPolicyToDraft,
+  validateMaxDynamicTools,
+  type MCPToolPolicyDraft,
   type ProfileDraft,
 } from './useSettingsDraft';
 
@@ -82,7 +88,15 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
 
   const restoredDraft = drafts?.settingsDraft?.draft as ProfileDraft | null | undefined;
   const [selectedProfile, setSelectedProfile] = useState(drafts?.settingsDraft?.selectedProfile || '');
-  const [draft, setDraft] = useState<ProfileDraft>(() => restoredDraft ?? createEmptyDraft('default'));
+  const [draft, setDraft] = useState<ProfileDraft>(() =>
+    restoredDraft
+      ? {
+          ...createEmptyDraft(restoredDraft.profileName || 'default'),
+          ...restoredDraft,
+          mcpToolPolicy: restoredDraft.mcpToolPolicy ?? createEmptyMCPToolPolicyDraft(),
+        }
+      : createEmptyDraft('default'),
+  );
   const [profileDirty, setProfileDirty] = useState<boolean>(Boolean(drafts?.settingsDraft?.dirty));
   const [policyControls, setPolicyControls] = useState<ProxyPolicyControlDraft>(() =>
     resolvePolicyControlsFromServer(
@@ -93,9 +107,14 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
   const [policyControlsDirty, setPolicyControlsDirty] = useState(false);
   const [applyingPolicy, setApplyingPolicy] = useState(false);
   const [policyStatus, setPolicyStatus] = useState<{ tone: 'ok' | 'warn' | 'error'; text: string } | null>(null);
+  const [mcpPolicyDirty, setMcpPolicyDirty] = useState<boolean>(() =>
+    Boolean(restoredDraft?.mcpToolPolicyTouched),
+  );
+  const [applyingMcpPolicy, setApplyingMcpPolicy] = useState(false);
+  const [mcpPolicyStatus, setMcpPolicyStatus] = useState<{ tone: 'ok' | 'warn' | 'error'; text: string } | null>(null);
   const [selfLoopWarning, setSelfLoopWarning] = useState(false);
 
-  const dirty = profileDirty || policyControlsDirty;
+  const dirty = profileDirty || policyControlsDirty || mcpPolicyDirty;
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [testingCompiler, setTestingCompiler] = useState(false);
@@ -122,6 +141,8 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
   profileDirtyRef.current = profileDirty;
   const policyControlsDirtyRef = useRef(policyControlsDirty);
   policyControlsDirtyRef.current = policyControlsDirty;
+  const mcpPolicyDirtyRef = useRef(mcpPolicyDirty);
+  mcpPolicyDirtyRef.current = mcpPolicyDirty;
   const healthRef = useRef(health);
   healthRef.current = health;
   const selectedProfileRef = useRef(selectedProfile);
@@ -152,11 +173,29 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
 
     if (!profileDirtyRef.current || forceHydrate) {
       setSelectedProfile(profiles[targetName] ? targetName : '');
-      setDraft(hydrated);
+      setDraft((prev) => ({
+        ...hydrated,
+        ...(!forceHydrate && mcpPolicyDirtyRef.current
+          ? {
+              mcpToolPolicy: prev.mcpToolPolicy,
+              mcpToolPolicyTouched: prev.mcpToolPolicyTouched,
+            }
+          : {}),
+      }));
       setSelfLoopWarning(hadSelfLoop);
       setProfileDirty(false);
       setCompilerProbe(null);
       setCompilerProbeErr('');
+      if (forceHydrate) {
+        setMcpPolicyDirty(false);
+        setMcpPolicyStatus(null);
+      }
+    } else if (!mcpPolicyDirtyRef.current) {
+      setDraft((prev) => ({
+        ...prev,
+        mcpToolPolicy: hydrated.mcpToolPolicy,
+        mcpToolPolicyTouched: false,
+      }));
     }
     if (!policyControlsDirtyRef.current || forceHydrate) {
       setPolicyControls(
@@ -245,6 +284,8 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
       );
       setPolicyControlsDirty(false);
       setPolicyStatus(null);
+      setMcpPolicyDirty(false);
+      setMcpPolicyStatus(null);
       setCompilerProbe(null);
       setCompilerProbeErr('');
       setStatusBanner(null);
@@ -277,6 +318,8 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
     setPolicyControls(defaultPolicyControlsForPreset(empty.strategyPreset));
     setPolicyControlsDirty(false);
     setPolicyStatus(null);
+    setMcpPolicyDirty(false);
+    setMcpPolicyStatus(null);
     setCompilerProbe(null);
     setCompilerProbeErr('');
     setStatusBanner(null);
@@ -310,9 +353,12 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
       apiKeyMasked: '',
       upstreamRoutes: duplicateRouteDraftsForNewProfile(prev.upstreamRoutes),
       upstreamRoutesTouched: prev.upstreamRoutes.length > 0,
+      mcpToolPolicyTouched: hasMCPPolicyConfigured(prev.mcpToolPolicy),
       fallbackProfile: prev.fallbackProfile === candidate ? '' : prev.fallbackProfile,
     }));
     setProfileDirty(true);
+    setMcpPolicyDirty(false);
+    setMcpPolicyStatus(null);
     setCompilerProbe(null);
     setCompilerProbeErr('');
     const msg = `已复制为新草稿 [${candidate}]，请填好凭据后保存。`;
@@ -469,6 +515,83 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
     }
   };
 
+  const handleChangeMcpToolPolicy = (next: MCPToolPolicyDraft) => {
+    setDraft((prev) => ({
+      ...prev,
+      mcpToolPolicy: next,
+      mcpToolPolicyTouched: true,
+    }));
+    setMcpPolicyDirty(true);
+    setMcpPolicyStatus(null);
+  };
+
+  const handleResetMcpToolPolicy = () => {
+    const savedPolicy = config?.profiles?.[selectedProfile]?.mcp_tool_policy;
+    setDraft((prev) => ({
+      ...prev,
+      mcpToolPolicy: safeMCPPolicyToDraft(savedPolicy),
+      mcpToolPolicyTouched: false,
+    }));
+    setMcpPolicyDirty(false);
+    setMcpPolicyStatus(null);
+  };
+
+  const handleApplyMcpToolPolicy = async () => {
+    if (applyingMcpPolicy || isSubmitting || isOffline || !selectedProfile) return;
+    const maxCheck = validateMaxDynamicTools(
+      draft.mcpToolPolicy.maxDynamicToolsInput,
+      draft.mcpToolPolicy.dynamicMode,
+    );
+    if (!maxCheck.valid) {
+      setMcpPolicyStatus({ tone: 'error', text: maxCheck.error });
+      pushToast({ tone: 'error', title: 'MCP 过滤参数校验失败', description: maxCheck.error });
+      return;
+    }
+
+    setApplyingMcpPolicy(true);
+    setMcpPolicyStatus(null);
+    try {
+      const policyPayload = mcpPolicyDraftToInput(draft.mcpToolPolicy);
+      const res = await apiClient.updateMCPPolicy({
+        action: 'set_policy',
+        policy: policyPayload,
+        profile: selectedProfile,
+      });
+      const resolvedPolicy = res?.mcp_tool_policy ?? policyPayload;
+      configQuery.setData((prev) => {
+        if (!prev) return prev;
+        const existing = prev.profiles?.[selectedProfile];
+        if (!existing) return prev;
+        return {
+          ...prev,
+          profiles: {
+            ...prev.profiles,
+            [selectedProfile]: {
+              ...existing,
+              mcp_tool_policy: resolvedPolicy,
+            },
+          },
+        };
+      });
+      setDraft((prev) => ({
+        ...prev,
+        mcpToolPolicy: safeMCPPolicyToDraft(resolvedPolicy),
+        mcpToolPolicyTouched: false,
+      }));
+      setMcpPolicyDirty(false);
+      const okMsg = 'MCP 工具过滤与动态注入策略已更新并立即生效。';
+      setMcpPolicyStatus({ tone: 'ok', text: okMsg });
+      pushToast({ tone: 'ok', title: 'MCP 过滤策略已生效', description: okMsg });
+      notifyHealthRefresh(onRefreshHealth);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '更新 MCP 过滤策略失败';
+      setMcpPolicyStatus({ tone: 'error', text: `应用 MCP 过滤策略失败：${msg}` });
+      pushToast({ tone: 'error', title: '应用 MCP 过滤策略失败', description: msg });
+    } finally {
+      setApplyingMcpPolicy(false);
+    }
+  };
+
   const handleTestCompiler = async () => {
     if (testingCompiler || isSubmitting || isOffline) return;
     setTestingCompiler(true);
@@ -563,6 +686,17 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
       return;
     }
 
+    const mcpToolsCheck = validateMaxDynamicTools(
+      draft.mcpToolPolicy.maxDynamicToolsInput,
+      draft.mcpToolPolicy.dynamicMode,
+    );
+    if (!mcpToolsCheck.valid) {
+      setMcpPolicyStatus({ tone: 'error', text: mcpToolsCheck.error });
+      setStatusBanner({ tone: 'error', text: mcpToolsCheck.error });
+      pushToast({ tone: 'error', title: 'MCP 过滤参数校验失败', description: mcpToolsCheck.error });
+      return;
+    }
+
     const safeFallback = draft.fallbackProfile.trim() === profileName ? '' : draft.fallbackProfile.trim();
     if (draft.fallbackProfile.trim() === profileName) {
       setSelfLoopWarning(true);
@@ -584,6 +718,9 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
         upstream_gemini: draft.upstreamGemini.trim(),
         ...(draft.upstreamRoutesTouched || draft.upstreamRoutes.length > 0
           ? { upstream_routes: draft.upstreamRoutes.map(routeDraftToInput) }
+          : {}),
+        ...(draft.mcpToolPolicyTouched || mcpPolicyDirtyRef.current || hasMCPPolicyConfigured(draft.mcpToolPolicy)
+          ? { mcp_tool_policy: mcpPolicyDraftToInput(draft.mcpToolPolicy) }
           : {}),
         token_encoding: draft.tokenEncoding || 'estimate',
         validation_mode: draft.validationMode || 'compare',
@@ -921,10 +1058,18 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
             policyControlsDirty={policyControlsDirty}
             applyingPolicy={applyingPolicy}
             policyStatus={policyStatus}
+            mcpToolPolicy={draft.mcpToolPolicy}
+            mcpPolicyDirty={mcpPolicyDirty}
+            canQuickApplyMcpPolicy={Boolean(selectedProfile && profiles[selectedProfile])}
+            applyingMcpPolicy={applyingMcpPolicy}
+            mcpPolicyStatus={mcpPolicyStatus}
             onSelectStrategyPreset={handleSelectStrategyPreset}
             onChangePolicyControls={handleChangePolicyControls}
             onApplyPolicyControls={() => void handleApplyPolicyControls()}
             onResetPolicyControls={handleResetPolicyControls}
+            onChangeMcpToolPolicy={handleChangeMcpToolPolicy}
+            onApplyMcpToolPolicy={() => void handleApplyMcpToolPolicy()}
+            onResetMcpToolPolicy={handleResetMcpToolPolicy}
           />
 
           <VerificationSettings

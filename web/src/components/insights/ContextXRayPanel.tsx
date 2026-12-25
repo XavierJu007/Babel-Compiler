@@ -1,6 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, Check, Copy, FileText, Lightbulb, ScanSearch, Wrench } from 'lucide-react';
-import type { XRayComposition, XRayFileHotspot, XRayMCPServer, XRayRecommendation, XRayReport } from '../../api/types';
+import { AlertTriangle, Ban, Check, Copy, FileText, Lightbulb, Loader2, RotateCcw, ScanSearch, Wrench } from 'lucide-react';
+import { apiClient } from '../../api/client';
+import type {
+  MCPToolPolicy,
+  XRayComposition,
+  XRayFileHotspot,
+  XRayMCPServer,
+  XRayRecommendation,
+  XRayReport,
+} from '../../api/types';
 import { copyToClipboard } from '../proxy/formatters';
 import Button from '../ui/Button';
 import EmptyState from '../ui/EmptyState';
@@ -18,6 +26,8 @@ export interface ContextXRayPanelProps {
   isPreviousData?: boolean;
   requestedRangeLabel?: string;
   onRetry?: () => void;
+  mcpToolPolicy?: MCPToolPolicy | null;
+  onMCPPolicyChange?: (policy: MCPToolPolicy) => void;
 }
 
 type XRayTabId = 'xray-mcp' | 'xray-files' | 'xray-recs';
@@ -75,6 +85,10 @@ function formatCategoryLabel(category: string): string {
   }
 }
 
+function isBuiltinServerName(name: string): boolean {
+  return String(name || '').trim().toLowerCase() === 'builtin';
+}
+
 export default function ContextXRayPanel({
   report,
   rangeLabel,
@@ -84,19 +98,33 @@ export default function ContextXRayPanel({
   isPreviousData = false,
   requestedRangeLabel,
   onRetry,
+  mcpToolPolicy,
+  onMCPPolicyChange,
 }: ContextXRayPanelProps) {
   const { pushToast } = useToast();
   const [activeTab, setActiveTab] = useState<XRayTabId>('xray-mcp');
   const [copiedRecId, setCopiedRecId] = useState<string | null>(null);
+  const [fetchedPolicy, setFetchedPolicy] = useState<MCPToolPolicy | null>(null);
+  const [committedPolicy, setCommittedPolicy] = useState<MCPToolPolicy | null>(null);
+  const [activeProfileName, setActiveProfileName] = useState<string | undefined>(undefined);
+  const [optimisticBlocks, setOptimisticBlocks] = useState<Record<string, boolean>>({});
+  const [pendingServers, setPendingServers] = useState<Record<string, boolean>>({});
   const copyTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
       }
     };
   }, []);
+
+  useEffect(() => {
+    setCommittedPolicy(null);
+  }, [mcpToolPolicy]);
 
   const requestsAnalyzed = clampNonNegative(report?.requests_analyzed);
   const totalTokens = clampNonNegative(report?.total_tokens);
@@ -107,6 +135,129 @@ export default function ContextXRayPanel({
     () => (Array.isArray(report?.mcp_servers) ? report.mcp_servers : []),
     [report?.mcp_servers],
   );
+  const hasMCPServers = mcpServers.length > 0;
+  const hasPolicyProp = mcpToolPolicy !== undefined;
+
+  useEffect(() => {
+    if (hasPolicyProp || !hasData || !hasMCPServers) return;
+    let cancelled = false;
+    const controller = new AbortController();
+    apiClient
+      .getConfig(controller.signal)
+      .then((cfg) => {
+        if (cancelled || !cfg || typeof cfg !== 'object') return;
+        const profiles = cfg.profiles ?? {};
+        const activeKey = cfg.active_profile || '';
+        const activeProf = (activeKey && profiles[activeKey]) || Object.values(profiles)[0];
+        if (activeKey || activeProf?.name) {
+          setActiveProfileName(activeKey || activeProf?.name);
+        }
+        if (activeProf?.mcp_tool_policy) {
+          setFetchedPolicy(activeProf.mcp_tool_policy);
+        }
+      })
+      .catch(() => {
+        // Graceful fallback when /api/config is unavailable or restricted.
+      });
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [hasPolicyProp, hasData, hasMCPServers]);
+
+  const effectivePolicy: MCPToolPolicy = committedPolicy ?? mcpToolPolicy ?? fetchedPolicy ?? {};
+
+  const baseBlockedSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const raw of effectivePolicy.blocked_servers ?? []) {
+      const key = String(raw || '').trim().toLowerCase();
+      if (key) set.add(key);
+    }
+    return set;
+  }, [effectivePolicy.blocked_servers]);
+
+  const isServerBlocked = (server: string): boolean => {
+    if (isBuiltinServerName(server)) return false;
+    const key = server.trim().toLowerCase();
+    if (!key) return false;
+    if (Object.prototype.hasOwnProperty.call(optimisticBlocks, key)) {
+      return optimisticBlocks[key];
+    }
+    return baseBlockedSet.has(key);
+  };
+
+  const handleToggleServerBlock = async (server: string) => {
+    const trimmed = server.trim();
+    if (!trimmed || isBuiltinServerName(trimmed)) return;
+    const key = trimmed.toLowerCase();
+    if (pendingServers[key]) return;
+
+    const currentlyBlocked = isServerBlocked(trimmed);
+    const nextBlocked = !currentlyBlocked;
+    const action = currentlyBlocked ? 'unblock_server' : 'block_server';
+
+    setPendingServers((prev) => ({ ...prev, [key]: true }));
+    setOptimisticBlocks((prev) => ({ ...prev, [key]: nextBlocked }));
+
+    try {
+      const res = await apiClient.updateMCPPolicy({
+        action,
+        server: trimmed,
+        ...(activeProfileName ? { profile: activeProfileName } : {}),
+      });
+      if (!mountedRef.current) return;
+
+      const currentBlockedList = Array.isArray(effectivePolicy.blocked_servers)
+        ? effectivePolicy.blocked_servers
+        : [];
+      const fallbackBlocked = nextBlocked
+        ? currentBlockedList.some((s) => s.trim().toLowerCase() === key)
+          ? currentBlockedList
+          : [...currentBlockedList, trimmed]
+        : currentBlockedList.filter((s) => s.trim().toLowerCase() !== key);
+
+      const nextPolicy: MCPToolPolicy = res?.mcp_tool_policy ?? {
+        ...effectivePolicy,
+        blocked_servers: fallbackBlocked,
+      };
+
+      setCommittedPolicy(nextPolicy);
+      setOptimisticBlocks((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      onMCPPolicyChange?.(nextPolicy);
+      pushToast({
+        tone: 'ok',
+        title: currentlyBlocked ? `已恢复 MCP 服务 ${trimmed}` : `已屏蔽 MCP 服务 ${trimmed}`,
+        description: currentlyBlocked
+          ? '后续代理请求将恢复透传该 MCP 服务的工具定义。'
+          : '后续代理请求将自动过滤该 MCP 服务未调用的工具定义（已调用工具仍受保护）。',
+      });
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setOptimisticBlocks((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      const detail = err instanceof Error ? err.message : '更新 MCP 过滤策略失败';
+      pushToast({
+        tone: 'error',
+        title: currentlyBlocked ? `恢复 MCP 服务 ${trimmed} 失败` : `屏蔽 MCP 服务 ${trimmed} 失败`,
+        description: detail,
+      });
+    } finally {
+      if (mountedRef.current) {
+        setPendingServers((prev) => {
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+      }
+    }
+  };
   const fileHotspots: XRayFileHotspot[] = useMemo(
     () => (Array.isArray(report?.file_hotspots) ? report.file_hotspots : []),
     [report?.file_hotspots],
@@ -363,7 +514,7 @@ export default function ContextXRayPanel({
                     </div>
                   )}
                   <div className="overflow-x-auto">
-                    <table className="w-full min-w-[540px] border-collapse text-left text-xs tabular-nums">
+                    <table className="w-full min-w-[600px] border-collapse text-left text-xs tabular-nums">
                       <thead>
                         <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-inset)] text-[var(--text-muted)]">
                           <th scope="col" className="whitespace-nowrap px-4 py-2 font-medium">
@@ -381,6 +532,9 @@ export default function ContextXRayPanel({
                           <th scope="col" className="whitespace-nowrap px-4 py-2 text-right font-medium">
                             累计浪费 Token
                           </th>
+                          <th scope="col" className="whitespace-nowrap px-4 py-2 text-right font-medium">
+                            操作
+                          </th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[var(--border-subtle)]">
@@ -391,26 +545,43 @@ export default function ContextXRayPanel({
                           const called = clampNonNegative(srv.called_tools);
                           const unused = clampNonNegative(srv.unused_tools);
                           const calls = clampNonNegative(srv.call_count);
+                          const builtin = isBuiltinServerName(srv.server);
+                          const blocked = !builtin && isServerBlocked(srv.server);
+                          const pending = Boolean(pendingServers[srv.server.trim().toLowerCase()]);
                           return (
                             <tr
                               key={srv.server}
                               data-testid="xray-mcp-row"
                               data-zombie={srv.is_zombie ? 'true' : 'false'}
+                              data-blocked={blocked ? 'true' : 'false'}
                               className={
-                                srv.is_zombie
-                                  ? 'bg-[var(--status-warn-tint)]/35 hover:bg-[var(--status-warn-tint)]/55'
-                                  : 'hover:bg-[var(--bg-surface-2)]'
+                                blocked
+                                  ? 'bg-[var(--bg-inset)]/60 hover:bg-[var(--bg-surface-2)]'
+                                  : srv.is_zombie
+                                    ? 'bg-[var(--status-warn-tint)]/35 hover:bg-[var(--status-warn-tint)]/55'
+                                    : 'hover:bg-[var(--bg-surface-2)]'
                               }
                             >
                               <td className="whitespace-nowrap px-4 py-2.5 font-mono">
                                 <div className="flex items-center gap-2">
                                   <span
                                     className={`h-2 w-2 shrink-0 rounded-[2px] ${
-                                      srv.is_zombie ? 'bg-[var(--status-warn)]' : 'bg-[var(--status-ok)]'
+                                      blocked
+                                        ? 'bg-[var(--text-muted)]'
+                                        : srv.is_zombie
+                                          ? 'bg-[var(--status-warn)]'
+                                          : 'bg-[var(--status-ok)]'
                                     }`}
                                     aria-hidden="true"
                                   />
-                                  <span className="font-medium text-[var(--text-primary)]">
+                                  <span
+                                    title={blocked ? `${srv.server}（已屏蔽）` : srv.server}
+                                    className={
+                                      blocked
+                                        ? 'font-medium text-[var(--text-muted)] line-through'
+                                        : 'font-medium text-[var(--text-primary)]'
+                                    }
+                                  >
                                     {srv.server}
                                   </span>
                                 </div>
@@ -418,9 +589,11 @@ export default function ContextXRayPanel({
                               <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono">
                                 <span
                                   className={
-                                    srv.is_zombie
-                                      ? 'font-medium text-[var(--status-warn)]'
-                                      : 'text-[var(--text-secondary)]'
+                                    blocked
+                                      ? 'text-[var(--text-muted)]'
+                                      : srv.is_zombie
+                                        ? 'font-medium text-[var(--status-warn)]'
+                                        : 'text-[var(--text-secondary)]'
                                   }
                                 >
                                   {called} / {defined}
@@ -439,14 +612,52 @@ export default function ContextXRayPanel({
                               </td>
                               <td
                                 className={`whitespace-nowrap px-4 py-2.5 text-right font-mono font-medium ${
-                                  wasted > 0 && srv.is_zombie
-                                    ? 'text-[var(--status-warn)]'
-                                    : wasted > 0
-                                      ? 'text-[var(--text-primary)]'
-                                      : 'text-[var(--text-muted)]'
+                                  blocked
+                                    ? 'text-[var(--text-muted)]'
+                                    : wasted > 0 && srv.is_zombie
+                                      ? 'text-[var(--status-warn)]'
+                                      : wasted > 0
+                                        ? 'text-[var(--text-primary)]'
+                                        : 'text-[var(--text-muted)]'
                                 }`}
                               >
                                 {formatExactTokens(wasted)}
+                              </td>
+                              <td className="whitespace-nowrap px-4 py-2 text-right">
+                                {builtin ? (
+                                  <span
+                                    data-testid="xray-mcp-builtin-dash"
+                                    className="font-mono text-xs text-[var(--text-muted)]"
+                                    aria-label="内置工具不可屏蔽"
+                                  >
+                                    —
+                                  </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={pending}
+                                    data-testid={`xray-mcp-action-${srv.server}`}
+                                    aria-label={blocked ? `恢复 MCP 服务 ${srv.server}` : `屏蔽 MCP 服务 ${srv.server}`}
+                                    onClick={() => void handleToggleServerBlock(srv.server)}
+                                    className={[
+                                      'inline-flex h-7 items-center gap-1 rounded-[4px] border px-2.5 text-xs font-medium transition-colors duration-150 select-none disabled:opacity-50',
+                                      blocked
+                                        ? 'border-[var(--accent-primary)]/60 bg-[var(--accent-tint)] text-[var(--accent-fg)] hover:border-[var(--accent-primary)]'
+                                        : srv.is_zombie
+                                          ? 'border-[var(--status-warn)]/50 bg-[var(--status-warn-tint)] text-[var(--status-warn)] hover:border-[var(--status-warn)]'
+                                          : 'border-[var(--border-hairline)] bg-[var(--bg-surface-2)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]',
+                                    ].join(' ')}
+                                  >
+                                    {pending ? (
+                                      <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                                    ) : blocked ? (
+                                      <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                                    ) : (
+                                      <Ban className="h-3 w-3" aria-hidden="true" />
+                                    )}
+                                    <span>{blocked ? '恢复' : '屏蔽'}</span>
+                                  </button>
+                                )}
                               </td>
                             </tr>
                           );

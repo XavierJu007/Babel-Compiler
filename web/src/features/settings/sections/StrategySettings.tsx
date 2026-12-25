@@ -1,10 +1,15 @@
 import type { ProxySpeedSummary, StrategyPresetId } from '../../../api/types';
+import MCPToolFilterSection from '../../../components/settings/MCPToolFilterSection';
 import ProxyPolicyControlsSection, {
   type ProxyPolicyControlDraft,
 } from '../../../components/settings/ProxyPolicyControlsSection';
 import StatusTag from '../../../components/ui/StatusTag';
 import EffectivePolicySummary from '../../../shared/components/EffectivePolicySummary';
-import { STRATEGY_PRESET_CARDS, type DraftStrategyPreset } from '../useSettingsDraft';
+import {
+  STRATEGY_PRESET_CARDS,
+  type DraftStrategyPreset,
+  type MCPToolPolicyDraft,
+} from '../useSettingsDraft';
 
 export interface StrategySettingsProps {
   strategyPreset: DraftStrategyPreset;
@@ -19,10 +24,18 @@ export interface StrategySettingsProps {
   policyControlsDirty: boolean;
   applyingPolicy: boolean;
   policyStatus?: { tone: 'ok' | 'warn' | 'error'; text: string } | null;
+  mcpToolPolicy: MCPToolPolicyDraft;
+  mcpPolicyDirty: boolean;
+  canQuickApplyMcpPolicy: boolean;
+  applyingMcpPolicy: boolean;
+  mcpPolicyStatus?: { tone: 'ok' | 'warn' | 'error'; text: string } | null;
   onSelectStrategyPreset: (presetId: StrategyPresetId) => void;
   onChangePolicyControls: (patch: Partial<ProxyPolicyControlDraft>) => void;
   onApplyPolicyControls: () => void;
   onResetPolicyControls: () => void;
+  onChangeMcpToolPolicy: (next: MCPToolPolicyDraft) => void;
+  onApplyMcpToolPolicy: () => void;
+  onResetMcpToolPolicy: () => void;
 }
 
 export default function StrategySettings({
@@ -38,10 +51,18 @@ export default function StrategySettings({
   policyControlsDirty,
   applyingPolicy,
   policyStatus,
+  mcpToolPolicy,
+  mcpPolicyDirty,
+  canQuickApplyMcpPolicy,
+  applyingMcpPolicy,
+  mcpPolicyStatus,
   onSelectStrategyPreset,
   onChangePolicyControls,
   onApplyPolicyControls,
   onResetPolicyControls,
+  onChangeMcpToolPolicy,
+  onApplyMcpToolPolicy,
+  onResetMcpToolPolicy,
 }: StrategySettingsProps) {
   const isCompatDefault = strategyPreset === 'compat_default';
   const badgeLabel = isCompatDefault
@@ -131,6 +152,21 @@ export default function StrategySettings({
         onChange={onChangePolicyControls}
         onApplyPolicy={onApplyPolicyControls}
         onResetPolicy={onResetPolicyControls}
+      />
+
+      {/* Milestone A (v3.1.0): MCP active pruning & dynamic injection policy */}
+      <MCPToolFilterSection
+        policy={mcpToolPolicy}
+        policyDirty={mcpPolicyDirty}
+        strategyPreset={strategyPreset}
+        isOffline={isOffline}
+        isSubmitting={isSubmitting}
+        canQuickApply={canQuickApplyMcpPolicy}
+        applyingPolicy={applyingMcpPolicy}
+        policyStatus={mcpPolicyStatus}
+        onChange={onChangeMcpToolPolicy}
+        onApplyPolicy={onApplyMcpToolPolicy}
+        onResetPolicy={onResetMcpToolPolicy}
       />
 
       {/* R2-P2-08: Transparent Effective Policy & Override Sources */}

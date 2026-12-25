@@ -195,6 +195,28 @@ export interface RouteTestResponse {
   candidates: RouteTestCandidate[];
 }
 
+export type MCPDynamicMode = 'off' | 'monotonic' | 'per_turn';
+
+export interface MCPToolPolicy {
+  blocked_servers?: string[];
+  blocked_tools?: string[];
+  allowed_servers?: string[];
+  dynamic_mode?: MCPDynamicMode | string;
+  max_dynamic_tools?: number;
+}
+
+export interface MCPPolicyMutationRequest {
+  action: 'block_server' | 'unblock_server' | 'set_policy';
+  server?: string;
+  policy?: MCPToolPolicy;
+  profile?: string;
+}
+
+export interface MCPPolicyMutationResponse {
+  ok: boolean;
+  mcp_tool_policy: MCPToolPolicy;
+}
+
 export interface SafeProfile {
   name: string;
   api_key_masked: string;
@@ -206,6 +228,7 @@ export interface SafeProfile {
   upstream_anthropic: string;
   upstream_gemini: string;
   upstream_routes?: SafeUpstreamRoute[];
+  mcp_tool_policy?: MCPToolPolicy;
   token_encoding: string;
   validation_mode: ValidationMode | string;
   reader_profile: string;
@@ -253,6 +276,7 @@ export interface ConfigSaveRequest {
   upstream_anthropic?: string;
   upstream_gemini?: string;
   upstream_routes?: UpstreamRouteInput[];
+  mcp_tool_policy?: MCPToolPolicy;
   token_encoding?: string;
   validation_mode?: string;
   reader_profile?: string;
@@ -912,6 +936,7 @@ export interface ProxyLog {
   upstream_status?: number;
   upstream_route?: string;
   upstream_failovers?: number;
+  mcp_filtered_tools?: number;
   upstream_cached_tokens?: number;
   upstream_cache_creation_tokens?: number;
   est_orig_tokens?: number;
@@ -1123,6 +1148,7 @@ export interface AuditHistoryEntry {
   upstream_status?: number;
   upstream_route?: string;
   upstream_failovers?: number;
+  mcp_filtered_tools?: number;
   elapsed_ms?: number;
   cache_hit?: boolean;
   redacted?: boolean;
