@@ -344,4 +344,201 @@ describe('RequestInspectorDrawer H1 Waterfall, Token-Role Delta Bar & Simulator 
     expect(trailMixed).toHaveTextContent('尝试 #6 未通过 → 自动字面量修复 → 尝试 #7 通过');
     expect(trailMixed).not.toHaveTextContent('全部通过');
   });
+
+  it('supports uncontrolled sibling-block switching with disambiguated labels, keyboard cycling, Waterfall/Role-Delta stability, and active-sibling compiler handoff', () => {
+    const onClose = vi.fn();
+    const sharedStages = [
+      {
+        name: 'extract',
+        label: '提取文本块',
+        executed: true,
+        status: 'passed',
+        start_offset_ms: 0,
+        duration_ms: 1,
+      },
+      {
+        name: 'upstream',
+        label: '上游请求完成 (HTTP 200)',
+        executed: true,
+        status: 'passed',
+        start_offset_ms: 10,
+        duration_ms: 90,
+      },
+    ];
+    const sharedReasons = [
+      { role: 'system', strategy: 'llm_compile', reason_code: 'adopted', reason_label: '已采用', orig_tokens: 1000, saved_tokens: 400 },
+      { role: 'tool_result', strategy: 'tool_result_distill', reason_code: 'adopted_local', reason_label: '蒸馏', orig_tokens: 800, saved_tokens: 400 },
+    ];
+    const sibSystem: ProxyLog = {
+      id: 'sib-1',
+      request_id: 'req-w63',
+      timestamp: '2026-12-24 11:00:00',
+      protocol: 'anthropic',
+      dialect: 'babel',
+      role: 'system',
+      decision: 'adopted',
+      ratio: '文本 Token（估算）1000→600 (减少40.0%)',
+      cache_hit: false,
+      redacted: false,
+      elapsed_ms: 100,
+      original: 'SYSTEM_ORIGINAL_PAYLOAD_ALPHA',
+      compiled: 'SYSTEM_COMPILED_ALPHA',
+      stages: sharedStages,
+      block_reasons: sharedReasons,
+    };
+    const sibTool1: ProxyLog = {
+      id: 'sib-2',
+      request_id: 'req-w63',
+      timestamp: '2026-12-24 11:00:00',
+      protocol: 'anthropic',
+      dialect: 'babel',
+      role: 'tool_result',
+      decision: 'local_fast',
+      ratio: '文本 Token（估算）500→250 (减少50.0%)',
+      cache_hit: false,
+      redacted: false,
+      elapsed_ms: 5,
+      original: 'TOOL_RESULT_ONE_ORIGINAL_BETA',
+      compiled: 'TOOL_RESULT_ONE_COMPILED',
+    };
+    const sibTool2: ProxyLog = {
+      id: 'sib-3',
+      request_id: 'req-w63',
+      timestamp: '2026-12-24 11:00:00',
+      protocol: 'anthropic',
+      dialect: 'babel',
+      role: 'tool_result',
+      decision: 'kept_original',
+      ratio: '0.0%',
+      cache_hit: false,
+      redacted: false,
+      elapsed_ms: 2,
+      original: 'TOOL_RESULT_TWO_ORIGINAL_GAMMA',
+      compiled: 'TOOL_RESULT_TWO_ORIGINAL_GAMMA',
+    };
+
+    render(
+      <DraftsProvider>
+        <ToastProvider>
+          <CompilerInputProbe />
+          <RequestInspectorDrawer
+            open
+            loading={false}
+            error={null}
+            record={sibSystem}
+            siblingRecords={[sibSystem, sibTool1, sibTool2]}
+            onClose={onClose}
+          />
+        </ToastProvider>
+      </DraftsProvider>,
+    );
+
+    const switcher = screen.getByTestId('inspector-sibling-switcher');
+    const group = within(switcher).getByRole('group', { name: '切换同请求文本块' });
+    const btns = within(group).getAllByRole('button');
+    expect(btns).toHaveLength(3);
+    expect(btns[0]).toHaveAttribute('aria-pressed', 'true');
+    expect(btns[0]).toHaveTextContent('system');
+    expect(btns[0]).toHaveTextContent('-40.0%');
+    expect(btns[1]).toHaveTextContent('tool_result #1');
+    expect(btns[1]).toHaveTextContent('-50.0%');
+    expect(btns[2]).toHaveTextContent('tool_result #2');
+
+    // Keyboard ArrowRight switches active sibling to tool_result #1
+    btns[0].focus();
+    fireEvent.keyDown(btns[0], { key: 'ArrowRight' });
+    expect(btns[1]).toHaveAttribute('aria-pressed', 'true');
+    expect(document.activeElement).toBe(btns[1]);
+
+    // Waterfall & Token-Role Delta Bar remain rock-solid even though sibTool1 omitted stages/block_reasons
+    expect(screen.getByTestId('inspector-stage-checklist')).toBeInTheDocument();
+    expect(screen.getByTestId('inspector-role-delta-bar')).toBeInTheDocument();
+
+    // Compiler handoff forwards the ACTIVE sibling's original text!
+    fireEvent.click(screen.getByRole('button', { name: '在编译台模拟策略' }));
+    expect(screen.getByTestId('compiler-draft-input')).toHaveTextContent('TOOL_RESULT_ONE_ORIGINAL_BETA');
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders diff-only skeleton during controlled siblingLoading while preserving Hero, Waterfall, Role Delta, and Switcher', () => {
+    const onSelectSibling = vi.fn();
+    const onRetrySibling = vi.fn();
+    const sib1: ProxyLog = {
+      id: 'ctrl-1',
+      request_id: 'req-ctrl',
+      timestamp: '2026-12-24 11:05:00',
+      protocol: 'openai',
+      dialect: 'babel',
+      role: 'system',
+      decision: 'adopted',
+      ratio: '-30.0%',
+      cache_hit: false,
+      redacted: false,
+      elapsed_ms: 80,
+      original: 'Orig 1',
+      compiled: 'Comp 1',
+      stages: [{ name: 'upstream', label: '上游请求', executed: true, status: 'passed', duration_ms: 80 }],
+      block_reasons: [{ role: 'system', strategy: 'llm', reason_code: 'adopted', reason_label: '已采用', orig_tokens: 1000, saved_tokens: 300 }],
+    };
+    const sib2: ProxyLog = {
+      ...sib1,
+      id: 'ctrl-2',
+      role: 'user',
+      original: '',
+      compiled: '',
+      text_omitted: true,
+    };
+
+    const { rerender } = render(
+      <ToastProvider>
+        <RequestInspectorDrawer
+          open
+          loading={false}
+          error={null}
+          record={sib2}
+          siblingRecords={[sib1, sib2]}
+          activeSiblingId="ctrl-2"
+          siblingLoading
+          onSelectSibling={onSelectSibling}
+          onRetrySibling={onRetrySibling}
+          onClose={vi.fn()}
+        />
+      </ToastProvider>,
+    );
+
+    // Hero, Waterfall, Role Delta, and Switcher stay visible; only diff body shows skeleton
+    expect(screen.getByTestId('inspector-live-hero')).toBeInTheDocument();
+    expect(screen.getByTestId('inspector-stage-checklist')).toBeInTheDocument();
+    expect(screen.getByTestId('inspector-role-delta-bar')).toBeInTheDocument();
+    expect(screen.getByTestId('inspector-sibling-switcher')).toBeInTheDocument();
+    expect(screen.getByTestId('inspector-sibling-loading')).toBeInTheDocument();
+
+    // Clicking first sibling triggers controlled callback
+    const btn1 = screen.getByRole('button', { name: /system/ });
+    fireEvent.click(btn1);
+    expect(onSelectSibling).toHaveBeenCalledWith(sib1);
+
+    // Sibling error shows inline retry button inside #panel-diff
+    rerender(
+      <ToastProvider>
+        <RequestInspectorDrawer
+          open
+          loading={false}
+          error={null}
+          record={sib2}
+          siblingRecords={[sib1, sib2]}
+          activeSiblingId="ctrl-2"
+          siblingLoading={false}
+          siblingError="加载块正文失败"
+          onSelectSibling={onSelectSibling}
+          onRetrySibling={onRetrySibling}
+          onClose={vi.fn()}
+        />
+      </ToastProvider>,
+    );
+    const errBox = screen.getByTestId('inspector-sibling-error');
+    expect(errBox).toHaveTextContent('加载块正文失败');
+    fireEvent.click(within(errBox).getByRole('button', { name: '重试' }));
+    expect(onRetrySibling).toHaveBeenCalledTimes(1);
+  });
 });

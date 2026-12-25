@@ -42,6 +42,7 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
     items: [
       { keys: ['↑', '↓'], description: '在实时请求流与历史审计列表中上下移动行焦点' },
       { keys: ['Enter'], description: '打开当前焦点行的请求详情检查器' },
+      { keys: ['←', '→'], description: '在按请求聚合视图中展开或收起同请求文本块' },
     ],
   },
   {

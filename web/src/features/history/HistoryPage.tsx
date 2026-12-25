@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { type KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Download,
@@ -23,9 +24,16 @@ import StatusTag from '../../components/ui/StatusTag';
 import { useToast } from '../../components/ui/ToastProvider';
 import { useRuntime } from '../../runtime/RuntimeContext';
 import { useServerQuery } from '../../runtime/useServerQuery';
-import RequestInspectorDrawer from '../../shared/components/RequestInspectorDrawer';
+import RequestInspectorDrawer, { type InspectorRecord } from '../../shared/components/RequestInspectorDrawer';
 import { decisionMeta, explainReason } from '../../shared/formatting/reasons';
+import { formatStrategyLabel } from '../../shared/formatting/strategies';
 import { formatExactTokens } from '../../shared/formatting/tokens';
+import {
+  extractCompactBlockDelta,
+  groupRecordsByRequest,
+  type GroupedRequest,
+  type RequestViewMode,
+} from '../../shared/grouping/requestGroups';
 import type { ViewProps } from '../proxy/ProxyPage';
 
 function formatCompactHistoryTimestamp(raw?: string): string {
@@ -85,11 +93,34 @@ function peekHistoryDrilldownFilter(): HistoryDrilldownContext | null {
   }
 }
 
+type HistoryVisibleRow =
+  | {
+      kind: 'single';
+      rowKey: string;
+      entry: AuditHistoryEntry;
+    }
+  | {
+      kind: 'group';
+      rowKey: string;
+      group: GroupedRequest<AuditHistoryEntry>;
+      isExpanded: boolean;
+    }
+  | {
+      kind: 'child';
+      rowKey: string;
+      parentRowKey: string;
+      group: GroupedRequest<AuditHistoryEntry>;
+      entry: AuditHistoryEntry;
+      blockLabel: string;
+    };
+
 export default function HistoryPage({ authRevision }: ViewProps) {
   const { pushToast } = useToast();
   const { isOffline } = useRuntime();
 
   const [initialDrilldown] = useState<HistoryDrilldownContext | null>(() => peekHistoryDrilldownFilter());
+  const [viewMode, setViewMode] = useState<RequestViewMode>('grouped');
+  const [expandedGroupKeys, setExpandedGroupKeys] = useState<Set<string>>(() => new Set());
   const [source, setSource] = useState('all');
   const [decision, setDecision] = useState('all');
   const [protocol, setProtocol] = useState(() => initialDrilldown?.protocol || 'all');
@@ -104,7 +135,10 @@ export default function HistoryPage({ authRevision }: ViewProps) {
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [activeEntry, setActiveEntry] = useState<AuditHistoryEntry | null>(null);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [activeSiblings, setActiveSiblings] = useState<AuditHistoryEntry[]>([]);
+  const [siblingLoading, setSiblingLoading] = useState(false);
+  const [siblingError, setSiblingError] = useState<string | null>(null);
+  const [selectedRowKey, setSelectedRowKey] = useState<string | null>(null);
 
   const [exportFormat, setExportFormat] = useState<'json' | 'csv' | null>(null);
   const [exportProgress, setExportProgress] = useState<number>(0);
@@ -114,6 +148,7 @@ export default function HistoryPage({ authRevision }: ViewProps) {
 
   const detailAbortRef = useRef<AbortController | null>(null);
   const exportAbortRef = useRef<AbortController | null>(null);
+  const drawerDetailCacheRef = useRef<Map<string, AuditHistoryEntry>>(new Map());
   const rowRefs = useRef<Array<HTMLTableRowElement | null>>([]);
 
   // P2-01: Send independent `protocol` param to server before pagination
@@ -157,48 +192,171 @@ export default function HistoryPage({ authRevision }: ViewProps) {
     setDrilldownContext(null);
   };
 
-  const entries = Array.isArray(historyQuery.data?.entries) ? historyQuery.data.entries : [];
+  const entries = useMemo(
+    () => (Array.isArray(historyQuery.data?.entries) ? historyQuery.data.entries : []),
+    [historyQuery.data?.entries],
+  );
   const pagination = historyQuery.data?.pagination ?? null;
   const summary = historyQuery.data?.summary ?? null;
   const storage = historyQuery.data?.storage ?? null;
 
-  const openDetail = useCallback(async (entry: AuditHistoryEntry) => {
-    setSelectedId(entry.id);
-    setDrawerOpen(true);
-    setDetailError(null);
+  const groupedRequests = useMemo(() => groupRecordsByRequest(entries), [entries]);
 
-    if (!entry.text_omitted && (entry.original || entry.compiled || entry.body_evicted)) {
-      detailAbortRef.current?.abort();
-      detailAbortRef.current = null;
-      setActiveEntry(entry);
-      setDetailLoading(false);
-      return;
+  const toggleGroup = useCallback((groupKey: string) => {
+    setExpandedGroupKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(groupKey)) {
+        next.delete(groupKey);
+      } else {
+        next.add(groupKey);
+      }
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    setExpandedGroupKeys(new Set());
+  }, [decision, page, pageSize, protocol, range, searchQuery, source]);
+
+  const visibleRows = useMemo<HistoryVisibleRow[]>(() => {
+    if (viewMode === 'flat') {
+      return entries.map((entry) => ({
+        kind: 'single',
+        rowKey: entry.id,
+        entry,
+      }));
     }
+    const rows: HistoryVisibleRow[] = [];
+    for (const group of groupedRequests) {
+      if (!group.isGrouped) {
+        const only = group.entries[0];
+        rows.push({
+          kind: 'single',
+          rowKey: only.id,
+          entry: only,
+        });
+        continue;
+      }
+      const isExpanded = expandedGroupKeys.has(group.groupKey);
+      rows.push({
+        kind: 'group',
+        rowKey: group.groupKey,
+        group,
+        isExpanded,
+      });
+      if (isExpanded) {
+        group.entries.forEach((child, cIdx) => {
+          rows.push({
+            kind: 'child',
+            rowKey: `child:${group.groupKey}:${child.id}`,
+            parentRowKey: group.groupKey,
+            group,
+            entry: child,
+            blockLabel: group.blockLabels[cIdx] || child.role || 'block',
+          });
+        });
+      }
+    }
+    return rows;
+  }, [entries, expandedGroupKeys, groupedRequests, viewMode]);
 
-    detailAbortRef.current?.abort();
-    const controller = new AbortController();
-    detailAbortRef.current = controller;
-    setDetailLoading(true);
-    setActiveEntry(entry);
+  useEffect(() => {
+    rowRefs.current.length = visibleRows.length;
+  }, [visibleRows.length]);
 
-    try {
-      const detail = await apiClient.getHistoryDetail(entry.id, controller.signal);
-      if (controller.signal.aborted) return;
-      setActiveEntry(detail.entry);
-    } catch (err) {
-      if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+  const openDetail = useCallback(
+    async (
+      entry: AuditHistoryEntry,
+      siblings?: AuditHistoryEntry[],
+      options?: { isSiblingSwitch?: boolean; rowKey?: string },
+    ) => {
+      const isSiblingSwitch = Boolean(options?.isSiblingSwitch);
+      if (!isSiblingSwitch) {
+        // S7-UI-05: Per-drawer-session cache only — clear when starting a new inspector session
+        drawerDetailCacheRef.current.clear();
+        setSelectedRowKey(options?.rowKey ?? entry.id);
+        setDrawerOpen(true);
+        setDetailError(null);
+        setSiblingLoading(false);
+        setSiblingError(null);
+        setActiveSiblings(siblings && siblings.length > 1 ? siblings : []);
+      } else {
+        setSiblingError(null);
+        const cached = drawerDetailCacheRef.current.get(entry.id);
+        if (cached) {
+          detailAbortRef.current?.abort();
+          detailAbortRef.current = null;
+          setActiveEntry(cached);
+          setActiveSiblings((prev) => prev.map((s) => (s.id === cached.id ? cached : s)));
+          setSiblingLoading(false);
+          return;
+        }
+      }
+
+      if (!entry.text_omitted && (entry.original || entry.compiled || entry.body_evicted)) {
+        detailAbortRef.current?.abort();
+        detailAbortRef.current = null;
+        drawerDetailCacheRef.current.set(entry.id, entry);
+        setActiveEntry(entry);
+        setActiveSiblings((prev) => prev.map((s) => (s.id === entry.id ? entry : s)));
+        if (isSiblingSwitch) {
+          setSiblingLoading(false);
+        } else {
+          setDetailLoading(false);
+        }
         return;
       }
-      setDetailError(err instanceof Error ? err.message : '加载详情失败');
-    } finally {
-      if (detailAbortRef.current === controller) {
-        detailAbortRef.current = null;
-      }
-      if (!controller.signal.aborted) {
+
+      detailAbortRef.current?.abort();
+      const controller = new AbortController();
+      detailAbortRef.current = controller;
+      setActiveEntry(entry);
+      if (isSiblingSwitch) {
         setDetailLoading(false);
+        setSiblingLoading(true);
+      } else {
+        setDetailLoading(true);
+        setSiblingLoading(false);
       }
-    }
-  }, []);
+
+      try {
+        const detail = await apiClient.getHistoryDetail(entry.id, controller.signal);
+        if (controller.signal.aborted) return;
+        drawerDetailCacheRef.current.set(detail.entry.id, detail.entry);
+        setActiveEntry(detail.entry);
+        setActiveSiblings((prev) => prev.map((s) => (s.id === detail.entry.id ? detail.entry : s)));
+      } catch (err) {
+        if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+          return;
+        }
+        const msg = err instanceof Error ? err.message : '加载详情失败';
+        if (isSiblingSwitch) {
+          setSiblingError(msg);
+        } else {
+          setDetailError(msg);
+        }
+      } finally {
+        if (detailAbortRef.current === controller) {
+          detailAbortRef.current = null;
+        }
+        if (!controller.signal.aborted) {
+          if (isSiblingSwitch) {
+            setSiblingLoading(false);
+          } else {
+            setDetailLoading(false);
+          }
+        }
+      }
+    },
+    [],
+  );
+
+  const handleSelectSibling = useCallback(
+    (entry: InspectorRecord) => {
+      void openDetail(entry as AuditHistoryEntry, undefined, { isSiblingSwitch: true });
+    },
+    [openDetail],
+  );
 
   const handleExport = async (format: 'json' | 'csv') => {
     if (exportFormat !== null) return;
@@ -280,10 +438,15 @@ export default function HistoryPage({ authRevision }: ViewProps) {
       const res = await apiClient.clearHistory();
       detailAbortRef.current?.abort();
       detailAbortRef.current = null;
+      drawerDetailCacheRef.current.clear();
       setDetailLoading(false);
+      setSiblingLoading(false);
+      setSiblingError(null);
       setDrawerOpen(false);
       setActiveEntry(null);
-      setSelectedId(null);
+      setActiveSiblings([]);
+      setSelectedRowKey(null);
+      setExpandedGroupKeys(new Set());
       setPage(1);
       await historyQuery.refetch({ silent: false });
       if (res.retry_pending) {
@@ -542,10 +705,14 @@ export default function HistoryPage({ authRevision }: ViewProps) {
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2.5">
-          <div className="flex items-center gap-3 font-mono text-xs text-[var(--text-muted)] tabular-nums">
-            <span>匹配 {filteredTotal.toLocaleString()} 条</span>
+          <div className="flex flex-wrap items-center gap-3 font-mono text-xs text-[var(--text-muted)] tabular-nums">
+            <span>
+              {viewMode === 'grouped' && groupedRequests.length < entries.length
+                ? `本页 ${groupedRequests.length} 次请求（${entries.length} 块）· 匹配 ${filteredTotal.toLocaleString()} 条`
+                : `匹配 ${filteredTotal.toLocaleString()} 条`}
+            </span>
             <span className="hidden text-[var(--text-faint)] sm:inline">
-              ↑/↓ 切换行 · Enter 打开请求检查器 · Esc 关闭
+              ↑/↓ 切换行 · ←/→ 展开块 · Enter 打开请求检查器 · Esc 关闭
             </span>
             {exportFormat !== null && (
               <span className="text-[var(--accent-cyan)]">
@@ -555,6 +722,38 @@ export default function HistoryPage({ authRevision }: ViewProps) {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <div
+              role="group"
+              aria-label="历史记录展示模式"
+              className="inline-flex items-center rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] p-0.5"
+            >
+              <button
+                type="button"
+                aria-pressed={viewMode === 'grouped'}
+                onClick={() => setViewMode('grouped')}
+                className={[
+                  'inline-flex min-h-6 items-center rounded-[3px] px-2 py-0.5 text-xs font-medium transition-colors',
+                  viewMode === 'grouped'
+                    ? 'border border-[var(--border-hairline)] bg-[var(--bg-surface-2)] text-[var(--text-primary)]'
+                    : 'border border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]',
+                ].join(' ')}
+              >
+                按请求聚合
+              </button>
+              <button
+                type="button"
+                aria-pressed={viewMode === 'flat'}
+                onClick={() => setViewMode('flat')}
+                className={[
+                  'inline-flex min-h-6 items-center rounded-[3px] px-2 py-0.5 text-xs font-medium transition-colors',
+                  viewMode === 'flat'
+                    ? 'border border-[var(--border-hairline)] bg-[var(--bg-surface-2)] text-[var(--text-primary)]'
+                    : 'border border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]',
+                ].join(' ')}
+              >
+                按块展开
+              </button>
+            </div>
             <Button
               size="sm"
               variant="secondary"
@@ -635,143 +834,457 @@ export default function HistoryPage({ authRevision }: ViewProps) {
                 </tr>
               </thead>
               <tbody role="rowgroup" className="block divide-y divide-[var(--border-subtle)] lg:table-row-group">
-                {entries.map((entry, idx) => {
-                  const meta = decisionMeta(entry.decision, entry.cache_hit);
-                  const reasonInfo = explainReason({
-                    reason_code: entry.reason_code,
-                    reason_label: entry.reason_label,
-                    reason_detail: entry.reason_detail,
-                    reason: entry.reason,
-                    decision: entry.decision,
-                    cache_hit: entry.cache_hit,
-                  });
-                  const isRejected = entry.decision === 'failed' || entry.decision === 'error';
-                  const isDryRun =
-                    entry.mode === 'dry_run' ||
-                    entry.decision === 'dry_run' ||
-                    entry.decision === 'dry_run_would_adopt' ||
-                    entry.reason_code === 'dry_run';
-                  const displayedSaved =
-                    !isRejected && typeof entry.saved_tokens === 'number' && entry.saved_tokens > 0
-                      ? entry.saved_tokens
-                      : 0;
-                  const isSelected = selectedId === entry.id;
+                {visibleRows.map((row, visIdx) => {
+                  const isSelected = selectedRowKey === row.rowKey;
+
+                  const handleRowKeyDown = (e: KeyboardEvent<HTMLTableRowElement>) => {
+                    if (e.key === 'ArrowDown') {
+                      e.preventDefault();
+                      const nextIdx = Math.min(visibleRows.length - 1, visIdx + 1);
+                      const nextRow = visibleRows[nextIdx];
+                      if (nextRow) {
+                        setSelectedRowKey(nextRow.rowKey);
+                        rowRefs.current[nextIdx]?.focus();
+                      }
+                    } else if (e.key === 'ArrowUp') {
+                      e.preventDefault();
+                      const prevIdx = Math.max(0, visIdx - 1);
+                      const prevRow = visibleRows[prevIdx];
+                      if (prevRow) {
+                        setSelectedRowKey(prevRow.rowKey);
+                        rowRefs.current[prevIdx]?.focus();
+                      }
+                    } else if (e.key === 'ArrowRight' && row.kind === 'group') {
+                      e.preventDefault();
+                      if (!row.isExpanded) {
+                        toggleGroup(row.group.groupKey);
+                      } else {
+                        const firstChild = visibleRows[visIdx + 1];
+                        if (firstChild && firstChild.kind === 'child' && firstChild.parentRowKey === row.rowKey) {
+                          setSelectedRowKey(firstChild.rowKey);
+                          rowRefs.current[visIdx + 1]?.focus();
+                        }
+                      }
+                    } else if (e.key === 'ArrowLeft') {
+                      if (row.kind === 'group' && row.isExpanded) {
+                        e.preventDefault();
+                        toggleGroup(row.group.groupKey);
+                      } else if (row.kind === 'child') {
+                        e.preventDefault();
+                        const parentIdx = visibleRows.findIndex((r) => r.rowKey === row.parentRowKey);
+                        if (parentIdx >= 0) {
+                          setSelectedRowKey(visibleRows[parentIdx].rowKey);
+                          rowRefs.current[parentIdx]?.focus();
+                        }
+                      }
+                    } else if (e.key === 'Enter') {
+                      const target = e.target as HTMLElement | null;
+                      if (target && target.closest('button')) return;
+                      e.preventDefault();
+                      if (row.kind === 'single') {
+                        void openDetail(row.entry, undefined, { rowKey: row.rowKey });
+                      } else if (row.kind === 'group') {
+                        void openDetail(row.group.representative, row.group.entries, { rowKey: row.rowKey });
+                      } else {
+                        void openDetail(row.entry, row.group.entries, { rowKey: row.rowKey });
+                      }
+                    } else if (e.key === 'Escape' && !drawerOpen && !confirmClear) {
+                      setSelectedRowKey(null);
+                    }
+                  };
+
+                  if (row.kind === 'single') {
+                    const entry = row.entry;
+                    const meta = decisionMeta(entry.decision, entry.cache_hit);
+                    const reasonInfo = explainReason({
+                      reason_code: entry.reason_code,
+                      reason_label: entry.reason_label,
+                      reason_detail: entry.reason_detail,
+                      reason: entry.reason,
+                      decision: entry.decision,
+                      cache_hit: entry.cache_hit,
+                    });
+                    const isRejected = entry.decision === 'failed' || entry.decision === 'error';
+                    const isDryRun =
+                      entry.mode === 'dry_run' ||
+                      entry.decision === 'dry_run' ||
+                      entry.decision === 'dry_run_would_adopt' ||
+                      entry.reason_code === 'dry_run';
+                    const displayedSaved =
+                      !isRejected && typeof entry.saved_tokens === 'number' && entry.saved_tokens > 0
+                        ? entry.saved_tokens
+                        : 0;
+
+                    return (
+                      <tr
+                        key={row.rowKey}
+                        role="row"
+                        ref={(el) => {
+                          rowRefs.current[visIdx] = el;
+                        }}
+                        tabIndex={0}
+                        data-selected={isSelected ? 'true' : 'false'}
+                        onClick={(e) => {
+                          const target = e.target as HTMLElement | null;
+                          if (target && target.closest('button, a, input, select, textarea')) return;
+                          void openDetail(entry, undefined, { rowKey: row.rowKey });
+                        }}
+                        onKeyDown={handleRowKeyDown}
+                        className={[
+                          'grid cursor-pointer grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-2 gap-y-1.5 px-3 py-2.5 transition-colors focus:outline-none focus-visible:shadow-[inset_0_0_0_2px_var(--accent-cyan)] lg:table-row lg:px-0 lg:py-0',
+                          isSelected ? 'bg-[var(--accent-tint)]/35' : 'hover:bg-[var(--bg-surface-2)]',
+                        ].join(' ')}
+                      >
+                        <td
+                          role="cell"
+                          className="order-4 block truncate whitespace-nowrap font-mono text-xs text-[var(--text-muted)] tabular-nums lg:order-none lg:table-cell lg:px-4 lg:py-2"
+                          title={entry.created_at || entry.timestamp || undefined}
+                        >
+                          {formatCompactHistoryTimestamp(entry.created_at || entry.timestamp)}
+                        </td>
+                        <td
+                          role="cell"
+                          className="order-1 block min-w-0 truncate whitespace-nowrap font-mono lg:order-none lg:table-cell lg:px-3 lg:py-2"
+                        >
+                          <span className="text-[var(--text-primary)]">{entry.client_name || entry.source}</span>
+                          <span className="mx-1 text-[var(--text-faint)]">/</span>
+                          <span className="text-[var(--text-secondary)]">{entry.protocol || '—'}</span>
+                        </td>
+                        <td
+                          role="cell"
+                          className="order-2 block whitespace-nowrap lg:order-none lg:table-cell lg:px-3 lg:py-2"
+                        >
+                          <div className="flex flex-wrap items-center gap-1.5 lg:flex-nowrap">
+                            <StatusTag tone={meta.tone} label={meta.label} />
+                            {!reasonInfo.adopted &&
+                              reasonInfo.shortLabel !== meta.label &&
+                              (reasonInfo.tone !== 'neutral' ? (
+                                <span className="hidden sm:inline-flex">
+                                  <StatusTag tone={reasonInfo.tone} label={reasonInfo.shortLabel} title={reasonInfo.detail} />
+                                </span>
+                              ) : (
+                                <span className="hidden max-w-[180px] truncate text-xs text-[var(--text-muted)] sm:inline">
+                                  {reasonInfo.shortLabel}
+                                </span>
+                              ))}
+                            {entry.upstream_status && entry.upstream_status >= 400 && (
+                              <span className="font-mono text-xs text-[var(--status-error)]">
+                                HTTP {entry.upstream_status}
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td
+                          role="cell"
+                          className="order-3 block justify-self-end whitespace-nowrap text-right font-mono tabular-nums lg:order-none lg:table-cell lg:px-3 lg:py-2"
+                          title={isRejected ? '校验未通过（未采纳候选）' : entry.ratio || undefined}
+                        >
+                          <span
+                            className={
+                              displayedSaved > 0
+                                ? isDryRun
+                                  ? 'text-[var(--status-warn)]'
+                                  : 'text-[var(--status-ok)]'
+                                : 'text-[var(--text-muted)]'
+                            }
+                          >
+                            {displayedSaved > 0 ? `-${displayedSaved}` : '0'}
+                          </span>
+                          {!isRejected && entry.ratio && (
+                            <span className="ml-1.5 hidden text-[var(--text-muted)] xl:inline">{entry.ratio}</span>
+                          )}
+                        </td>
+                        <td
+                          role="cell"
+                          className="order-5 block whitespace-nowrap text-right font-mono text-[var(--text-muted)] tabular-nums lg:order-none lg:table-cell lg:px-3 lg:py-2"
+                        >
+                          {formatHistoryElapsed(entry)}
+                        </td>
+                        <td
+                          role="cell"
+                          className="order-6 block justify-self-end whitespace-nowrap text-right lg:order-none lg:table-cell lg:px-4 lg:py-2"
+                        >
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void openDetail(entry, undefined, { rowKey: row.rowKey });
+                            }}
+                            aria-label={`查看 ${entry.id} 对比详情`}
+                          >
+                            <Eye className="h-3 w-3" aria-hidden="true" />
+                            <span>查看对比</span>
+                          </Button>
+                        </td>
+                      </tr>
+                    );
+                  }
+
+                  if (row.kind === 'group') {
+                    const { group, isExpanded } = row;
+                    const { summary: grpSummary, representative, newestEntry } = group;
+                    const meta = decisionMeta(grpSummary.decision, grpSummary.cacheHit);
+                    const reasonInfo = explainReason({
+                      reason_code: grpSummary.reasonEntry.reason_code,
+                      reason_label: grpSummary.reasonEntry.reason_label,
+                      reason_detail: grpSummary.reasonEntry.reason_detail,
+                      reason: grpSummary.reasonEntry.reason,
+                      decision: grpSummary.decision,
+                      cache_hit: grpSummary.cacheHit,
+                    });
+                    const displayedSaved =
+                      !grpSummary.isRejected && grpSummary.savedTokens > 0 ? grpSummary.savedTokens : 0;
+                    const blockCountTitle =
+                      grpSummary.totalBlockReasonsCount > group.entries.length
+                        ? `本页可见 ${group.entries.length} 块（整次请求共 ${grpSummary.totalBlockReasonsCount} 块，部分块可能位于相邻分页或被筛选隐藏）`
+                        : `同一次请求包含 ${group.entries.length} 个文本块`;
+
+                    return (
+                      <tr
+                        key={row.rowKey}
+                        role="row"
+                        data-testid="history-request-group"
+                        data-request-id={group.requestId || undefined}
+                        ref={(el) => {
+                          rowRefs.current[visIdx] = el;
+                        }}
+                        tabIndex={0}
+                        data-selected={isSelected ? 'true' : 'false'}
+                        onClick={(e) => {
+                          const target = e.target as HTMLElement | null;
+                          if (target && target.closest('button, a, input, select, textarea')) return;
+                          void openDetail(representative, group.entries, { rowKey: row.rowKey });
+                        }}
+                        onKeyDown={handleRowKeyDown}
+                        className={[
+                          'grid cursor-pointer grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-2 gap-y-1.5 px-3 py-2.5 transition-colors focus:outline-none focus-visible:shadow-[inset_0_0_0_2px_var(--accent-cyan)] lg:table-row lg:px-0 lg:py-0',
+                          isSelected ? 'bg-[var(--accent-tint)]/35' : 'hover:bg-[var(--bg-surface-2)]',
+                        ].join(' ')}
+                      >
+                        <td
+                          role="cell"
+                          className="order-4 block truncate whitespace-nowrap font-mono text-xs text-[var(--text-muted)] tabular-nums lg:order-none lg:table-cell lg:px-4 lg:py-2"
+                          title={newestEntry.created_at || newestEntry.timestamp || undefined}
+                        >
+                          <span className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              aria-expanded={isExpanded}
+                              aria-label={
+                                isExpanded
+                                  ? `收起请求 ${group.requestId || representative.id} 的 ${group.entries.length} 个文本块`
+                                  : `展开请求 ${group.requestId || representative.id} 的 ${group.entries.length} 个文本块`
+                              }
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleGroup(group.groupKey);
+                              }}
+                              className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                            >
+                              {isExpanded ? (
+                                <ChevronDown className="h-3 w-3" aria-hidden="true" />
+                              ) : (
+                                <ChevronRight className="h-3 w-3" aria-hidden="true" />
+                              )}
+                            </button>
+                            <span>{formatCompactHistoryTimestamp(newestEntry.created_at || newestEntry.timestamp)}</span>
+                            <span
+                              title={blockCountTitle}
+                              className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface-2)] px-1.5 py-0.5 text-xs text-[var(--text-secondary)]"
+                            >
+                              {group.entries.length} 块
+                            </span>
+                          </span>
+                        </td>
+                        <td
+                          role="cell"
+                          className="order-1 block min-w-0 truncate whitespace-nowrap font-mono lg:order-none lg:table-cell lg:px-3 lg:py-2"
+                        >
+                          <span className="text-[var(--text-primary)]">
+                            {representative.client_name || representative.source}
+                          </span>
+                          <span className="mx-1 text-[var(--text-faint)]">/</span>
+                          <span className="text-[var(--text-secondary)]">{representative.protocol || '—'}</span>
+                          {grpSummary.rolesLabel && (
+                            <span
+                              title={grpSummary.rolesFullTitle}
+                              className="ml-2 hidden text-[var(--text-faint)] xl:inline"
+                            >
+                              {grpSummary.rolesLabel}
+                            </span>
+                          )}
+                        </td>
+                        <td
+                          role="cell"
+                          className="order-2 block whitespace-nowrap lg:order-none lg:table-cell lg:px-3 lg:py-2"
+                        >
+                          <div className="flex flex-wrap items-center gap-1.5 lg:flex-nowrap">
+                            <StatusTag tone={meta.tone} label={meta.label} />
+                            {!reasonInfo.adopted &&
+                              reasonInfo.shortLabel !== meta.label &&
+                              (reasonInfo.tone !== 'neutral' ? (
+                                <span className="hidden sm:inline-flex">
+                                  <StatusTag tone={reasonInfo.tone} label={reasonInfo.shortLabel} title={reasonInfo.detail} />
+                                </span>
+                              ) : (
+                                <span className="hidden max-w-[180px] truncate text-xs text-[var(--text-muted)] sm:inline">
+                                  {reasonInfo.shortLabel}
+                                </span>
+                              ))}
+                            {grpSummary.upstreamStatus && grpSummary.upstreamStatus >= 400 && (
+                              <span className="font-mono text-xs text-[var(--status-error)]">
+                                HTTP {grpSummary.upstreamStatus}
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td
+                          role="cell"
+                          className="order-3 block justify-self-end whitespace-nowrap text-right font-mono tabular-nums lg:order-none lg:table-cell lg:px-3 lg:py-2"
+                          title={
+                            grpSummary.isRejected
+                              ? '校验未通过（未采纳候选）'
+                              : grpSummary.tokenSummaryText || undefined
+                          }
+                        >
+                          <span
+                            className={
+                              displayedSaved > 0
+                                ? grpSummary.isDryRun
+                                  ? 'text-[var(--status-warn)]'
+                                  : 'text-[var(--status-ok)]'
+                                : 'text-[var(--text-muted)]'
+                            }
+                          >
+                            {displayedSaved > 0 ? `-${displayedSaved}` : '0'}
+                          </span>
+                          {!grpSummary.isRejected && grpSummary.savedPctLabel && (
+                            <span className="ml-1.5 hidden text-[var(--text-muted)] xl:inline">
+                              {grpSummary.savedPctLabel}
+                            </span>
+                          )}
+                        </td>
+                        <td
+                          role="cell"
+                          className="order-5 block whitespace-nowrap text-right font-mono text-[var(--text-muted)] tabular-nums lg:order-none lg:table-cell lg:px-3 lg:py-2"
+                        >
+                          {formatHistoryElapsed({ ...representative, elapsed_ms: grpSummary.elapsedMs })}
+                        </td>
+                        <td
+                          role="cell"
+                          className="order-6 block justify-self-end whitespace-nowrap text-right lg:order-none lg:table-cell lg:px-4 lg:py-2"
+                        >
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void openDetail(representative, group.entries, { rowKey: row.rowKey });
+                            }}
+                            aria-label={`查看 ${representative.id} 对比详情`}
+                          >
+                            <Eye className="h-3 w-3" aria-hidden="true" />
+                            <span>查看对比</span>
+                          </Button>
+                        </td>
+                      </tr>
+                    );
+                  }
+
+                  // Expanded flat child <tr> sub-row (ZERO nested tables/cards!)
+                  const child = row.entry;
+                  const childMeta = decisionMeta(child.decision, child.cache_hit);
+                  const childDelta = extractCompactBlockDelta(child);
+                  const childSaved = !childDelta.isRejected && childDelta.savedTokens > 0 ? childDelta.savedTokens : 0;
+
                   return (
                     <tr
-                      key={entry.id}
+                      key={row.rowKey}
                       role="row"
+                      data-group-child={row.group.groupKey}
                       ref={(el) => {
-                        rowRefs.current[idx] = el;
+                        rowRefs.current[visIdx] = el;
                       }}
                       tabIndex={0}
                       data-selected={isSelected ? 'true' : 'false'}
                       onClick={(e) => {
                         const target = e.target as HTMLElement | null;
                         if (target && target.closest('button, a, input, select, textarea')) return;
-                        void openDetail(entry);
+                        void openDetail(child, row.group.entries, { rowKey: row.rowKey });
                       }}
-                      onKeyDown={(e) => {
-                        if (e.key === 'ArrowDown') {
-                          e.preventDefault();
-                          const nextIdx = Math.min(entries.length - 1, idx + 1);
-                          setSelectedId(entries[nextIdx].id);
-                          rowRefs.current[nextIdx]?.focus();
-                        } else if (e.key === 'ArrowUp') {
-                          e.preventDefault();
-                          const prevIdx = Math.max(0, idx - 1);
-                          setSelectedId(entries[prevIdx].id);
-                          rowRefs.current[prevIdx]?.focus();
-                        } else if (e.key === 'Enter') {
-                          const target = e.target as HTMLElement | null;
-                          if (target && target.closest('button')) return;
-                          e.preventDefault();
-                          void openDetail(entry);
-                        } else if (e.key === 'Escape' && !drawerOpen && !confirmClear) {
-                          setSelectedId(null);
-                        }
-                      }}
+                      onKeyDown={handleRowKeyDown}
                       className={[
-                        'grid cursor-pointer grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-2 gap-y-1.5 px-3 py-2.5 transition-colors focus:outline-none focus-visible:shadow-[inset_0_0_0_2px_var(--accent-cyan)] lg:table-row lg:px-0 lg:py-0',
+                        'grid cursor-pointer grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-2 gap-y-1.5 border-l-2 border-l-[var(--accent-primary)]/45 bg-[var(--bg-inset)]/55 px-3 py-2 transition-colors focus:outline-none focus-visible:shadow-[inset_0_0_0_2px_var(--accent-cyan)] lg:table-row lg:px-0 lg:py-0',
                         isSelected ? 'bg-[var(--accent-tint)]/35' : 'hover:bg-[var(--bg-surface-2)]',
                       ].join(' ')}
                     >
                       <td
                         role="cell"
-                        className="order-4 block truncate whitespace-nowrap font-mono text-xs text-[var(--text-muted)] tabular-nums lg:order-none lg:table-cell lg:px-4 lg:py-2"
-                        title={entry.created_at || entry.timestamp || undefined}
+                        className="order-4 block truncate whitespace-nowrap font-mono text-xs text-[var(--text-faint)] tabular-nums lg:order-none lg:table-cell lg:py-1.5 lg:pl-9 lg:pr-4"
+                        title={child.created_at || child.timestamp || undefined}
                       >
-                        {formatCompactHistoryTimestamp(entry.created_at || entry.timestamp)}
+                        └ {formatCompactHistoryTimestamp(child.created_at || child.timestamp)}
                       </td>
                       <td
                         role="cell"
-                        className="order-1 block min-w-0 truncate whitespace-nowrap font-mono lg:order-none lg:table-cell lg:px-3 lg:py-2"
+                        className="order-1 block min-w-0 truncate whitespace-nowrap font-mono lg:order-none lg:table-cell lg:px-3 lg:py-1.5"
                       >
-                        <span className="text-[var(--text-primary)]">{entry.client_name || entry.source}</span>
-                        <span className="mx-1 text-[var(--text-faint)]">/</span>
-                        <span className="text-[var(--text-secondary)]">{entry.protocol || '—'}</span>
+                        <span className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[var(--text-primary)]">
+                          {row.blockLabel}
+                        </span>
+                        {child.strategy && (
+                          <span className="ml-2 hidden text-[var(--text-muted)] xl:inline">
+                            {formatStrategyLabel(child.strategy)}
+                          </span>
+                        )}
                       </td>
                       <td
                         role="cell"
-                        className="order-2 block whitespace-nowrap lg:order-none lg:table-cell lg:px-3 lg:py-2"
+                        className="order-2 block whitespace-nowrap lg:order-none lg:table-cell lg:px-3 lg:py-1.5"
                       >
-                        <div className="flex flex-wrap items-center gap-1.5 lg:flex-nowrap">
-                          <StatusTag tone={meta.tone} label={meta.label} />
-                          {!reasonInfo.adopted &&
-                            reasonInfo.shortLabel !== meta.label &&
-                            (reasonInfo.tone !== 'neutral' ? (
-                              <span className="hidden sm:inline-flex">
-                                <StatusTag tone={reasonInfo.tone} label={reasonInfo.shortLabel} title={reasonInfo.detail} />
-                              </span>
-                            ) : (
-                              <span className="hidden max-w-[180px] truncate text-xs text-[var(--text-muted)] sm:inline">
-                                {reasonInfo.shortLabel}
-                              </span>
-                            ))}
-                          {entry.upstream_status && entry.upstream_status >= 400 && (
-                            <span className="font-mono text-xs text-[var(--status-error)]">
-                              HTTP {entry.upstream_status}
-                            </span>
-                          )}
-                        </div>
+                        <StatusTag tone={childMeta.tone} label={childMeta.label} />
                       </td>
                       <td
                         role="cell"
-                        className="order-3 block justify-self-end whitespace-nowrap text-right font-mono tabular-nums lg:order-none lg:table-cell lg:px-3 lg:py-2"
-                        title={isRejected ? '校验未通过（未采纳候选）' : entry.ratio || undefined}
+                        className="order-3 block justify-self-end whitespace-nowrap text-right font-mono tabular-nums lg:order-none lg:table-cell lg:px-3 lg:py-1.5"
+                        title={childDelta.isRejected ? '校验未通过（未采纳候选）' : childDelta.tokenPair || child.ratio || undefined}
                       >
                         <span
                           className={
-                            displayedSaved > 0
-                              ? isDryRun
+                            childSaved > 0 || childDelta.pctLabel
+                              ? childDelta.isDryRun
                                 ? 'text-[var(--status-warn)]'
                                 : 'text-[var(--status-ok)]'
                               : 'text-[var(--text-muted)]'
                           }
                         >
-                          {displayedSaved > 0 ? `-${displayedSaved}` : '0'}
+                          {childSaved > 0 ? `-${childSaved}` : childDelta.pctLabel ? childDelta.pctLabel : '0'}
                         </span>
-                        {!isRejected && entry.ratio && (
-                          <span className="ml-1.5 hidden text-[var(--text-muted)] xl:inline">{entry.ratio}</span>
+                        {childSaved > 0 && childDelta.pctLabel && (
+                          <span className="ml-1.5 hidden text-[var(--text-muted)] xl:inline">
+                            {childDelta.pctLabel}
+                          </span>
                         )}
                       </td>
                       <td
                         role="cell"
-                        className="order-5 block whitespace-nowrap text-right font-mono text-[var(--text-muted)] tabular-nums lg:order-none lg:table-cell lg:px-3 lg:py-2"
+                        className="order-5 block whitespace-nowrap text-right font-mono text-[var(--text-muted)] tabular-nums lg:order-none lg:table-cell lg:px-3 lg:py-1.5"
                       >
-                        {formatHistoryElapsed(entry)}
+                        {formatHistoryElapsed(child)}
                       </td>
                       <td
                         role="cell"
-                        className="order-6 block justify-self-end whitespace-nowrap text-right lg:order-none lg:table-cell lg:px-4 lg:py-2"
+                        className="order-6 block justify-self-end whitespace-nowrap text-right lg:order-none lg:table-cell lg:px-4 lg:py-1.5"
                       >
                         <Button
                           size="sm"
                           variant="ghost"
                           onClick={(e) => {
                             e.stopPropagation();
-                            void openDetail(entry);
+                            void openDetail(child, row.group.entries, { rowKey: row.rowKey });
                           }}
-                          aria-label={`查看 ${entry.id} 对比详情`}
+                          aria-label={`查看 ${child.id} 对比详情`}
                         >
                           <Eye className="h-3 w-3" aria-hidden="true" />
                           <span>查看对比</span>
@@ -819,17 +1332,33 @@ export default function HistoryPage({ authRevision }: ViewProps) {
         loading={detailLoading}
         error={detailError}
         record={activeEntry}
+        siblingRecords={activeSiblings.length > 1 ? activeSiblings : undefined}
+        activeSiblingId={activeEntry?.id}
+        siblingLoading={siblingLoading}
+        siblingError={siblingError}
+        onSelectSibling={handleSelectSibling}
+        onRetrySibling={() => {
+          if (activeEntry) void openDetail(activeEntry, undefined, { isSiblingSwitch: true });
+        }}
         title="审计记录详情"
         ariaLabel="历史审计详情"
         onClose={() => {
           detailAbortRef.current?.abort();
           detailAbortRef.current = null;
+          drawerDetailCacheRef.current.clear();
           setDetailLoading(false);
+          setSiblingLoading(false);
+          setSiblingError(null);
           setDrawerOpen(false);
         }}
         onRetry={() => {
-          const found = entries.find((e) => e.id === selectedId);
-          if (found) void openDetail(found);
+          if (activeEntry) {
+            void openDetail(
+              activeEntry,
+              activeSiblings.length > 1 ? activeSiblings : undefined,
+              { rowKey: selectedRowKey ?? activeEntry.id },
+            );
+          }
         }}
       />
 

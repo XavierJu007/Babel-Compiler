@@ -42,6 +42,15 @@ import {
   formatPrecisionLabel,
   formatSignedUsd,
 } from '../formatting/tokens';
+import {
+  extractCompactBlockDelta,
+  formatSiblingBlockLabels,
+  isDryRunRecord,
+  isRejectedRecord,
+  normalizeRoleBucket,
+  ROLE_BUCKET_ORDER,
+  type RoleBucketKey,
+} from '../grouping/requestGroups';
 
 export type InspectorRecord = (ProxyLog | AuditHistoryEntry) & {
   source?: string;
@@ -56,6 +65,12 @@ export interface RequestInspectorDrawerProps {
   loading: boolean;
   error: string | null;
   record: InspectorRecord | null;
+  siblingRecords?: InspectorRecord[];
+  activeSiblingId?: string;
+  siblingLoading?: boolean;
+  siblingError?: string | null;
+  onSelectSibling?: (entry: InspectorRecord) => void;
+  onRetrySibling?: () => void;
   title?: string;
   ariaLabel?: string;
   onClose: () => void;
@@ -70,19 +85,16 @@ const INSPECTOR_TABS: TabItem<InspectorTabId>[] = [
   { id: 'metering', label: '计量详情' },
 ];
 
-function isDryRunRecord(record: InspectorRecord): boolean {
-  return (
-    record.mode === 'dry_run' ||
-    record.decision === 'dry_run' ||
-    record.decision === 'dry_run_would_adopt' ||
-    record.reason_code === 'dry_run'
-  );
-}
-
-function isRejectedRecord(record: InspectorRecord): boolean {
-  const decision = String(record.decision || '').trim().toLowerCase();
-  return decision === 'failed' || decision === 'error';
-}
+const SIBLING_TONE_DOT_CLASSES: Record<StatusTone, string> = {
+  ok: 'bg-[var(--status-ok)]',
+  local: 'bg-[var(--status-local)]',
+  cache: 'bg-[var(--status-cache)]',
+  warn: 'bg-[var(--status-warn)]',
+  degraded: 'bg-[var(--status-degraded)]',
+  error: 'bg-[var(--status-error)]',
+  info: 'bg-[var(--status-info)]',
+  neutral: 'bg-[var(--text-muted)]',
+};
 
 interface StageVisualMeta {
   normalizedStatus: string;
@@ -397,8 +409,6 @@ function buildWaterfallRows(
   return { rows, totalMs };
 }
 
-type RoleBucketKey = 'system' | 'tools' | 'tool_result' | 'history' | 'user' | 'other';
-
 interface RoleTokenDeltaItem {
   key: RoleBucketKey;
   label: string;
@@ -409,8 +419,6 @@ interface RoleTokenDeltaItem {
   savedPct: number;
 }
 
-const ROLE_BUCKET_ORDER: RoleBucketKey[] = ['system', 'tools', 'tool_result', 'history', 'user', 'other'];
-
 const ROLE_BUCKET_META: Record<RoleBucketKey, { label: string; color: string }> = {
   system: { label: 'system', color: 'var(--accent-primary)' },
   tools: { label: 'tools', color: 'var(--status-cache)' },
@@ -419,27 +427,6 @@ const ROLE_BUCKET_META: Record<RoleBucketKey, { label: string; color: string }> 
   user: { label: 'user', color: 'var(--status-ok)' },
   other: { label: 'other', color: 'var(--text-muted)' },
 };
-
-function normalizeRoleBucket(rawRole?: string): RoleBucketKey {
-  const r = String(rawRole || '').trim().toLowerCase();
-  if (!r) return 'other';
-  if (r === 'system' || r === 'developer' || r === 'instructions' || r.startsWith('system')) return 'system';
-  if (
-    r === 'tools' ||
-    r.startsWith('tool:') ||
-    r.startsWith('tools') ||
-    r.includes('tool_schema') ||
-    r.includes('tool_def')
-  ) {
-    return 'tools';
-  }
-  if (r === 'tool_result' || r === 'tool_results' || r === 'tool' || r.includes('tool_result')) {
-    return 'tool_result';
-  }
-  if (r === 'history' || r === 'assistant' || r.includes('history')) return 'history';
-  if (r === 'user' || r.startsWith('user')) return 'user';
-  return 'other';
-}
 
 function aggregateRoleTokenDeltas(blockReasons?: BlockReason[]): {
   items: RoleTokenDeltaItem[];
@@ -564,19 +551,23 @@ function deriveStages(record: InspectorRecord): StageTiming[] {
   return stages;
 }
 
-function deriveMetering(record: InspectorRecord): RequestMetering {
-  const rejected = isRejectedRecord(record);
-  if (record.metering) {
-    if (!rejected) return record.metering;
-    const orig = Number(record.metering.original_tokens ?? record.original_tokens ?? record.est_orig_tokens ?? 0);
+function deriveMetering(
+  record: InspectorRecord,
+  options?: { meteringOverride?: RequestMetering; rejectedOverride?: boolean },
+): RequestMetering {
+  const rejected = options?.rejectedOverride ?? isRejectedRecord(record);
+  const resolvedMetering = options?.meteringOverride ?? record.metering;
+  if (resolvedMetering) {
+    if (!rejected) return resolvedMetering;
+    const orig = Number(resolvedMetering.original_tokens ?? record.original_tokens ?? record.est_orig_tokens ?? 0);
     const candidate =
-      typeof record.metering.candidate_tokens === 'number' && record.metering.candidate_tokens > 0
-        ? record.metering.candidate_tokens
+      typeof resolvedMetering.candidate_tokens === 'number' && resolvedMetering.candidate_tokens > 0
+        ? resolvedMetering.candidate_tokens
         : typeof record.compiled_tokens === 'number' && record.compiled_tokens > 0
           ? record.compiled_tokens
-          : record.metering.sent_tokens;
+          : resolvedMetering.sent_tokens;
     return {
-      ...record.metering,
+      ...resolvedMetering,
       sent_tokens: orig,
       saved_tokens: 0,
       candidate_tokens: candidate,
@@ -694,6 +685,12 @@ export default function RequestInspectorDrawer({
   loading,
   error,
   record,
+  siblingRecords,
+  activeSiblingId,
+  siblingLoading = false,
+  siblingError = null,
+  onSelectSibling,
+  onRetrySibling,
   title = '请求详情',
   ariaLabel = '请求详情检查器',
   onClose,
@@ -703,19 +700,64 @@ export default function RequestInspectorDrawer({
   const drafts = useOptionalDrafts();
   const [activeTab, setActiveTab] = useState<InspectorTabId>('diff');
   const [copied, setCopied] = useState(false);
+  const [localSiblingId, setLocalSiblingId] = useState<string | null>(null);
   const drawerRef = useRef<HTMLElement>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const siblingBtnRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   useDialogA11y({ open, containerRef: drawerRef, onClose });
 
+  const siblings = useMemo(() => {
+    if (!Array.isArray(siblingRecords) || siblingRecords.length <= 1) return [];
+    return siblingRecords.map((sib) => (record && sib.id === record.id ? record : sib));
+  }, [record, siblingRecords]);
+
+  const siblingLabels = useMemo(() => formatSiblingBlockLabels(siblings), [siblings]);
+
+  useEffect(() => {
+    siblingBtnRefs.current.length = siblings.length;
+  }, [siblings.length]);
+
+  useEffect(() => {
+    setLocalSiblingId(activeSiblingId ?? record?.id ?? null);
+  }, [activeSiblingId, open, record?.id]);
+
+  const resolvedActiveSiblingId = onSelectSibling
+    ? (activeSiblingId ?? record?.id ?? null)
+    : (localSiblingId ?? activeSiblingId ?? record?.id ?? null);
+
+  const effectiveRecord = useMemo(() => {
+    if (siblings.length > 1 && resolvedActiveSiblingId) {
+      const matched = siblings.find((sib) => sib.id === resolvedActiveSiblingId);
+      if (matched) {
+        return record && record.id === matched.id ? record : matched;
+      }
+    }
+    return record;
+  }, [record, resolvedActiveSiblingId, siblings]);
+
+  const requestScopeKey = useMemo(() => {
+    if (siblings.length > 1) {
+      return (
+        effectiveRecord?.request_id?.trim() ||
+        record?.request_id?.trim() ||
+        siblings.map((s) => s.id).join(',')
+      );
+    }
+    return record?.id || '';
+  }, [effectiveRecord?.request_id, record?.id, record?.request_id, siblings]);
+
+  useEffect(() => {
+    setActiveTab('diff');
+  }, [open, requestScopeKey]);
+
   useEffect(() => {
     setCopied(false);
-    setActiveTab('diff');
     if (copyTimerRef.current !== null) {
       window.clearTimeout(copyTimerRef.current);
       copyTimerRef.current = null;
     }
-  }, [record?.id, open]);
+  }, [effectiveRecord?.id, open]);
 
   useEffect(() => {
     return () => {
@@ -725,39 +767,104 @@ export default function RequestInspectorDrawer({
     };
   }, []);
 
+  const requestStages = useMemo(() => {
+    if (effectiveRecord && Array.isArray(effectiveRecord.stages) && effectiveRecord.stages.length > 0) {
+      return effectiveRecord.stages;
+    }
+    return siblings.find((s) => Array.isArray(s.stages) && s.stages.length > 0)?.stages;
+  }, [effectiveRecord, siblings]);
+
+  const requestBlockReasons = useMemo(() => {
+    if (
+      effectiveRecord &&
+      Array.isArray(effectiveRecord.block_reasons) &&
+      effectiveRecord.block_reasons.length > 0
+    ) {
+      return effectiveRecord.block_reasons;
+    }
+    return siblings.find((s) => Array.isArray(s.block_reasons) && s.block_reasons.length > 0)
+      ?.block_reasons;
+  }, [effectiveRecord, siblings]);
+
+  const requestElapsedMs = useMemo(() => {
+    if (siblings.length > 1) {
+      let maxMs: number | undefined;
+      for (const s of siblings) {
+        if (typeof s.elapsed_ms === 'number' && Number.isFinite(s.elapsed_ms) && s.elapsed_ms >= 0) {
+          maxMs = maxMs === undefined ? s.elapsed_ms : Math.max(maxMs, s.elapsed_ms);
+        }
+      }
+      if (maxMs !== undefined) return maxMs;
+    }
+    return effectiveRecord?.elapsed_ms;
+  }, [effectiveRecord?.elapsed_ms, siblings]);
+
   const hasRealStages = useMemo(
-    () => Boolean(record && Array.isArray(record.stages) && record.stages.length > 0),
-    [record],
+    () => Boolean(requestStages && requestStages.length > 0),
+    [requestStages],
   );
-  const stages = useMemo(() => (record ? deriveStages(record) : []), [record]);
-  const waterfall = useMemo(() => buildWaterfallRows(stages, record?.elapsed_ms), [record?.elapsed_ms, stages]);
-  const roleTokenDeltas = useMemo(() => aggregateRoleTokenDeltas(record?.block_reasons), [record?.block_reasons]);
-  const metering = useMemo(() => (record ? deriveMetering(record) : null), [record]);
-  const dryRun = useMemo(() => (record ? isDryRunRecord(record) : false), [record]);
-  const rejected = useMemo(() => (record ? isRejectedRecord(record) : false), [record]);
+  const stages = useMemo(() => {
+    if (!effectiveRecord) return [];
+    return deriveStages(requestStages ? { ...effectiveRecord, stages: requestStages } : effectiveRecord);
+  }, [effectiveRecord, requestStages]);
+  const waterfall = useMemo(() => buildWaterfallRows(stages, requestElapsedMs), [requestElapsedMs, stages]);
+  const roleTokenDeltas = useMemo(() => aggregateRoleTokenDeltas(requestBlockReasons), [requestBlockReasons]);
+
+  const blockDryRun = useMemo(() => (effectiveRecord ? isDryRunRecord(effectiveRecord) : false), [effectiveRecord]);
+  const blockRejected = useMemo(() => (effectiveRecord ? isRejectedRecord(effectiveRecord) : false), [effectiveRecord]);
+  const dryRun = useMemo(() => {
+    if (siblings.length > 1) {
+      return siblings.some((s) => isDryRunRecord(s));
+    }
+    return blockDryRun;
+  }, [blockDryRun, siblings]);
+  const rejected = useMemo(() => {
+    if (siblings.length > 1) {
+      const anyRejected = siblings.some((s) => isRejectedRecord(s));
+      const anyAdopted = siblings.some((s) => s.decision === 'adopted' || s.decision === 'local_fast');
+      return anyRejected && !anyAdopted;
+    }
+    return blockRejected;
+  }, [blockRejected, siblings]);
+
+  const metering = useMemo(() => {
+    if (!effectiveRecord) return null;
+    const sharedMetering =
+      effectiveRecord.metering ?? siblings.find((s) => Boolean(s.metering))?.metering;
+    return deriveMetering(effectiveRecord, {
+      meteringOverride: sharedMetering,
+      rejectedOverride: rejected,
+    });
+  }, [effectiveRecord, rejected, siblings]);
+
   const explanation = useMemo(
     () =>
-      record
+      effectiveRecord
         ? explainReason({
-            reason_code: record.reason_code,
-            reason_label: record.reason_label,
-            reason_detail: record.reason_detail,
-            reason: record.reason,
-            decision: record.decision,
-            cache_hit: record.cache_hit,
+            reason_code: effectiveRecord.reason_code,
+            reason_label: effectiveRecord.reason_label,
+            reason_detail: effectiveRecord.reason_detail,
+            reason: effectiveRecord.reason,
+            decision: effectiveRecord.decision,
+            cache_hit: effectiveRecord.cache_hit,
           })
         : null,
-    [record],
+    [effectiveRecord],
   );
   const whyBullets = useMemo(
-    () => (record && explanation && metering ? deriveWhyBullets(record, explanation, metering, dryRun) : []),
-    [dryRun, explanation, metering, record],
+    () => (effectiveRecord && explanation && metering ? deriveWhyBullets(effectiveRecord, explanation, metering, dryRun) : []),
+    [dryRun, effectiveRecord, explanation, metering],
+  );
+
+  const activeBlockDelta = useMemo(
+    () => (effectiveRecord ? extractCompactBlockDelta(effectiveRecord) : null),
+    [effectiveRecord],
   );
 
   if (!open) return null;
 
-  const meta = decisionMeta(record?.decision, record?.cache_hit);
-  const precisionInfo = formatPrecisionLabel(metering?.precision || record?.measurement_kind);
+  const meta = decisionMeta(effectiveRecord?.decision, effectiveRecord?.cache_hit);
+  const precisionInfo = formatPrecisionLabel(metering?.precision || effectiveRecord?.measurement_kind);
   const candidateTokens =
     metering && typeof metering.candidate_tokens === 'number' && metering.candidate_tokens > 0
       ? metering.candidate_tokens
@@ -795,33 +902,41 @@ export default function RequestInspectorDrawer({
       ? metering!.potential_net_saved_usd!
       : null;
 
+  const handleSelectSibling = (sib: InspectorRecord) => {
+    if (onSelectSibling) {
+      onSelectSibling(sib);
+    } else {
+      setLocalSiblingId(sib.id);
+    }
+  };
+
   const handleCopyDiag = async () => {
-    if (!record) return;
+    if (!effectiveRecord) return;
     const payload = redactDiagnosticText(
       JSON.stringify(
         {
-          id: record.id,
-          request_id: record.request_id || '',
-          timestamp: record.created_at || record.timestamp,
-          client_name: record.client_name || '',
-          protocol: record.protocol,
-          upstream_model: record.upstream_model || '',
-          role: record.role,
-          mode: record.mode || (dryRun ? 'dry_run' : 'live'),
-          decision: record.decision || '',
+          id: effectiveRecord.id,
+          request_id: effectiveRecord.request_id || '',
+          timestamp: effectiveRecord.created_at || effectiveRecord.timestamp,
+          client_name: effectiveRecord.client_name || '',
+          protocol: effectiveRecord.protocol,
+          upstream_model: effectiveRecord.upstream_model || '',
+          role: effectiveRecord.role,
+          mode: effectiveRecord.mode || (dryRun ? 'dry_run' : 'live'),
+          decision: effectiveRecord.decision || '',
           reason_code: explanation?.code || '',
           reason_label: explanation?.label || '',
-          strategy: record.strategy || '',
-          validation_method: record.validation_method || '',
-          upstream_status: record.upstream_status ?? null,
-          elapsed_ms: record.elapsed_ms ?? null,
-          ratio: record.ratio || '',
+          strategy: effectiveRecord.strategy || '',
+          validation_method: effectiveRecord.validation_method || '',
+          upstream_status: effectiveRecord.upstream_status ?? null,
+          elapsed_ms: effectiveRecord.elapsed_ms ?? null,
+          ratio: effectiveRecord.ratio || '',
           metering,
           stages,
-          block_reasons: record.block_reasons || [],
-          reason: redactDiagnosticText(record.reason || ''),
-          original: redactDiagnosticText(record.original || ''),
-          compiled: redactDiagnosticText(record.compiled || ''),
+          block_reasons: requestBlockReasons || [],
+          reason: redactDiagnosticText(effectiveRecord.reason || ''),
+          original: redactDiagnosticText(effectiveRecord.original || ''),
+          compiled: redactDiagnosticText(effectiveRecord.compiled || ''),
         },
         null,
         2,
@@ -830,7 +945,7 @@ export default function RequestInspectorDrawer({
     const ok = await copyToClipboard(payload);
     if (ok) {
       setCopied(true);
-      pushToast({ title: `已复制 ${record.id} 脱敏诊断 JSON`, tone: 'ok' });
+      pushToast({ title: `已复制 ${effectiveRecord.id} 脱敏诊断 JSON`, tone: 'ok' });
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
       copyTimerRef.current = window.setTimeout(() => {
         copyTimerRef.current = null;
@@ -841,16 +956,18 @@ export default function RequestInspectorDrawer({
     }
   };
 
-  const canSimulateInCompiler = Boolean(record && record.original && record.original.trim().length > 0);
+  const canSimulateInCompiler = Boolean(
+    !siblingLoading && effectiveRecord && effectiveRecord.original && effectiveRecord.original.trim().length > 0,
+  );
 
   const handleSimulateInCompiler = () => {
-    if (!record || !record.original) return;
+    if (!effectiveRecord || !effectiveRecord.original) return;
     try {
       sessionStorage.setItem('babel:compiler_open_compare', '1');
     } catch {
       // Ignore storage access errors in restricted contexts.
     }
-    drafts?.setCompilerInput(record.original);
+    drafts?.setCompilerInput(effectiveRecord.original);
     onClose();
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('babel:navigate-tab', { detail: 'compiler' }));
@@ -899,27 +1016,27 @@ export default function RequestInspectorDrawer({
             <div className="min-w-0 space-y-0.5">
               <div className="flex flex-wrap items-center gap-2">
                 <h2 className="m-0 text-[15px] font-semibold text-[var(--text-primary)]">{title}</h2>
-                {record && <StatusTag tone={meta.tone} label={meta.label} />}
-                {record?.cache_hit && <StatusTag tone="cache" label="缓存命中" />}
+                {effectiveRecord && <StatusTag tone={meta.tone} label={meta.label} />}
+                {effectiveRecord?.cache_hit && <StatusTag tone="cache" label="缓存命中" />}
               </div>
-              {record && (
+              {effectiveRecord && (
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-xs text-[var(--text-muted)] tabular-nums">
-                  <span>{record.client_name || record.protocol || 'proxy'}</span>
+                  <span>{effectiveRecord.client_name || effectiveRecord.protocol || 'proxy'}</span>
                   <span>·</span>
-                  <span>{record.created_at || record.timestamp || '—'}</span>
-                  {record.upstream_model && (
+                  <span>{effectiveRecord.created_at || effectiveRecord.timestamp || '—'}</span>
+                  {effectiveRecord.upstream_model && (
                     <>
                       <span>·</span>
-                      <span className="text-[var(--text-secondary)]">{record.upstream_model}</span>
+                      <span className="text-[var(--text-secondary)]">{effectiveRecord.upstream_model}</span>
                     </>
                   )}
                   <span>·</span>
-                  <span className="max-w-full truncate">{record.id}</span>
+                  <span className="max-w-full truncate">{effectiveRecord.id}</span>
                 </div>
               )}
             </div>
 
-            {record && (
+            {effectiveRecord && (
               <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                 {canSimulateInCompiler && (
                   <Button size="sm" variant="secondary" onClick={handleSimulateInCompiler}>
@@ -971,7 +1088,7 @@ export default function RequestInspectorDrawer({
                 </Button>
               )}
             </div>
-          ) : record && metering && explanation ? (
+          ) : effectiveRecord && metering && explanation ? (
             <>
               {/* Hero Token Delta Summary — R2-P2-07 strictly distinguishes Dry-Run vs Live! */}
               <div
@@ -984,20 +1101,20 @@ export default function RequestInspectorDrawer({
                       <span className="text-base font-semibold text-[var(--status-warn)]">
                         Dry-Run · 原文已透传
                       </span>
-                      {typeof record.elapsed_ms === 'number' && (
+                      {typeof requestElapsedMs === 'number' && (
                         <span className="font-mono text-xs text-[var(--text-muted)] tabular-nums">
-                          · 耗时 {record.elapsed_ms} ms
+                          · 耗时 {requestElapsedMs} ms
                         </span>
                       )}
-                      {typeof record.upstream_status === 'number' && record.upstream_status > 0 && (
+                      {typeof effectiveRecord.upstream_status === 'number' && effectiveRecord.upstream_status > 0 && (
                         <span
                           className={`font-mono text-xs tabular-nums ${
-                            record.upstream_status >= 400
+                            effectiveRecord.upstream_status >= 400
                               ? 'text-[var(--status-error)]'
                               : 'text-[var(--text-muted)]'
                           }`}
                         >
-                          · HTTP {record.upstream_status}
+                          · HTTP {effectiveRecord.upstream_status}
                         </span>
                       )}
                     </div>
@@ -1025,7 +1142,7 @@ export default function RequestInspectorDrawer({
                           {formatExactTokens(metering.original_tokens)} → {formatExactTokens(heroPrimaryAfterTokens)} Token
                         </>
                       ) : (
-                        <span>{record.ratio || explanation.label}</span>
+                        <span>{effectiveRecord.ratio || explanation.label}</span>
                       )}
                     </div>
                     {isMixedMeteringMismatch && (
@@ -1047,23 +1164,23 @@ export default function RequestInspectorDrawer({
                       ) : metering.saved_tokens > 0 ? (
                         <span className="text-[var(--status-ok)]">
                           节省 {formatExactTokens(metering.saved_tokens)} Token
-                          {savedPct ? ` · ${savedPct}%` : record.ratio ? ` · ${record.ratio}` : ''}
+                          {savedPct ? ` · ${savedPct}%` : effectiveRecord.ratio ? ` · ${effectiveRecord.ratio}` : ''}
                         </span>
                       ) : (
                         <span className="text-[var(--text-muted)]">{explanation.label}</span>
                       )}
-                      {typeof record.elapsed_ms === 'number' && (
-                        <span className="text-[var(--text-muted)]">· 耗时 {record.elapsed_ms} ms</span>
+                      {typeof requestElapsedMs === 'number' && (
+                        <span className="text-[var(--text-muted)]">· 耗时 {requestElapsedMs} ms</span>
                       )}
-                      {typeof record.upstream_status === 'number' && record.upstream_status > 0 && (
+                      {typeof effectiveRecord.upstream_status === 'number' && effectiveRecord.upstream_status > 0 && (
                         <span
                           className={
-                            record.upstream_status >= 400
+                            effectiveRecord.upstream_status >= 400
                               ? 'text-[var(--status-error)]'
                               : 'text-[var(--text-muted)]'
                           }
                         >
-                          · HTTP {record.upstream_status}
+                          · HTTP {effectiveRecord.upstream_status}
                         </span>
                       )}
                     </div>
@@ -1072,8 +1189,10 @@ export default function RequestInspectorDrawer({
 
                 <div className="flex flex-wrap items-center gap-1.5">
                   <StatusTag tone={precisionInfo.tone} label={precisionInfo.label} />
-                  {record.strategy && <StatusTag tone="neutral" label={`策略 ${formatStageMethodLabel(record.strategy)}`} />}
-                  <StatusTag tone="neutral" label={`角色 ${record.role || 'prompt'}`} />
+                  {effectiveRecord.strategy && (
+                    <StatusTag tone="neutral" label={`策略 ${formatStageMethodLabel(effectiveRecord.strategy)}`} />
+                  )}
+                  <StatusTag tone="neutral" label={`角色 ${effectiveRecord.role || 'prompt'}`} />
                 </div>
               </div>
 
@@ -1313,14 +1432,14 @@ export default function RequestInspectorDrawer({
                 </ul>
 
                 {/* Block-level reason summary (R2-P2-05) */}
-                {Array.isArray(record.block_reasons) && record.block_reasons.length > 0 && (
+                {Array.isArray(requestBlockReasons) && requestBlockReasons.length > 0 && (
                   <div
                     data-testid="inspector-block-reasons"
                     className="mt-2.5 border-t border-[var(--border-subtle)] pt-2"
                   >
                     <div className="mb-1 text-xs font-medium text-[var(--text-muted)]">块级处理摘要</div>
                     <div className="flex flex-wrap gap-1.5">
-                      {record.block_reasons.map((br, idx) => (
+                      {requestBlockReasons.map((br, idx) => (
                         <span
                           key={`${br.role}-${br.reason_code}-${idx}`}
                           className="inline-flex items-center gap-1.5 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] px-2 py-0.5 font-mono text-xs text-[var(--text-secondary)]"
@@ -1341,28 +1460,147 @@ export default function RequestInspectorDrawer({
 
               {/* Tab Panels */}
               {activeTab === 'diff' && (
-                <div id="panel-diff" role="tabpanel" aria-labelledby="tab-diff" className="space-y-2">
-                  {Array.isArray(record.block_reasons) && record.block_reasons.length > 1 && (
-                    <div className="text-xs text-[var(--text-muted)]">
-                      上方为整次请求统计，下方为当前文本块对比。
+                <div id="panel-diff" role="tabpanel" aria-labelledby="tab-diff" className="space-y-2.5">
+                  {siblings.length > 1 ? (
+                    <div
+                      data-testid="inspector-sibling-switcher"
+                      className="space-y-2 border-b border-[var(--border-subtle)] pb-2.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="text-[var(--text-muted)]">
+                          本请求共 {siblings.length} 个文本块 · 上方为整次请求统计，点击下方切换块原文对比
+                        </span>
+                        <span className="inline-flex flex-wrap items-center gap-1.5 font-mono text-xs text-[var(--text-secondary)] tabular-nums">
+                          <span>{meta.label}</span>
+                          {activeBlockDelta?.tokenPair && <span>· {activeBlockDelta.tokenPair}</span>}
+                          {activeBlockDelta?.pctLabel && (
+                            <span
+                              className={
+                                activeBlockDelta.isDryRun
+                                  ? 'text-[var(--status-warn)]'
+                                  : 'text-[var(--status-ok)]'
+                              }
+                            >
+                              {activeBlockDelta.pctLabel}
+                            </span>
+                          )}
+                          {typeof effectiveRecord.elapsed_ms === 'number' && (
+                            <span className="text-[var(--text-muted)]">· {effectiveRecord.elapsed_ms} ms</span>
+                          )}
+                        </span>
+                      </div>
+                      <div
+                        role="group"
+                        aria-label="切换同请求文本块"
+                        className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto"
+                      >
+                        {siblings.map((sib, idx) => {
+                          const isActive = sib.id === effectiveRecord.id;
+                          const sibMeta = decisionMeta(sib.decision, sib.cache_hit);
+                          const sibDelta = extractCompactBlockDelta(sib);
+                          const dotClass =
+                            SIBLING_TONE_DOT_CLASSES[sibMeta.tone] ?? SIBLING_TONE_DOT_CLASSES.neutral;
+                          const label = siblingLabels[idx] || sib.role || 'block';
+                          return (
+                            <button
+                              key={sib.id}
+                              ref={(el) => {
+                                siblingBtnRefs.current[idx] = el;
+                              }}
+                              type="button"
+                              aria-pressed={isActive}
+                              data-sibling-id={sib.id}
+                              onClick={() => handleSelectSibling(sib)}
+                              onKeyDown={(e) => {
+                                let nextIdx: number | null = null;
+                                if (e.key === 'ArrowRight') {
+                                  nextIdx = (idx + 1) % siblings.length;
+                                } else if (e.key === 'ArrowLeft') {
+                                  nextIdx = (idx - 1 + siblings.length) % siblings.length;
+                                } else if (e.key === 'Home') {
+                                  nextIdx = 0;
+                                } else if (e.key === 'End') {
+                                  nextIdx = siblings.length - 1;
+                                }
+                                if (nextIdx !== null) {
+                                  e.preventDefault();
+                                  const target = siblings[nextIdx];
+                                  if (target) {
+                                    handleSelectSibling(target);
+                                    siblingBtnRefs.current[nextIdx]?.focus();
+                                  }
+                                }
+                              }}
+                              className={[
+                                'inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-[4px] border px-2 py-1 font-mono text-xs transition-colors focus:outline-none focus-visible:shadow-[inset_0_0_0_2px_var(--accent-cyan)]',
+                                isActive
+                                  ? 'border-[var(--accent-primary)] bg-[var(--accent-tint)] font-medium text-[var(--text-primary)]'
+                                  : 'border-[var(--border-hairline)] bg-[var(--bg-inset)] text-[var(--text-muted)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]',
+                              ].join(' ')}
+                            >
+                              <span
+                                className={`h-1.5 w-1.5 shrink-0 rounded-[1.5px] ${dotClass}`}
+                                aria-hidden="true"
+                              />
+                              <span className="truncate">{label}</span>
+                              {sibDelta.pctLabel && (
+                                <span
+                                  className={`shrink-0 tabular-nums ${
+                                    sibDelta.isDryRun
+                                      ? 'text-[var(--status-warn)]'
+                                      : 'text-[var(--status-ok)]'
+                                  }`}
+                                >
+                                  {sibDelta.pctLabel}
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
                     </div>
+                  ) : (
+                    Array.isArray(requestBlockReasons) &&
+                    requestBlockReasons.length > 1 && (
+                      <div className="text-xs text-[var(--text-muted)]">
+                        上方为整次请求统计，下方为当前文本块对比。
+                      </div>
+                    )
                   )}
-                  {record.body_evicted && !record.original && !record.compiled ? (
+
+                  {siblingLoading ? (
+                    <div data-testid="inspector-sibling-loading" className="py-2">
+                      <Skeleton lines={4} />
+                    </div>
+                  ) : siblingError ? (
+                    <div
+                      role="alert"
+                      data-testid="inspector-sibling-error"
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-[4px] border border-[var(--status-error)] bg-[var(--status-error-tint)] px-3 py-2.5 text-xs text-[var(--status-error)]"
+                    >
+                      <span>{siblingError}</span>
+                      {onRetrySibling && (
+                        <Button size="sm" variant="secondary" onClick={onRetrySibling}>
+                          重试
+                        </Button>
+                      )}
+                    </div>
+                  ) : effectiveRecord.body_evicted && !effectiveRecord.original && !effectiveRecord.compiled ? (
                     <div className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] px-3 py-3 text-xs text-[var(--text-muted)]">
-                      该记录正文已超出存储保留体积并被淘汰（原文 {record.original_chars ?? 0} 字符 / 编译{' '}
-                      {record.compiled_chars ?? 0} 字符）。
+                      该记录正文已超出存储保留体积并被淘汰（原文 {effectiveRecord.original_chars ?? 0} 字符 / 编译{' '}
+                      {effectiveRecord.compiled_chars ?? 0} 字符）。
                     </div>
                   ) : (
                     <DiffViewer
-                      original={record.original || ''}
-                      compiled={record.compiled || ''}
-                      originalLabel={`原文 (${record.original_chars ?? (record.original || '').length} 字符)`}
+                      original={effectiveRecord.original || ''}
+                      compiled={effectiveRecord.compiled || ''}
+                      originalLabel={`原文 (${effectiveRecord.original_chars ?? (effectiveRecord.original || '').length} 字符)`}
                       compiledLabel={
-                        dryRun
-                          ? `候选测算内容（实际发送原文 · ${record.compiled_chars ?? (record.compiled || '').length} 字符）`
-                          : rejected
-                            ? `未采纳候选 (${record.compiled_chars ?? (record.compiled || '').length} 字符)`
-                            : `发送内容 (${record.compiled_chars ?? (record.compiled || '').length} 字符)`
+                        blockDryRun
+                          ? `候选测算内容（实际发送原文 · ${effectiveRecord.compiled_chars ?? (effectiveRecord.compiled || '').length} 字符）`
+                          : blockRejected
+                            ? `未采纳候选 (${effectiveRecord.compiled_chars ?? (effectiveRecord.compiled || '').length} 字符)`
+                            : `发送内容 (${effectiveRecord.compiled_chars ?? (effectiveRecord.compiled || '').length} 字符)`
                       }
                     />
                   )}
@@ -1477,20 +1715,24 @@ export default function RequestInspectorDrawer({
                     <div>
                       <div className="text-[var(--text-muted)]">校验方法</div>
                       <div className="mt-0.5 text-[var(--text-secondary)]">
-                        {record.validation_method ? formatStageMethodLabel(record.validation_method) : '—'}
+                        {effectiveRecord.validation_method
+                          ? formatStageMethodLabel(effectiveRecord.validation_method)
+                          : '—'}
                       </div>
                     </div>
                     <div>
                       <div className="text-[var(--text-muted)]">方言 / 领域</div>
                       <div className="mt-0.5 truncate text-[var(--text-secondary)]">
-                        {record.dialect || '—'}
-                        {record.domains && record.domains.length > 0 ? ` (${record.domains.join(', ')})` : ''}
+                        {effectiveRecord.dialect || '—'}
+                        {effectiveRecord.domains && effectiveRecord.domains.length > 0
+                          ? ` (${effectiveRecord.domains.join(', ')})`
+                          : ''}
                       </div>
                     </div>
                     <div>
                       <div className="text-[var(--text-muted)]">脱敏状态</div>
                       <div className="mt-0.5 text-[var(--text-secondary)]">
-                        {record.redacted ? '已脱敏' : '原文'}
+                        {effectiveRecord.redacted ? '已脱敏' : '原文'}
                       </div>
                     </div>
                   </div>
@@ -1531,7 +1773,7 @@ export default function RequestInspectorDrawer({
                     <div>
                       <div className="text-[var(--text-muted)]">计量精度 / 编码</div>
                       <div className="mt-0.5 text-[var(--text-secondary)]">
-                        {precisionInfo.label} · {record.measurement_encoding || 'estimate'}
+                        {precisionInfo.label} · {effectiveRecord.measurement_encoding || 'estimate'}
                       </div>
                     </div>
 
@@ -1568,13 +1810,15 @@ export default function RequestInspectorDrawer({
                     <div>
                       <div className="text-[var(--text-muted)]">上游缓存命中</div>
                       <div className="mt-0.5 text-[var(--text-secondary)]">
-                        {formatExactTokens(record.upstream_cached_tokens ?? 0)} tok
+                        {formatExactTokens(effectiveRecord.upstream_cached_tokens ?? 0)} tok
                       </div>
                     </div>
                     <div>
                       <div className="text-[var(--text-muted)]">实计压缩比</div>
                       <div className="mt-0.5 text-[var(--text-secondary)]">
-                        {rejected ? '0.0%（未采纳）' : record.real_billing_ratio || record.ratio || '—'}
+                        {rejected
+                          ? '0.0%（未采纳）'
+                          : effectiveRecord.real_billing_ratio || effectiveRecord.ratio || '—'}
                       </div>
                     </div>
                   </div>
