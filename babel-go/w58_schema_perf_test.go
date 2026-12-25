@@ -158,22 +158,52 @@ func TestW58_P0_1_DefsAnchorReachabilityAndFailClosed(t *testing.T) {
 }
 
 func TestW58_P0_2_RFC6901PercentEncodedRefs(t *testing.T) {
-	// 1. %5B/%5D, %20, %7E1 (~1 -> /), %24defs ($defs) must resolve and keep live defs while GCing dead defs.
+	// 0. Direct parseSchemaRef assertions for RFC 6901 §6 percent-encoded '/' separators.
+	for _, tc := range []struct {
+		ref    string
+		kind   parsedSchemaRefKind
+		bucket string
+		def    string
+	}{
+		{"#/$defs%2FUser", schemaRefDef, "$defs", "User"},
+		{"#/$defs/Outer%2Fproperties%2Finner", schemaRefDef, "$defs", "Outer"},
+		{"#%2F%24defs%2FUser", schemaRefDef, "$defs", "User"},
+		{"#bad%2Fanchor", schemaRefUnsafe, "", ""},
+	} {
+		k, b, d, _ := parseSchemaRef(tc.ref)
+		if k != tc.kind || b != tc.bucket || d != tc.def {
+			t.Fatalf("parseSchemaRef(%q) = (%v, %q, %q), want (%v, %q, %q)", tc.ref, k, b, d, tc.kind, tc.bucket, tc.def)
+		}
+	}
+
+	// 1. %5B/%5D, %20, %7E1 (~1 -> /), %24defs ($defs), and %2F (percent-encoded pointer '/' separators per RFC 6901 §6)
+	//    must all percent-decode BEFORE '/' splitting and ~1/~0 unescaping, keeping live defs while GCing dead defs.
 	pruned, changed := assertSchemaPruneCOWInPlaceRollback(t, func() map[string]any {
 		return map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"users":    map[string]any{"$ref": "#/$defs/List%5BUser%5D"},
-				"myType":   map[string]any{"$ref": "#/$defs/My%20Type"},
-				"slashKey": map[string]any{"$ref": "#/$defs/a%7E1b~0c"},
-				"encBuck":  map[string]any{"$ref": "#/%24defs/EncodedBucket"},
+				"users":        map[string]any{"$ref": "#/$defs/List%5BUser%5D"},
+				"myType":       map[string]any{"$ref": "#/$defs/My%20Type"},
+				"slashKey":     map[string]any{"$ref": "#/$defs/a%7E1b~0c"},
+				"encBuck":      map[string]any{"$ref": "#/%24defs/EncodedBucket"},
+				"encSlash1":    map[string]any{"$ref": "#/$defs%2FUser"},
+				"encSlashDeep": map[string]any{"$ref": "#/$defs/Outer%2Fproperties%2Finner"},
+				"encSlashFull": map[string]any{"$ref": "#%2F%24defs%2FFullEnc"},
 			},
 			"$defs": map[string]any{
 				"List[User]":    map[string]any{"type": "array"},
 				"My Type":       map[string]any{"type": "string"},
 				"a/b~c":         map[string]any{"type": "number"},
 				"EncodedBucket": map[string]any{"type": "boolean"},
-				"DeadDef":       map[string]any{"type": "integer"},
+				"User":          map[string]any{"type": "object"},
+				"Outer": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"inner": map[string]any{"type": "string"},
+					},
+				},
+				"FullEnc": map[string]any{"type": "string"},
+				"DeadDef": map[string]any{"type": "integer"},
 			},
 		}
 	})
@@ -181,7 +211,7 @@ func TestW58_P0_2_RFC6901PercentEncodedRefs(t *testing.T) {
 		t.Fatal("expected DeadDef to be GC'd")
 	}
 	defs := pruned["$defs"].(map[string]any)
-	for _, keep := range []string{"List[User]", "My Type", "a/b~c", "EncodedBucket"} {
+	for _, keep := range []string{"List[User]", "My Type", "a/b~c", "EncodedBucket", "User", "Outer", "FullEnc"} {
 		if _, ok := defs[keep]; !ok {
 			t.Fatalf("expected RFC 6901 percent-decoded def %q to be preserved, got %#v", keep, defs)
 		}
@@ -190,8 +220,8 @@ func TestW58_P0_2_RFC6901PercentEncodedRefs(t *testing.T) {
 		t.Fatal("expected DeadDef to be GC'd")
 	}
 
-	// 2. Malformed % escape in $ref must fail-closed and skip $defs GC.
-	for _, badRef := range []string{"#/$defs/Bad%ZZ", "#/$defs/Good/properties/Bad%2", "#/$defs"} {
+	// 2. Malformed % escape, whole-bucket ref (raw or percent-encoded), or slash inside anchor must fail-closed and skip $defs GC.
+	for _, badRef := range []string{"#/$defs/Bad%ZZ", "#/$defs/Good/properties/Bad%2", "#/$defs", "#%2F%24defs", "#bad%2Fanchor"} {
 		prunedBad, changedBad := assertSchemaPruneCOWInPlaceRollback(t, func() map[string]any {
 			return map[string]any{
 				"$ref": badRef,

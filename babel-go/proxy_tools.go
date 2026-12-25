@@ -1701,8 +1701,21 @@ func parseSchemaRef(ref string) (kind parsedSchemaRefKind, bucket, defName, anch
 	if ref == "#" {
 		return schemaRefRootSelf, "", "", ""
 	}
-	if strings.HasPrefix(ref, "#/") {
-		rest := ref[2:]
+	// RFC 6901 §6: URI percent-decode the fragment ONCE before JSON Pointer '/' splitting
+	// and ~1/~0 unescaping (fail-closed on any malformed '%' escape).
+	frag := ref[1:]
+	if strings.ContainsRune(frag, '%') {
+		unescaped, err := url.PathUnescape(frag)
+		if err != nil {
+			return schemaRefUnsafe, "", "", ""
+		}
+		frag = unescaped
+	}
+	if frag == "" {
+		return schemaRefUnsafe, "", "", ""
+	}
+	if strings.HasPrefix(frag, "/") {
+		rest := frag[1:]
 		var seg0Raw, seg1Raw string
 		hasSeg1 := false
 		if slash := strings.IndexByte(rest, '/'); slash >= 0 {
@@ -1717,53 +1730,21 @@ func parseSchemaRef(ref string) (kind parsedSchemaRefKind, bucket, defName, anch
 		} else {
 			seg0Raw = rest
 		}
-		// Validate percent-encoding on all segments per RFC 6901 §6 (fail-closed on malformed '%').
-		for p := rest; ; {
-			seg := p
-			next := -1
-			if idx := strings.IndexByte(p, '/'); idx >= 0 {
-				seg = p[:idx]
-				next = idx
-			}
-			if strings.ContainsRune(seg, '%') {
-				if _, err := url.PathUnescape(seg); err != nil {
-					return schemaRefUnsafe, "", "", ""
-				}
-			}
-			if next < 0 {
-				break
-			}
-			p = p[next+1:]
-		}
-		// RFC 6901 §6: URI percent-unescape BEFORE JSON Pointer ~1/~0 unescaping.
-		seg0, err := url.PathUnescape(seg0Raw)
-		if err != nil {
-			return schemaRefUnsafe, "", "", ""
-		}
-		seg0 = unescapeJSONPointerSegment(seg0)
+		seg0 := unescapeJSONPointerSegment(seg0Raw)
 		for _, b := range schemaDefBucketKeys {
 			if seg0 == b {
 				if !hasSeg1 {
 					return schemaRefUnsafe, "", "", ""
 				}
-				seg1, err := url.PathUnescape(seg1Raw)
-				if err != nil {
-					return schemaRefUnsafe, "", "", ""
-				}
-				return schemaRefDef, b, unescapeJSONPointerSegment(seg1), ""
+				return schemaRefDef, b, unescapeJSONPointerSegment(seg1Raw), ""
 			}
 		}
 		return schemaRefOtherLocal, "", "", ""
 	}
-	rawAnchor := ref[1:]
-	if strings.ContainsRune(rawAnchor, '/') {
+	if strings.ContainsRune(frag, '/') {
 		return schemaRefUnsafe, "", "", ""
 	}
-	decodedAnchor, err := url.PathUnescape(rawAnchor)
-	if err != nil || decodedAnchor == "" {
-		return schemaRefUnsafe, "", "", ""
-	}
-	return schemaRefAnchor, "", "", decodedAnchor
+	return schemaRefAnchor, "", "", frag
 }
 
 func parseLocalSchemaRef(ref string) (bucket, defName, anchor string) {
