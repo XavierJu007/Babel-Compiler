@@ -236,18 +236,33 @@ func TestSelectTargetsAndMacOSBundleMetadata(t *testing.T) {
 	for _, want := range []string{
 		"<string>6wyndoIin</string>",
 		"<string>0.2.0</string>",
-		"<string>babel-launcher</string>",
+		"<key>CFBundleExecutable</key>\n\t<string>BabelTray</string>",
+		"<key>LSUIElement</key>\n\t<true/>",
+		"<key>LSMinimumSystemVersion</key>\n\t<string>13.0</string>",
 		"<string>Babel.icns</string>",
 	} {
 		if !strings.Contains(plist, want) {
 			t.Fatalf("Info.plist missing %q:\n%s", want, plist)
 		}
 	}
+	if strings.Contains(plist, "babel-launcher") {
+		t.Fatalf("Info.plist should no longer reference legacy babel-launcher:\n%s", plist)
+	}
 	plistV1 := renderMacOSInfoPlist("v1.0.0", "6wyndoIin")
-	for _, want := range []string{"<string>6wyndoIin</string>", "<string>1.0.0</string>"} {
+	for _, want := range []string{"<string>6wyndoIin</string>", "<string>1.0.0</string>", "<string>BabelTray</string>"} {
 		if !strings.Contains(plistV1, want) {
 			t.Fatalf("v1.0.0 Info.plist missing %q:\n%s", want, plistV1)
 		}
+	}
+
+	if got, err := swiftTargetTripleForGoArch("arm64"); err != nil || got != "arm64-apple-macos13.0" {
+		t.Fatalf("swiftTargetTripleForGoArch(arm64) = %q, %v", got, err)
+	}
+	if got, err := swiftTargetTripleForGoArch("amd64"); err != nil || got != "x86_64-apple-macos13.0" {
+		t.Fatalf("swiftTargetTripleForGoArch(amd64) = %q, %v", got, err)
+	}
+	if _, err := swiftTargetTripleForGoArch("386"); err == nil {
+		t.Fatal("expected error for unsupported macOS arch")
 	}
 }
 
@@ -305,6 +320,22 @@ func TestBuildReleaseWithOptionsValidationErrors(t *testing.T) {
 			buildDMG:    true,
 		}); err == nil || !strings.Contains(err.Error(), "babel.icns") {
 			t.Fatalf("expected missing babel.icns error when -dmg set, got %v", err)
+		}
+		icnsFull := filepath.Join(dir, "babel-go", "assets", "babel.icns")
+		if err := os.MkdirAll(filepath.Dir(icnsFull), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(icnsFull, []byte("stub-icns"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := buildReleaseWithOptions(releaseOptions{
+			version:     "v1.0.0",
+			commit:      sha,
+			out:         filepath.Join(dir, "dist"),
+			targetsSpec: "macos",
+			buildDMG:    true,
+		}); err == nil || !strings.Contains(err.Error(), filepath.Join("macos", "BabelTray", "main.swift")) {
+			t.Fatalf("expected missing macos/BabelTray/main.swift error when -dmg set, got %v", err)
 		}
 	} else {
 		if err := buildReleaseWithOptions(releaseOptions{
