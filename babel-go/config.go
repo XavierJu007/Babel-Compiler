@@ -274,6 +274,26 @@ func stripWorkspaceEnvRefsInRoutes(routes []UpstreamRoute) bool {
 	return changed
 }
 
+func cloneMCPToolPolicy(p MCPToolPolicy) MCPToolPolicy {
+	out := p
+	if len(p.BlockedServers) > 0 {
+		out.BlockedServers = append([]string(nil), p.BlockedServers...)
+	} else {
+		out.BlockedServers = nil
+	}
+	if len(p.BlockedTools) > 0 {
+		out.BlockedTools = append([]string(nil), p.BlockedTools...)
+	} else {
+		out.BlockedTools = nil
+	}
+	if len(p.AllowedServers) > 0 {
+		out.AllowedServers = append([]string(nil), p.AllowedServers...)
+	} else {
+		out.AllowedServers = nil
+	}
+	return out
+}
+
 // cloneConfig 让调用方拿到可自由修改的副本，Profiles map 与嵌套切片不会被共享。
 func cloneConfig(cfg Config) Config {
 	cloned := cfg
@@ -281,6 +301,7 @@ func cloneConfig(cfg Config) Config {
 		cloned.Profiles = make(map[string]Profile, len(cfg.Profiles))
 		for k, v := range cfg.Profiles {
 			v.UpstreamRoutes = cloneUpstreamRoutes(v.UpstreamRoutes)
+			v.MCPToolPolicy = cloneMCPToolPolicy(v.MCPToolPolicy)
 			if v.ModelRates != nil {
 				ratesCopy := make(ModelRateMap, len(*v.ModelRates))
 				for rk, rv := range *v.ModelRates {

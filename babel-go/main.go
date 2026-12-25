@@ -203,6 +203,7 @@ var cliKnownSubcommands = []string{
 	"completion",
 	"wrap",
 	"mcp",
+	"mcp-filter",
 	"service",
 	"doctor",
 	"analyze",
@@ -370,6 +371,8 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 		return runCLIWrap(rest[1:], stdin, stdout, stderr)
 	case "mcp":
 		return runCLIMCP(rest[1:], stdin, stdout, stderr)
+	case "mcp-filter":
+		return runCLIMCPFilter(rest[1:], stdout, stderr)
 	case "service":
 		return runCLIService(rest[1:], stdout, stderr)
 	case "doctor":
@@ -1710,6 +1713,7 @@ func printRootHelp(stdout, stderr io.Writer) {
 				{"ledger", "查看代理成本与节省账本（别名 stats；支持 --range/--json/--csv 与离线回退）", "Show proxy cost ledger & savings ROI (alias stats; --range/--json/--csv, offline fallback)"},
 				{"daemon", "列出或停止本机运行中的 Babel 代理实例（list / stop）", "List or stop running local Babel proxy daemons (list / stop)"},
 				{"route", "管理多上游智能路由与首字节前故障转移规则（list / add / remove / test）", "Manage multi-upstream smart routes & pre-first-byte failover (list / add / remove / test)"},
+				{"mcp-filter", "管理 MCP 工具主动屏蔽与按需动态注入策略（list / block / unblock / mode）", "Manage active MCP tool pruning & dynamic injection policy (list / block / unblock / mode)"},
 				{"service", "生成、安装或卸载用户级系统后台服务（print / install / uninstall）", "Print, install, or uninstall OS background service unit"},
 			},
 		},
@@ -2074,6 +2078,25 @@ func printSubcommandHelp(topic string, stdout, stderr io.Writer) bool {
 				{"--stdio", cliText("强制以 stdio 模式启动（跳过交互 TTY 引导提示）", "Force stdio mode even on interactive TTY")},
 			},
 			[]string{"babel mcp", "babel mcp -profile main -timeout 60s", "babel install --mcp --target claude"},
+		)
+		return true
+	case "mcp-filter":
+		printTopic(
+			"babel mcp-filter <list|block|unblock|mode> [args] [flags]",
+			"配置 MCP 僵尸工具主动屏蔽规则与按需动态工具注入模式（local_only / passthrough 下严格停用，始终保留 builtin 与历史已调用工具）。",
+			"Configure active MCP tool pruning and dynamic just-in-time tool injection (no-op in local_only/passthrough; always pins builtin & already-called tools).",
+			[][2]string{
+				{"list [--profile p] [--json]", cliText("查看当前配置方案的 MCP 过滤与动态注入策略", "Inspect active MCP filter & dynamic injection policy")},
+				{"block <server> [--profile p]", cliText("屏蔽指定 MCP 服务（禁止屏蔽 builtin）", "Block an MCP server namespace (cannot block builtin)")},
+				{"unblock <server> [--profile p]", cliText("解除指定 MCP 服务屏蔽", "Unblock a previously blocked MCP server")},
+				{"mode <off|monotonic|per_turn>", cliText("设置动态注入模式（支持 --max-tools 4..200，默认 24）", "Set dynamic mode: off | monotonic | per_turn (supports --max-tools 4..200, default 24)")},
+			},
+			[]string{
+				"babel mcp-filter list --json",
+				"babel mcp-filter block mcp__playwright",
+				"babel mcp-filter unblock mcp__playwright",
+				"babel mcp-filter mode monotonic --max-tools 24",
+			},
 		)
 		return true
 	case "completion":

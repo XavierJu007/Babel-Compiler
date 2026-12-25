@@ -106,6 +106,16 @@ type RouteTestResponse struct {
 	Candidates []RouteTestCandidate `json:"candidates"`
 }
 
+// MCPToolPolicy configures deterministic MCP tool pruning and optional
+// dynamic tool injection for a Profile.
+type MCPToolPolicy struct {
+	BlockedServers  []string `json:"blocked_servers,omitempty"`   // e.g. ["mcp__playwright", "mcp__linear"]
+	BlockedTools    []string `json:"blocked_tools,omitempty"`     // glob patterns e.g. "mcp__github__delete_*"
+	AllowedServers  []string `json:"allowed_servers,omitempty"`   // always-keep override
+	DynamicMode     string   `json:"dynamic_mode,omitempty"`      // "" | "off" (default) | "monotonic" | "per_turn"
+	MaxDynamicTools int      `json:"max_dynamic_tools,omitempty"` // default 24 when dynamic_mode != off (range 4..200)
+}
+
 type Profile struct {
 	Name              string          `json:"name"`
 	APIKey            string          `json:"api_key"`
@@ -116,6 +126,7 @@ type Profile struct {
 	UpstreamAnthropic string          `json:"upstream_anthropic,omitempty"`
 	UpstreamGemini    string          `json:"upstream_gemini,omitempty"`
 	UpstreamRoutes    []UpstreamRoute `json:"upstream_routes,omitempty"`
+	MCPToolPolicy     MCPToolPolicy   `json:"mcp_tool_policy,omitempty"`
 	TokenEncoding     string `json:"token_encoding,omitempty"`
 	ValidationMode    string `json:"validation_mode,omitempty"`
 	ReaderProfile     string `json:"reader_profile,omitempty"`
@@ -299,6 +310,7 @@ type ProxyLog struct {
 	UpstreamModel       string                   `json:"upstream_model,omitempty"`
 	UpstreamRoute       string                   `json:"upstream_route,omitempty"`
 	UpstreamFailovers   int                      `json:"upstream_failovers,omitempty"`
+	MCPFilteredTools    int                      `json:"mcp_filtered_tools,omitempty"`
 	Mode                string                   `json:"mode,omitempty"` // live | dry_run | passthrough
 	ReasonCode          telemetry.ReasonCode     `json:"reason_code,omitempty"`
 	ReasonLabel         string                   `json:"reason_label,omitempty"`

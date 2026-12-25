@@ -520,6 +520,7 @@ func newServerMux() *http.ServeMux {
 				if safeRoutes := buildSafeUpstreamRoutes(prof.UpstreamRoutes); len(safeRoutes) > 0 {
 					safeProfiles[name]["upstream_routes"] = safeRoutes
 				}
+				safeProfiles[name]["mcp_tool_policy"] = normalizeMCPToolPolicyForAPI(prof.MCPToolPolicy)
 			}
 			cacheMutex.RLock()
 			cacheCount := len(diskCache)
@@ -573,6 +574,7 @@ func newServerMux() *http.ServeMux {
 				CacheReadDiscount      *float64              `json:"cache_read_discount"`
 				ModelRates             map[string]ModelRate  `json:"model_rates"`
 				UpstreamRoutes         *[]UpstreamRouteInput `json:"upstream_routes"`
+				MCPToolPolicy          *MCPToolPolicy        `json:"mcp_tool_policy"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				w.WriteHeader(400)
@@ -781,6 +783,15 @@ func newServerMux() *http.ServeMux {
 					}
 					existing.UpstreamRoutes = mergedRoutes
 				}
+				if req.MCPToolPolicy != nil {
+					normMCP, mcpErr := validateAndNormalizeMCPToolPolicy(*req.MCPToolPolicy)
+					if mcpErr != nil {
+						w.WriteHeader(http.StatusBadRequest)
+						json.NewEncoder(w).Encode(map[string]string{"detail": mcpErr.Error()})
+						return
+					}
+					existing.MCPToolPolicy = normMCP
+				}
 				optionErr := validateTokenEncoding(existing.TokenEncoding)
 				if optionErr == nil {
 					optionErr = validateValidationMode(existing.ValidationMode)
@@ -876,6 +887,7 @@ func newServerMux() *http.ServeMux {
 	mux.HandleFunc("/api/test/proxy", handleTestProxy)
 	mux.HandleFunc("/api/routes/test", handleAPIRoutesTest)
 	mux.HandleFunc("/api/xray", handleAPIXRay)
+	mux.HandleFunc("/api/xray/mcp-policy", handleAPIXRayMCPPolicy)
 
 	mux.HandleFunc("/api/analyze", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -970,6 +982,7 @@ func newServerMux() *http.ServeMux {
 		if r.Method == "DELETE" {
 			clearProxyLogs()
 			clearPendingLogRouteMeta()
+			clearPendingLogMCPFilterMeta()
 			json.NewEncoder(w).Encode(map[string]string{"status": "cleared"})
 			return
 		}
@@ -1229,6 +1242,7 @@ func newServerMux() *http.ServeMux {
 				return
 			}
 			hydrateProxyLogRouteMetaSingle(&entry)
+			hydrateProxyLogMCPFilterMetaSingle(&entry)
 			writeJSONWithWeakETag(w, r, map[string]any{"log": entry})
 			return
 		}
@@ -1264,6 +1278,7 @@ func newServerMux() *http.ServeMux {
 			logsMutex.RUnlock()
 		}
 		hydrateProxyLogRouteMeta(list)
+		hydrateProxyLogMCPFilterMeta(list)
 
 		now := time.Now()
 		snapSeq := nextServerSnapshotSeq()

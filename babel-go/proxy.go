@@ -2075,6 +2075,7 @@ func resetToolResultMemoCache() {
 	resetToolSchemaArtifactCache()
 	resetContextArtifactCache()
 	resetVerifiedAdoptionCache()
+	resetMCPMonotonicSessionCache()
 }
 
 func makeToolResultMemoCacheKey(encoding, distillMode string, keywords []string, text string) toolResultMemoKey {
@@ -5901,6 +5902,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	adaptiveBudget := evaluateAdaptiveBudget(rawBody, adaptiveBudgetTokens, toolResultDistill, policy.ToolResultKeepRecent, isLocalOnly, passthroughMode)
 	effectiveToolResultDistill := adaptiveBudget.EffectiveDistillMode
 	effectiveKeepRecent := adaptiveBudget.EffectiveKeepRecent
+	mcpFilterActive := profErr == nil && !passthroughMode && !isLocalOnly && isMCPToolPolicyActive(p.MCPToolPolicy)
 
 	var (
 		payload              map[string]any
@@ -5919,7 +5921,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		}
 	} else {
 		var queryPtr *toolWarmDecodeKey
-		if profErr == nil && !slimToolDescs {
+		if profErr == nil && !slimToolDescs && !mcpFilterActive {
 			detOnly := isLocalOnly
 			if !detOnly && !isCompilerConfigured(p) {
 				fbProf, hasFB, _ := resolveFallbackProfile(cfg, p)
@@ -6045,6 +6047,9 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		toolDescSlimRes        toolDescSlimResult
 		toolDescSlimDur        time.Duration
 		slimmedToolsRaw        []byte
+		mcpFilterRes           mcpToolFilterResult
+		mcpFilterDur           time.Duration
+		filteredToolsRaw       []byte
 	)
 	if passthroughFastOK {
 		estOrigTotal = ptInsp.reqOrigTokens
@@ -6095,13 +6100,18 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			}
 		}
 		collectPayload := payload
-		if !toolsFast.skipped && dryRun && initialToolsOrig > 0 && (compressToolDescs || slimToolDescs) {
+		if !toolsFast.skipped && dryRun && initialToolsOrig > 0 && (compressToolDescs || slimToolDescs || mcpFilterActive) {
 			dryRunCandidatePayload = make(map[string]any, len(payload))
 			for k, v := range payload {
 				dryRunCandidatePayload[k] = v
 			}
 			dryRunCandidatePayload["tools"] = cloneProxyJSONValue(payload["tools"])
 			collectPayload = dryRunCandidatePayload
+		}
+		if !passthroughMode && !isLocalOnly && mcpFilterActive && initialToolsOrig > 0 && compileCtx.Err() == nil {
+			mcpFilterStart := time.Now()
+			mcpFilterRes = applyMCPToolFilter(compileCtx, collectPayload, adapter.protocol, p.MCPToolPolicy, skipCache, p.TokenEncoding, dryRun, initialToolsOrig)
+			mcpFilterDur = time.Since(mcpFilterStart)
 		}
 		if !passthroughMode && slimToolDescs && initialToolsOrig > 0 && compileCtx.Err() == nil {
 			slimStart := time.Now()
@@ -6129,6 +6139,10 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		if bypassCacheGuard {
 			extractDetail += "；已显式绕过缓存前缀保护（bypass_prefix_cache_guard）"
 			extractEvidence = append(extractEvidence, "cache_guard=bypassed")
+		}
+		if mcpFilterRes.Changed && mcpFilterRes.FilteredCount > 0 {
+			extractDetail += fmt.Sprintf("；MCP 工具过滤移除 %d 项（模式 %s）", mcpFilterRes.FilteredCount, mcpFilterRes.Mode)
+			extractEvidence = append(extractEvidence, fmt.Sprintf("mcp_filter=%s (filtered=%d)", mcpFilterRes.Mode, mcpFilterRes.FilteredCount))
 		}
 		stageTrace.RecordObservation(pipeline.StageObservation{
 			Stage:       pipeline.StageExtractBlocks,
@@ -6222,7 +6236,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			warmMetaForPrune = toolsFast.meta
 		}
 		compactSchemaDescs := compressToolDescs && !handledToolDescs
-		toolsMutatedBeforePrune := blockStats.toolDescMutated || toolDescSlimRes.Changed
+		toolsMutatedBeforePrune := blockStats.toolDescMutated || toolDescSlimRes.Changed || mcpFilterRes.Changed
 		var cachedRedactedLog *cachedToolSchemaRedactedLog
 		if policy.LocalFastPath && compileCtx.Err() == nil {
 			wantToolsLogJSON := len(logIDs) == 0 && (payload["tools"] != nil || toolsFast.skipped)
@@ -6241,13 +6255,13 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 					mutated = true
 					schemaSavedDelta = schemaSaved
 					localFastSavedEst += schemaSaved
-					if !toolDescSlimRes.Changed {
+					if !toolDescSlimRes.Changed && !mcpFilterRes.Changed {
 						pendingRoleSavings = append(pendingRoleSavings, proxyRoleSaving{role: "tools", orig: schemaOrig, saved: schemaSaved})
 					}
 					if wantToolsLogJSON && origToolsJSON != "" && compToolsJSON != "" {
 						logOrigTok := schemaOrig
 						logOrigJSON := origToolsJSON
-						if toolDescSlimRes.Changed && initialToolsOrig > 0 {
+						if (toolDescSlimRes.Changed || mcpFilterRes.Changed) && initialToolsOrig > 0 {
 							logOrigTok = initialToolsOrig
 							if len(rawToolsSpan) > 0 {
 								logOrigJSON = string(rawToolsSpan)
@@ -6269,7 +6283,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 							ElapsedMs:           time.Since(compileStart).Milliseconds(),
 							Strategy:            "local_tool_schema",
 						}
-						if redactedLog != nil && wantRedactedToolsLog && !toolDescSlimRes.Changed {
+						if redactedLog != nil && wantRedactedToolsLog && !toolDescSlimRes.Changed && !mcpFilterRes.Changed {
 							preBody := &redactedLog.liveBody
 							logEntry.Original = preBody.origText
 							logEntry.Compiled = preBody.compText
@@ -6298,14 +6312,14 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 					schemaSavedDelta = schemaSaved
 					localFastSavedEst += schemaSaved
 					if wantToolsLogJSON {
-						if toolDescSlimRes.Changed && len(rawToolsSpan) > 0 {
+						if (toolDescSlimRes.Changed || mcpFilterRes.Changed) && len(rawToolsSpan) > 0 {
 							origToolsJSON = string(rawToolsSpan)
 						} else if origToolsJSON == "" && redactedLog == nil && payload["tools"] != nil {
 							if rawOrigTools, err := marshalProxyValue(payload["tools"]); err == nil && len(rawOrigTools) > 0 {
 								origToolsJSON = string(rawOrigTools)
 							}
 						}
-						if redactedLog != nil && wantRedactedToolsLog && !toolDescSlimRes.Changed {
+						if redactedLog != nil && wantRedactedToolsLog && !toolDescSlimRes.Changed && !mcpFilterRes.Changed {
 							ratio, kind, enc := formatLocalFastRatio(initialToolsOrig, schemaAfterTok, p.TokenEncoding)
 							schemaLogID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
 							preBody := &redactedLog.dryRunBody
@@ -6401,7 +6415,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		// Populate warm toolsHash skip-decode metadata when tools had no cache_control,
 		// no tool description mutated, and either mode is strictly deterministic or zero
 		// tool description blocks qualified for LLM compilation.
-		if !toolsFast.skipped && !slimToolDescs && warmToolsQueryValid && hasToolsSpan && len(rawToolsSpan) > 0 && len(rawToolsSpan) <= maxToolSchemaArtifactRawBytes &&
+		if !toolsFast.skipped && !slimToolDescs && !mcpFilterActive && warmToolsQueryValid && hasToolsSpan && len(rawToolsSpan) > 0 && len(rawToolsSpan) <= maxToolSchemaArtifactRawBytes &&
 			initialToolsOrig > 0 && !toolsMutatedBeforePrune && !toolsHasCacheControl && compileCtx.Err() == nil &&
 			!isToolSchemaCacheProtected(adapter.protocol, payload, skipCache) &&
 			(warmToolsQuery.deterministicOnly || !handledToolDescs) {
@@ -6439,7 +6453,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			finalToolsTok := initialToolsOrig
 			if toolsAfterMeasured {
 				finalToolsTok = schemaAfterTok
-			} else if blockStats.toolDescMutated || toolDescSlimRes.Changed {
+			} else if blockStats.toolDescMutated || toolDescSlimRes.Changed || mcpFilterRes.Changed {
 				finalToolsTok = measureRawToolsTokensContext(compileCtx, toolsTarget, p.TokenEncoding)
 			}
 			if finalToolsTok > initialToolsOrig {
@@ -6453,15 +6467,51 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 				estCompTotal += finalToolsTok
 			}
 			if toolsSaved > 0 {
-				if schemaSavedDelta > 0 || toolDescSlimRes.Changed {
+				if schemaSavedDelta > 0 || toolDescSlimRes.Changed || mcpFilterRes.Changed {
 					origTokens += initialToolsOrig
 				} else {
 					origTokens += min(initialToolsOrig, blockStats.toolDescOrig)
 				}
 				savedTokens += toolsSaved
 			}
+			if mcpFilterRes.Changed && !dryRun {
+				mutated = true
+				if payload["tools"] == nil {
+					blockStats.unpatchableMutation = true
+				}
+			}
+			toolsRoleSavingRecorded := false
+			mcpExtraSaved := 0
+			if mcpFilterRes.Changed && toolsSaved > 0 {
+				mcpExtraSaved = min(mcpFilterRes.TokensSaved, max(0, toolsSaved-schemaSavedDelta))
+				if mcpExtraSaved > 0 {
+					localFastSavedEst += mcpExtraSaved
+				}
+			}
+			if mcpFilterRes.Changed && mcpFilterRes.FilteredCount > 0 {
+				obsMCPSaved := mcpFilterRes.TokensSaved
+				if obsMCPSaved <= 0 {
+					obsMCPSaved = mcpExtraSaved
+				}
+				if !dryRun {
+					if toolsSaved > 0 {
+						pendingRoleSavings = append(pendingRoleSavings, proxyRoleSaving{role: "tools", orig: initialToolsOrig, saved: toolsSaved})
+						toolsRoleSavingRecorded = true
+					}
+					recordRequestLocalCompressObservationWithGuard(compileCtx, mcpFilterDur, "mcp_tool_filter", obsMCPSaved, "mcp_policy_guards", mcpFilterDur)
+					recordRequestBlockReasonWithTokens(compileCtx, "tools", "mcp_tool_filter", telemetry.ReasonAdoptedLocal, fmt.Sprintf("MCP 工具过滤（移除 %d 项，模式 %s）", mcpFilterRes.FilteredCount, mcpFilterRes.Mode), "mcp_policy_guards", initialToolsOrig, obsMCPSaved)
+				} else {
+					recordRequestLocalCompressObservationWithGuard(compileCtx, mcpFilterDur, "mcp_tool_filter", obsMCPSaved, "mcp_policy_guards", mcpFilterDur)
+					recordRequestBlockReasonWithTokens(compileCtx, "tools", "mcp_tool_filter", telemetry.ReasonDryRun, fmt.Sprintf("Dry-Run MCP 工具过滤可省测算（可移除 %d 项，模式 %s）", mcpFilterRes.FilteredCount, mcpFilterRes.Mode), "mcp_policy_guards", initialToolsOrig, obsMCPSaved)
+				}
+			}
+			if mcpFilterRes.Changed && !dryRun && schemaSavedDelta == 0 && !toolDescSlimRes.Changed && !blockStats.toolDescMutated && hasToolsSpan && payload["tools"] != nil {
+				if encodedTools, encErr := marshalProxyValue(payload["tools"]); encErr == nil && len(encodedTools) > 0 {
+					filteredToolsRaw = encodedTools
+				}
+			}
 			if toolDescSlimRes.Changed && toolsSaved > 0 {
-				slimExtraSaved := toolsSaved - schemaSavedDelta
+				slimExtraSaved := toolsSaved - schemaSavedDelta - mcpExtraSaved
 				if slimExtraSaved < 0 {
 					slimExtraSaved = 0
 				}
@@ -6474,7 +6524,10 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 				}
 				if !dryRun {
 					mutated = true
-					pendingRoleSavings = append(pendingRoleSavings, proxyRoleSaving{role: "tools", orig: initialToolsOrig, saved: toolsSaved})
+					if !toolsRoleSavingRecorded {
+						pendingRoleSavings = append(pendingRoleSavings, proxyRoleSaving{role: "tools", orig: initialToolsOrig, saved: toolsSaved})
+						toolsRoleSavingRecorded = true
+					}
 					recordRequestLocalCompressObservationWithGuard(compileCtx, toolDescSlimDur, "local_tool_desc_slim", obsSaved, "local_guards", toolDescSlimDur)
 					recordRequestBlockReasonWithTokens(compileCtx, "tools", "local_tool_desc_slim", telemetry.ReasonAdoptedLocal, fmt.Sprintf("MCP 工具描述确定性瘦身（%d 项，省 %d 字节）", toolDescSlimRes.SlimmedCount, toolDescSlimRes.BytesSaved), "local_guards", toolDescSlimRes.TokensOrig, obsSaved)
 					if schemaSavedDelta == 0 && !blockStats.toolDescMutated && hasToolsSpan && payload["tools"] != nil {
@@ -6527,13 +6580,56 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 					}
 				}
 			}
+			if mcpFilterRes.Changed && mcpFilterRes.FilteredCount > 0 && len(logIDs) == 0 {
+				origToolsJSON := string(rawToolsSpan)
+				if origToolsJSON == "" && payload["tools"] != nil {
+					if rawOrig, encErr := marshalProxyValue(payload["tools"]); encErr == nil {
+						origToolsJSON = string(rawOrig)
+					}
+				}
+				compToolsJSON := origToolsJSON
+				logMode, decision, reason := "dry_run", "dry_run_would_adopt", fmt.Sprintf("Dry-Run 观察模式：MCP 工具过滤（可移除 %d 项，模式 %s）可省 Token，实际已原样转发原文", mcpFilterRes.FilteredCount, mcpFilterRes.Mode)
+				filteredForLog := 0
+				if !dryRun {
+					logMode, decision, reason = "live", "local_fast", fmt.Sprintf("MCP 工具过滤（<1ms，已移除 %d 项，模式 %s），跳过模型往返", mcpFilterRes.FilteredCount, mcpFilterRes.Mode)
+					filteredForLog = mcpFilterRes.FilteredCount
+					if len(filteredToolsRaw) > 0 {
+						compToolsJSON = string(filteredToolsRaw)
+					} else if payload["tools"] == nil {
+						compToolsJSON = "[]"
+					} else if rawComp, encErr := marshalProxyValue(payload["tools"]); encErr == nil {
+						compToolsJSON = string(rawComp)
+					}
+				}
+				if origToolsJSON != "" {
+					ratio, kind, enc := formatLocalFastRatio(initialToolsOrig, finalToolsTok, p.TokenEncoding)
+					mcpFilterLogID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
+					appendProxyLog(ProxyLog{
+						ID: mcpFilterLogID, Timestamp: time.Now().Format("15:04:05"),
+						Protocol: adapter.protocol, Dialect: dialect.Name, Domains: domains, Role: "tools",
+						Mode:                logMode,
+						Original:            origToolsJSON,
+						Compiled:            compToolsJSON,
+						Decision:            decision,
+						Reason:              reason,
+						Ratio:               ratio,
+						MeasurementKind:     kind,
+						MeasurementEncoding: enc,
+						ValidationMethod:    "mcp_policy_guards",
+						ElapsedMs:           time.Since(compileStart).Milliseconds(),
+						Strategy:            "mcp_tool_filter",
+						MCPFilteredTools:    filteredForLog,
+					})
+					logIDs = append(logIDs, mcpFilterLogID)
+				}
+			}
 		}
 		if localFastSavedEst > savedTokens {
 			localFastSavedEst = savedTokens
 		}
 
 		obs = usageTracker.snapshotObservations()
-		usedLocal = usageTracker.usedLocal.Load() || schemaSavedDelta > 0 || mcpListToolsSchemaSaved > 0 || pendingToolCompacted > 0 || (toolDescSlimRes.Changed && toolDescSlimRes.TokensSaved > 0)
+		usedLocal = usageTracker.usedLocal.Load() || schemaSavedDelta > 0 || mcpListToolsSchemaSaved > 0 || pendingToolCompacted > 0 || (toolDescSlimRes.Changed && toolDescSlimRes.TokensSaved > 0) || (mcpFilterRes.Changed && mcpFilterRes.FilteredCount > 0)
 		usedCache = usageTracker.usedCache.Load()
 		usedLLM = obs.llmCompileSucceeded
 		valRejected = usageTracker.valRejected.Load()
@@ -6695,6 +6791,14 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 					vEvidence = []string{"工具 Schema 结构裁剪与字段保护通过", "未运行文本字面量/代码/数字语义审计"}
 				} else {
 					vDetail = "工具 Schema 裁剪结构保护未通过，已保留原定义"
+					vEvidence = append([]string(nil), obs.validationIssues...)
+				}
+			case "mcp_policy_guards":
+				if vStatus == pipeline.StageStatusPassed {
+					vDetail = "MCP 工具过滤策略护栏通过（已保留 builtin、历史已调用与缓存前缀工具）"
+					vEvidence = []string{"MCP 工具过滤策略护栏通过（保留内置工具、历史已调用工具及缓存断点前缀）"}
+				} else {
+					vDetail = "MCP 工具过滤策略护栏未通过，已保留原工具列表"
 					vEvidence = append([]string(nil), obs.validationIssues...)
 				}
 			case "duplicate_backref":
@@ -6891,6 +6995,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		pendingToolDistilled = 0
 		pendingRoleSavings = nil
 		blockStats.warmupAdoptions = nil
+		mcpFilterRes = mcpToolFilterResult{}
 	}
 
 	// Ensure every structured proxy request that proceeds to upstream leaves a visible
@@ -7076,9 +7181,12 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			} else if toolDescSlimRes.Changed && len(slimmedToolsRaw) > 0 {
 				extraSpanBacking[0] = jsonRawSpanPatch{start: toolsSpanStart, end: toolsSpanEnd, encoded: slimmedToolsRaw}
 				extraSpans = extraSpanBacking[:1]
+			} else if mcpFilterRes.Changed && len(filteredToolsRaw) > 0 {
+				extraSpanBacking[0] = jsonRawSpanPatch{start: toolsSpanStart, end: toolsSpanEnd, encoded: filteredToolsRaw}
+				extraSpans = extraSpanBacking[:1]
 			}
 		}
-		if !blockStats.unpatchableMutation && (len(blockStats.patches) > 0 || len(extraSpans) > 0) && ((schemaSavedDelta == 0 && !toolDescSlimRes.Changed) || len(extraSpans) > 0) {
+		if !blockStats.unpatchableMutation && (len(blockStats.patches) > 0 || len(extraSpans) > 0) && ((schemaSavedDelta == 0 && !toolDescSlimRes.Changed && !mcpFilterRes.Changed) || len(extraSpans) > 0) {
 			if patched, patchedPoolBuf, ok := patchJSONRawBodyWithSpansAlloc(rawBody, blockStats.patches, extraSpans, acquireProxyBodyBuf); ok {
 				modifiedBody = patched
 				modifiedBodyPoolBuf = patchedPoolBuf
@@ -7281,6 +7389,9 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			if routeLogName != "" || upstreamFailovers > 0 {
 				applyRouteMetaToProxyLogs(logIDs, routeLogName, upstreamFailovers)
 			}
+			if !dryRun && !passthroughMode && !budgetExceeded && mcpFilterRes.FilteredCount > 0 {
+				applyMCPFilterMetaToProxyLogs(logIDs, mcpFilterRes.FilteredCount)
+			}
 			if probeCap != nil {
 				probeCap.mu.Lock()
 				probeCap.completed = true
@@ -7440,6 +7551,12 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	}
 	if bypassCacheGuard {
 		setDiagnosticHeader(w.Header(), "X-Babel-Cache-Guard", "bypassed")
+	}
+	if !dryRun && !passthroughMode && !budgetExceeded && mcpFilterRes.FilteredCount > 0 {
+		setDiagnosticHeader(w.Header(), "X-Babel-MCP-Filtered-Tools", strconv.Itoa(mcpFilterRes.FilteredCount))
+		if deferredHeader := sanitizeMCPDeferredServersHeader(mcpFilterRes.DeferredServers); deferredHeader != "" {
+			setDiagnosticHeader(w.Header(), "X-Babel-MCP-Deferred-Servers", deferredHeader)
+		}
 	}
 	if reqOrigTokens > 0 {
 		setDiagnosticHeader(w.Header(), "X-Babel-Request-Original-Tokens", strconv.Itoa(reqOrigTokens))
