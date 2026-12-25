@@ -105,8 +105,20 @@ describe('MCPToolFilterSection', () => {
     const applied = vi.fn();
     render(<StatefulHarness onApply={applied} strategyPreset="local_only" />);
 
+    // Dynamic mode group uses flat grid (no outer card wrapper) with bordered inactive options
+    const modeGroup = screen.getByTestId('mcp-dynamic-mode-group');
+    const modeGroupClasses = modeGroup.className.split(/\s+/);
+    expect(modeGroupClasses).toEqual(expect.arrayContaining(['grid', 'grid-cols-1', 'gap-1.5', 'sm:grid-cols-3']));
+    expect(modeGroupClasses).not.toContain('border');
+    expect(modeGroupClasses).not.toContain('bg-[var(--bg-inset)]');
+    expect(modeGroupClasses).not.toContain('p-1');
+
     // Default off hides max_dynamic_tools input
-    expect(screen.getByTestId('mcp-dynamic-mode-off')).toHaveAttribute('aria-pressed', 'true');
+    const offBtn = screen.getByTestId('mcp-dynamic-mode-off');
+    const monotonicBtn = screen.getByTestId('mcp-dynamic-mode-monotonic');
+    expect(offBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(monotonicBtn.className).toContain('border-[var(--border-hairline)]');
+    expect(monotonicBtn.className).toContain('bg-[var(--bg-inset)]');
     expect(screen.queryByTestId('mcp-max-dynamic-tools-row')).not.toBeInTheDocument();
 
     // Safety boundary hint explains local_only/passthrough & already-called tool protection
