@@ -147,14 +147,17 @@ type (
 )
 
 type CompileResp struct {
-	Compiled   string           `json:"compiled"`
-	Dialect    string           `json:"dialect"`
-	Audit      string           `json:"audit,omitempty"`
-	CacheHit   bool             `json:"cache_hit"`
-	Strategy   string           `json:"strategy,omitempty"`
-	Reason     string           `json:"reason,omitempty"`
-	ElapsedMs  int64            `json:"elapsed_ms"`
-	Validation ValidationResult `json:"validation"`
+	Compiled       string           `json:"compiled"`
+	Dialect        string           `json:"dialect"`
+	Audit          string           `json:"audit,omitempty"`
+	CacheHit       bool             `json:"cache_hit"`
+	Strategy       string           `json:"strategy,omitempty"`
+	Reason         string           `json:"reason,omitempty"`
+	ElapsedMs      int64            `json:"elapsed_ms"`
+	AdoptedChunks  int              `json:"adopted_chunks,omitempty"`
+	FallbackChunks int              `json:"fallback_chunks,omitempty"`
+	TotalChunks    int              `json:"total_chunks,omitempty"`
+	Validation     ValidationResult `json:"validation"`
 	Stats      struct {
 		OriginalChars       int    `json:"original_chars"`
 		CompiledChars       int    `json:"compiled_chars"`

@@ -739,7 +739,16 @@ func autoFallbackCompileResp(req CompileReq, p Profile, out CompileResp) Compile
 		out.Reason = reason
 		out.Validation = newValidation("passed", "local_fast")
 		out.Audit = validationSummary(out.Validation)
+		if out.TotalChunks > 0 {
+			out.AdoptedChunks = 0
+			out.FallbackChunks = out.TotalChunks
+		}
 		return out
+	}
+	if out.TotalChunks > 0 {
+		fallback.AdoptedChunks = 0
+		fallback.FallbackChunks = out.TotalChunks
+		fallback.TotalChunks = out.TotalChunks
 	}
 	return fallback
 }
@@ -903,13 +912,22 @@ func doCompileContext(ctx context.Context, req CompileReq) (CompileResp, error) 
 		}
 		var compiled string
 		var genErr error
+		var chunkRes parallelChunkPartialResult
+		usedPartialChunks := false
 		strategy := "llm_compile"
 		tGen := time.Now()
 		if chunkPlan.shouldChunk {
 			strategy = "llm_parallel"
-			compiled, genErr = runParallelChunkGenerationWithOptions(generationContext, p, dialect, req.Text, chunkPlan.selectChunks(), true, req.NoCache, chunkStreamHooks{})
-			if genErr == nil {
-				compiled, genErr = enforceBabelStructureContract(generationContext, p, dialect, req.Text, compiled, "")
+			chunks := chunkPlan.selectChunks()
+			if len(chunks) >= 2 {
+				usedPartialChunks = true
+				chunkRes, genErr = runParallelChunkGenerationPartial(generationContext, req, p, dialect, chunks, chunkStreamHooks{})
+				compiled = chunkRes.Compiled
+				if genErr == nil && chunkRes.AllGenerated && chunkRes.AdoptedChunks == chunkRes.TotalChunks {
+					compiled, genErr = enforceBabelStructureContract(generationContext, p, dialect, req.Text, compiled, "")
+				}
+			} else {
+				compiled, genErr = generateBabelCandidate(generationContext, p, dialect, req.Text)
 			}
 		} else {
 			compiled, genErr = generateBabelCandidate(generationContext, p, dialect, req.Text)
@@ -924,13 +942,20 @@ func doCompileContext(ctx context.Context, req CompileReq) (CompileResp, error) 
 		}
 		recordRequestLLMCompileObservation(generationContext, time.Since(tGen), isFallbackCall, effectiveCompilerProfile(p).Model, genErr == nil && strings.TrimSpace(compiled) != "", llmErrDetail)
 		out := CompileResp{Compiled: compiled, Dialect: dialect.Name, Strategy: strategy}
+		if usedPartialChunks {
+			out.AdoptedChunks = chunkRes.AdoptedChunks
+			out.FallbackChunks = chunkRes.FallbackChunks
+			out.TotalChunks = chunkRes.TotalChunks
+			out.Reason = chunkRes.Reason
+		}
 		if genErr != nil {
 			return out, genErr
 		}
 		if err := generationContext.Err(); err != nil {
 			return out, err
 		}
-		if !req.NoCache {
+		canCacheWholeDoc := !req.NoCache && (!usedPartialChunks || (chunkRes.AllGenerated && chunkRes.AdoptedChunks == chunkRes.TotalChunks))
+		if canCacheWholeDoc && strings.TrimSpace(compiled) != "" {
 			now := time.Now()
 			cacheMutex.Lock()
 			setDiskCacheEntryLocked(cacheKey, CacheEntry{Compiled: compiled, Model: p.Model, Mode: dialect.Name,

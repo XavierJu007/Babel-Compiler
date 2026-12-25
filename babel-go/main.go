@@ -205,6 +205,8 @@ var cliKnownSubcommands = []string{
 	"service",
 	"doctor",
 	"analyze",
+	"prewarm",
+	"eval",
 	"update",
 	"daemons",
 }
@@ -367,6 +369,10 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 		return runCLIDoctor(rest[1:], stdout, stderr)
 	case "analyze":
 		return runCLIAnalyze(rest[1:], stdin, stdinIsTTY, stdout, stderr)
+	case "prewarm":
+		return runCLIPrewarm(rest[1:], stdout, stderr)
+	case "eval":
+		return runCLIEval(rest[1:], stdin, stdinIsTTY, stdout, stderr)
 	}
 
 	if !strings.HasPrefix(rest[0], "-") && !strings.ContainsAny(rest[0], " \t\r\n") {
@@ -1714,6 +1720,8 @@ func printRootHelp(stdout, stderr io.Writer) {
 			entries: []helpEntry{
 				{"doctor", "只读体检配置、密钥引用、缓存、代理与版本状态", "Read-only health check for config, keys, cache, proxy & updates"},
 				{"analyze", "零 LLM 分析 Token 构成、本地压缩潜力与推荐领域", "Zero-LLM token breakdown, lossless headroom & domain suggestions"},
+				{"prewarm", "预编译工作区提示词文件以填充持久化缓存（消除首轮冷启动）", "Precompile workspace prompt files into persistent cache (eliminates Turn-1 cold miss)"},
+				{"eval", "运行原文 vs 压缩提示词 A/B 保真对比（支持 --live 上游双臂实测）", "Run Original vs Compiled prompt A/B fidelity eval (--live for 2-arm upstream test)"},
 				{"config", "查看或修改配置与方案（show / path / set / profiles / domains）", "Inspect or update config & profiles (show / path / set / profiles / domains)"},
 				{"cache", "查看或清空编译与校验缓存（stats / clear）", "Inspect or clear compile & validation caches (stats / clear)"},
 				{"upgrade", "检查并自动升级 Babel 到最新版本（别名 update / --update）", "Self-update Babel binary to latest release (alias update / --update)"},
@@ -1979,6 +1987,48 @@ func printSubcommandHelp(topic string, stdout, stderr io.Writer) bool {
 				{"-json", cliText("输出 JSON 报告", "Output JSON report")},
 			},
 			[]string{"babel analyze -f prompt.md", "babel analyze -glob 'prompts/**/*.md' -json"},
+		)
+		return true
+	case "prewarm":
+		printTopic(
+			"babel prewarm [files...] [flags]",
+			"预编译工作区提示词文件并写入持久化磁盘缓存，消除代理首轮冷透传。",
+			"Precompile workspace prompt files into the persistent compile cache to eliminate Turn-1 cold passthrough.",
+			[][2]string{
+				{"--profile <name>", cliText("指定编译配置方案名称", "Compiler profile name")},
+				{"--domain <name>", cliText("领域（如 code、general、auto、coding-agent；默认 auto）", "Domain(s): code, general, auto, coding-agent (default: auto)")},
+				{"--dry-run", cliText("仅扫描文件与检查缓存状态，不调用编译模型", "Discover files and inspect cache hits without calling LLM")},
+				{"--max-files <N>", cliText("最多处理文件数（默认 16，上限 128）", "Maximum files to process (default 16, max 128)")},
+				{"--json", cliText("输出结构化 JSON 摘要", "Output structured JSON summary")},
+			},
+			[]string{
+				"babel prewarm",
+				"babel prewarm --dry-run --json",
+				"babel prewarm --domain code AGENTS.md CLAUDE.md",
+			},
+		)
+		return true
+	case "eval":
+		printTopic(
+			"babel eval [--live] --file <prompt.md> [--question <q>] [flags]",
+			"运行原文与压缩后提示词的 A/B 保真对比（--live 模式向 Role-1 上游发双臂独立请求，绝不借用编译模型 Key）。",
+			"Run Original vs Compiled A/B fidelity comparison (--live sends two independent Role-1 upstream requests; never borrows compiler key).",
+			[][2]string{
+				{"--live", cliText("向上游发送原文/压缩双臂请求，测算回复重合度与净美元差额", "Run live 2-arm upstream comparison and compute overlap & net USD delta")},
+				{"--file, -f <path>", cliText("待评估提示词文件路径（也可通过管道传入 stdin）", "Prompt file to evaluate (or pipe stdin)")},
+				{"--question, -q <text>", cliText("同时发给原文臂与压缩臂的测试问题", "Question sent to both Original and Compiled arms")},
+				{"--profile <name>", cliText("指定 Role-2 编译方案名称", "Role-2 compiler profile name")},
+				{"--domain <name>", cliText("领域（如 code、general、auto）", "Domain(s): code, general, auto")},
+				{"--upstream-protocol <p>", cliText("Role-1 上游协议：openai | anthropic | gemini", "Role-1 upstream protocol: openai | anthropic | gemini")},
+				{"--upstream-url <url>", cliText("Role-1 上游地址覆盖", "Role-1 upstream base URL override")},
+				{"--upstream-model <m>", cliText("Role-1 上游模型名称", "Role-1 upstream model name")},
+				{"--upstream-key-env <VAR>", cliText("读取 Role-1 上游 Key 的环境变量名（默认 BABEL_EVAL_UPSTREAM_KEY）", "Env var name holding Role-1 upstream key (default BABEL_EVAL_UPSTREAM_KEY)")},
+				{"--json", cliText("输出结构化 JSON 对比结果", "Output structured JSON result")},
+			},
+			[]string{
+				"babel eval --file CLAUDE.md --json",
+				"BABEL_EVAL_UPSTREAM_KEY=$OPENAI_API_KEY babel eval --live --file CLAUDE.md --question 'List all forbidden git commands'",
+			},
 		)
 		return true
 	case "service":
