@@ -108,6 +108,11 @@ function formatLatencyMs(ms?: number): string {
   return `${Math.round(ms)} ms`;
 }
 
+function isValidationRejected(status?: string): boolean {
+  const norm = String(status || '').toLowerCase();
+  return norm === 'failed' || norm === 'error';
+}
+
 function validationBadgeMeta(status?: string): { tone: StatusTone; label: string } {
   const norm = String(status || '').toLowerCase();
   if (norm === 'passed') return { tone: 'ok', label: '语义校验通过' };
@@ -262,11 +267,20 @@ export default function ABComparePanel({
 
       setResult(resp);
       setEvaluatedSnapshot({ text: promptText, question: trimmedQuestion });
+      const rejected = isValidationRejected(resp.validation?.status);
       if (resp.upstream_error) {
         pushToast({
           tone: 'warn',
-          title: '编译已完成，但上游 A/B 调用失败',
+          title: rejected ? '编译候选未通过校验门禁，且上游 A/B 调用失败' : '编译已完成，但上游 A/B 调用失败',
           description: resp.upstream_error,
+        });
+      } else if (rejected) {
+        pushToast({
+          tone: 'warn',
+          title: '编译候选未通过校验门禁，请查看右侧问题明细',
+          description: resp.upstream_ran
+            ? `0 tok（候选未采纳）· 重合度 ${formatOverlapScorePct(resp.overlap_score)} · ${resp.compile_ms} ms`
+            : `0 tok（候选未采纳）· ${resp.compile_ms} ms`,
         });
       } else if (resp.upstream_ran) {
         pushToast({
@@ -371,6 +385,7 @@ export default function ABComparePanel({
       ? Math.round(result.comp_latency_ms - result.orig_latency_ms)
       : null;
 
+  const isRejectedCompile = isValidationRejected(result?.validation?.status);
   const validationMeta = validationBadgeMeta(result?.validation?.status);
 
   const safeSavedPct =
@@ -677,20 +692,29 @@ export default function ABComparePanel({
           <section className="babel-hairline-panel overflow-hidden" aria-label="A/B 评测指标汇总">
             <div className="grid grid-cols-1 divide-y divide-[var(--border-hairline)] sm:grid-cols-2 sm:divide-x sm:divide-y-0 lg:grid-cols-4">
               <div className="space-y-1 p-3 font-mono text-xs tabular-nums">
-                <div className="font-sans text-xs text-[var(--text-muted)]">Token 压缩效果</div>
+                <div className="font-sans text-xs text-[var(--text-muted)]">
+                  {isRejectedCompile ? '原文 / 候选 Token' : 'Token 压缩效果'}
+                </div>
                 <div className="text-sm font-semibold text-[var(--text-primary)]">
-                  {formatExactTokens(result.orig_tokens)} → {formatExactTokens(result.comp_tokens)} tok
+                  {isRejectedCompile
+                    ? `${formatExactTokens(result.orig_tokens)} / 候选 ${formatExactTokens(result.comp_tokens)} tok`
+                    : `${formatExactTokens(result.orig_tokens)} → ${formatExactTokens(result.comp_tokens)} tok`}
                 </div>
                 <div
+                  data-testid="ab-token-savings"
                   className={
-                    result.saved_tokens > 0
-                      ? 'font-semibold text-[var(--status-ok)]'
-                      : 'text-[var(--text-secondary)]'
+                    isRejectedCompile
+                      ? 'text-[var(--text-muted)]'
+                      : result.saved_tokens > 0
+                        ? 'font-semibold text-[var(--status-ok)]'
+                        : 'text-[var(--text-secondary)]'
                   }
                 >
-                  {result.saved_tokens > 0
-                    ? `省 ${formatExactTokens(result.saved_tokens)} tok (${safeSavedPct.toFixed(1)}%)`
-                    : `0 tok (${safeSavedPct.toFixed(1)}%)`}
+                  {isRejectedCompile
+                    ? '0 tok（候选未通过门禁，未采纳）'
+                    : result.saved_tokens > 0
+                      ? `省 ${formatExactTokens(result.saved_tokens)} tok (${safeSavedPct.toFixed(1)}%)`
+                      : `0 tok (${safeSavedPct.toFixed(1)}%)`}
                 </div>
               </div>
 
@@ -746,9 +770,11 @@ export default function ABComparePanel({
                         <span
                           data-testid="ab-net-usd-delta"
                           className={
-                            result.net_usd_delta >= 0
-                              ? 'text-[var(--status-ok)]'
-                              : 'text-[var(--status-warn)]'
+                            isRejectedCompile
+                              ? 'text-[var(--text-muted)]'
+                              : result.net_usd_delta >= 0
+                                ? 'text-[var(--status-ok)]'
+                                : 'text-[var(--status-warn)]'
                           }
                         >
                           净差额 {result.net_usd_delta >= 0 ? '+' : ''}
@@ -802,7 +828,9 @@ export default function ABComparePanel({
                   Prompt 压缩前后对照
                 </span>
                 <span className="font-mono text-xs text-[var(--text-muted)] tabular-nums">
-                  {formatExactTokens(result.orig_tokens)} → {formatExactTokens(result.comp_tokens)} tok
+                  {isRejectedCompile
+                    ? `${formatExactTokens(result.orig_tokens)} / 候选 ${formatExactTokens(result.comp_tokens)} tok`
+                    : `${formatExactTokens(result.orig_tokens)} → ${formatExactTokens(result.comp_tokens)} tok`}
                 </span>
               </div>
 
@@ -859,7 +887,11 @@ export default function ABComparePanel({
                 original={result.original}
                 compiled={result.compiled}
                 originalLabel={`Arm A · 原文 Prompt (${formatExactTokens(result.orig_tokens)} tok)`}
-                compiledLabel={`Arm B · 巴别语压缩 (${formatExactTokens(result.comp_tokens)} tok)`}
+                compiledLabel={
+                  isRejectedCompile
+                    ? `Arm B · 未采纳候选 (${formatExactTokens(result.comp_tokens)} tok)`
+                    : `Arm B · 巴别语压缩 (${formatExactTokens(result.comp_tokens)} tok)`
+                }
                 className="!border-0 !rounded-none !bg-[var(--bg-inset)]"
               />
             ) : (
@@ -874,7 +906,9 @@ export default function ABComparePanel({
                 </div>
                 <div className="min-w-0">
                   <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-inset)] px-3 py-1.5 font-mono text-xs text-[var(--text-muted)]">
-                    Arm B · 巴别语压缩（{formatExactTokens(result.comp_tokens)} tok）
+                    {isRejectedCompile
+                      ? `Arm B · 未采纳候选（${formatExactTokens(result.comp_tokens)} tok）`
+                      : `Arm B · 巴别语压缩（${formatExactTokens(result.comp_tokens)} tok）`}
                   </div>
                   <pre className="m-0 max-h-72 overflow-auto bg-[var(--bg-inset)] p-3 font-mono text-xs leading-relaxed text-[var(--text-primary)] whitespace-pre-wrap break-words">
                     {result.compiled}

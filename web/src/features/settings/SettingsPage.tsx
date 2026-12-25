@@ -976,8 +976,10 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
 
           {/* Footer Save Bar */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-3">
-            <div className="flex flex-wrap items-center gap-2 font-mono text-xs text-[var(--text-muted)]">
-              <span>配置文件：{config?.config_path || '~/.babel_config.json'}</span>
+            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2 font-mono text-xs text-[var(--text-muted)]">
+              <span data-testid="settings-config-path" className="min-w-0 break-all">
+                配置文件：{config?.config_path || '~/.babel_config.json'}
+              </span>
               {health?.update_check?.update_available && health.update_check.latest_version && (
                 <span
                   data-testid="settings-update-hint"

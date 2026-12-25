@@ -211,4 +211,79 @@ describe('ABComparePanel', () => {
       expect(screen.queryByRole('button', { name: '停止评测' })).not.toBeInTheDocument();
     });
   });
+
+  it('renders neutral rejected KPI and warning toast when validation.status === "failed"', async () => {
+    const failedCompileOnly: ABEvalResponse = {
+      original: 'You MUST NEVER log secrets.\nAlways verify --config before saving.',
+      compiled: 'short dropped candidate',
+      orig_tokens: 190,
+      comp_tokens: 15,
+      saved_tokens: 175,
+      saved_pct: 92.1,
+      compile_ms: 140,
+      validation: {
+        status: 'failed',
+        method: 'literal_guard',
+        summary: '丢失硬约束 --config',
+        issues: ['missing literal: --config'],
+      },
+      upstream_ran: false,
+    };
+
+    const failedWithUpstream: ABEvalResponse = {
+      ...failedCompileOnly,
+      upstream_ran: true,
+      orig_reply: 'Always verify --config.',
+      comp_reply: 'No constraint found.',
+      orig_latency_ms: 600,
+      comp_latency_ms: 520,
+      overlap_score: 0.32,
+      net_usd_delta: 0.00042,
+    };
+
+    vi.spyOn(apiClient, 'compileABEval')
+      .mockResolvedValueOnce(failedCompileOnly)
+      .mockResolvedValueOnce(failedWithUpstream);
+
+    render(
+      <ToastProvider>
+        <ABComparePanel
+          health={MOCK_HEALTH}
+          profileName="main"
+          initialText={'You MUST NEVER log secrets.\nAlways verify --config before saving.'}
+        />
+      </ToastProvider>,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: '开始 A/B 保真对比' }));
+
+    const results = await screen.findByTestId('ab-eval-results');
+    expect(results).toHaveTextContent('原文 / 候选 Token');
+    expect(results).toHaveTextContent('190 / 候选 15 tok');
+    expect(results).toHaveTextContent('校验未通过');
+    expect(results).toHaveTextContent('missing literal: --config');
+    expect(results).toHaveTextContent('Arm B · 未采纳候选（15 tok）');
+    expect(results).not.toHaveTextContent('省 175 tok');
+
+    const savingsCell = screen.getByTestId('ab-token-savings');
+    expect(savingsCell).toHaveTextContent('0 tok（候选未通过门禁，未采纳）');
+    expect(savingsCell.className).toContain('text-[var(--text-muted)]');
+    expect(savingsCell.className).not.toContain('text-[var(--status-ok)]');
+
+    const toastHeading = screen.getByText('编译候选未通过校验门禁，请查看右侧问题明细');
+    const toastCard = toastHeading.closest('[role="status"]');
+    expect(toastCard).not.toBeNull();
+    expect(toastCard?.className).toContain('border-[var(--status-warn)]');
+    expect(screen.queryByText('A/B 编译评测完成')).not.toBeInTheDocument();
+
+    // Even when live upstream ran, failed gate keeps neutral KPI/net-delta and warning toast
+    fireEvent.click(screen.getByRole('button', { name: '开始 A/B 保真对比' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('ab-overlap-score')).toHaveTextContent('重合度 32.0%');
+    });
+    expect(screen.getByTestId('ab-token-savings')).toHaveTextContent('0 tok（候选未通过门禁，未采纳）');
+    expect(screen.getByTestId('ab-net-usd-delta').className).toContain('text-[var(--text-muted)]');
+    expect(screen.getByTestId('ab-net-usd-delta').className).not.toContain('text-[var(--status-ok)]');
+    expect(screen.queryByText('真实 A/B 保真对比完成')).not.toBeInTheDocument();
+  });
 });
