@@ -580,6 +580,9 @@ func evidenceHasCompatiblePermissionClause(evidence, action, normSubject string,
 		rawBody := ExtractModalClauseBody(after)
 		matched, hasTrailingCond := permissionBodyMatchesAction(rawBody, action)
 		if matched {
+			if !hasTrailingCond && hasPostCommaConditionCue(after) {
+				hasTrailingCond = true
+			}
 			scopeEnd := i
 			if isPassive {
 				scopeEnd = trimTrailingPassiveAuxOffset(evidence, i)
@@ -799,4 +802,63 @@ func permissionBodyMatchesAction(rawBody, action string) (matched, hasTrailingCo
 		}
 	}
 	return false, false
+}
+
+func hasLeadingASCIIWord(s, lowerWord string) bool {
+	if !HasASCIIFoldAt(s, 0, lowerWord) {
+		return false
+	}
+	return len(s) == len(lowerWord) || !IsASCIIIdentifier(s[len(lowerWord)])
+}
+
+func hasLeadingASCIIWords2(s, w1, w2 string) bool {
+	if !HasASCIIFoldAt(s, 0, w1) {
+		return false
+	}
+	i := len(w1)
+	if i >= len(s) || !IsRE2Space(s[i]) {
+		return false
+	}
+	for i < len(s) && IsRE2Space(s[i]) {
+		i++
+	}
+	return HasASCIIFoldAt(s, i, w2) && (i+len(w2) == len(s) || !IsASCIIIdentifier(s[i+len(w2)]))
+}
+
+func hasPostCommaConditionCue(after string) bool {
+	stop := strings.IndexAny(after, "，,。;；\n\r！？")
+	if stop < 0 {
+		return false
+	}
+	r, w := utf8.DecodeRuneInString(after[stop:])
+	if r != ',' && r != '，' {
+		return false
+	}
+	rem := after[stop+w:]
+	if sentEnd := strings.IndexAny(rem, "。;；\n\r！？"); sentEnd >= 0 {
+		rem = rem[:sentEnd]
+	}
+	trimmed := strings.TrimSpace(rem)
+	if trimmed == "" {
+		return false
+	}
+	if trimmed[0] < utf8.RuneSelf {
+		if hasLeadingASCIIWords2(trimmed, "only", "if") ||
+			hasLeadingASCIIWords2(trimmed, "only", "when") ||
+			hasLeadingASCIIWords2(trimmed, "in", "case") {
+			return true
+		}
+		for _, kw := range []string{"if", "when", "unless", "provided", "once", "after", "upon", "except", "but", "however"} {
+			if hasLeadingASCIIWord(trimmed, kw) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, prefix := range []string{"仅", "但", "不过", "除非", "前提", "条件", "如果", "若", "当", "须", "需", "经"} {
+		if strings.HasPrefix(trimmed, prefix) {
+			return true
+		}
+	}
+	return false
 }
