@@ -137,6 +137,64 @@ export interface StrategyPresetOption {
   policy?: Partial<ProxySpeedSummary>;
 }
 
+export interface SafeUpstreamRouteTarget {
+  url: string;
+  model_rewrite?: string;
+  api_key_configured?: boolean;
+  api_key_masked?: string;
+  api_key_source?: 'env' | 'inline' | 'client_passthrough' | string;
+  api_key_env_ref?: string;
+}
+
+export interface SafeUpstreamRoute {
+  id: string;
+  name: string;
+  protocol: 'openai' | 'anthropic' | 'gemini' | 'responses' | '*' | string;
+  model_pattern: string;
+  primary: SafeUpstreamRouteTarget;
+  fallbacks?: SafeUpstreamRouteTarget[];
+  enabled: boolean;
+}
+
+export interface UpstreamRouteTargetInput {
+  url: string;
+  api_key?: string;
+  keep_existing_api_key?: boolean;
+  clear_api_key?: boolean;
+  model_rewrite?: string;
+}
+
+export interface UpstreamRouteInput {
+  id: string;
+  name: string;
+  protocol: string;
+  model_pattern: string;
+  primary: UpstreamRouteTargetInput;
+  fallbacks?: UpstreamRouteTargetInput[];
+  enabled: boolean;
+}
+
+export interface RouteTestRequest {
+  protocol: string;
+  model: string;
+  profile?: string;
+  upstream_routes?: UpstreamRouteInput[];
+}
+
+export interface RouteTestCandidate {
+  url: string;
+  model_rewrite?: string;
+  auth_mode: 'client_passthrough' | 'route_env' | 'route_inline' | string;
+  role: 'primary' | 'fallback' | string;
+}
+
+export interface RouteTestResponse {
+  matched: boolean;
+  route_id?: string;
+  route_name: string;
+  candidates: RouteTestCandidate[];
+}
+
 export interface SafeProfile {
   name: string;
   api_key_masked: string;
@@ -147,6 +205,7 @@ export interface SafeProfile {
   upstream_openai: string;
   upstream_anthropic: string;
   upstream_gemini: string;
+  upstream_routes?: SafeUpstreamRoute[];
   token_encoding: string;
   validation_mode: ValidationMode | string;
   reader_profile: string;
@@ -193,6 +252,7 @@ export interface ConfigSaveRequest {
   upstream_openai?: string;
   upstream_anthropic?: string;
   upstream_gemini?: string;
+  upstream_routes?: UpstreamRouteInput[];
   token_encoding?: string;
   validation_mode?: string;
   reader_profile?: string;
@@ -850,6 +910,8 @@ export interface ProxyLog {
   redacted: boolean;
   real_prompt_tokens?: number;
   upstream_status?: number;
+  upstream_route?: string;
+  upstream_failovers?: number;
   upstream_cached_tokens?: number;
   upstream_cache_creation_tokens?: number;
   est_orig_tokens?: number;
@@ -1059,6 +1121,8 @@ export interface AuditHistoryEntry {
   strategy?: string;
   validation_method?: string;
   upstream_status?: number;
+  upstream_route?: string;
+  upstream_failovers?: number;
   elapsed_ms?: number;
   cache_hit?: boolean;
   redacted?: boolean;
@@ -1328,6 +1392,56 @@ export interface LedgerEntry {
   potential_gross_saved_usd?: number | null;
   potential_net_saved_usd?: number | null;
   precision?: 'exact' | 'estimated' | string;
+}
+
+export interface XRayComposition {
+  system_prompt: number;
+  tool_schemas: number;
+  file_reads: number;
+  shell_logs: number;
+  conversation: number;
+}
+
+export interface XRayMCPServer {
+  server: string;
+  defined_tools: number;
+  called_tools: number;
+  unused_tools: number;
+  call_count: number;
+  avg_tokens_per_turn: number;
+  total_tokens: number;
+  wasted_tokens: number;
+  is_zombie: boolean;
+}
+
+export interface XRayFileHotspot {
+  path: string;
+  read_count: number;
+  total_tokens: number;
+  saved_tokens: number;
+  remaining_tokens: number;
+}
+
+export interface XRayRecommendation {
+  id: string;
+  severity: 'high' | 'medium' | 'low' | string;
+  category: string;
+  title: string;
+  detail: string;
+  est_saved_tokens_per_turn: number;
+  action_command?: string;
+}
+
+export interface XRayReport {
+  range: string;
+  requests_analyzed: number;
+  total_tokens: number;
+  saved_tokens: number;
+  composition: XRayComposition;
+  mcp_servers: XRayMCPServer[];
+  file_hotspots: XRayFileHotspot[];
+  recommendations: XRayRecommendation[];
+  updated_at: string;
 }
 
 export interface LedgerResponse {

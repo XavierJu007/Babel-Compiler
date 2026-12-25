@@ -22,6 +22,7 @@ import {
   validateAdaptiveBudgetTokens,
   type ProxyPolicyControlDraft,
 } from '../../components/settings/ProxyPolicyControlsSection';
+import UpstreamRoutesSection from '../../components/settings/UpstreamRoutesSection';
 import Button from '../../components/ui/Button';
 import ConfirmDialog from '../../components/ui/ConfirmDialog';
 import Skeleton from '../../components/ui/Skeleton';
@@ -41,7 +42,9 @@ import UpstreamSettings from './sections/UpstreamSettings';
 import VerificationSettings from './sections/VerificationSettings';
 import {
   createEmptyDraft,
+  duplicateRouteDraftsForNewProfile,
   profileToDraft,
+  routeDraftToInput,
   type ProfileDraft,
 } from './useSettingsDraft';
 
@@ -305,6 +308,8 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
       apiKey: '',
       hasSavedKey: false,
       apiKeyMasked: '',
+      upstreamRoutes: duplicateRouteDraftsForNewProfile(prev.upstreamRoutes),
+      upstreamRoutesTouched: prev.upstreamRoutes.length > 0,
       fallbackProfile: prev.fallbackProfile === candidate ? '' : prev.fallbackProfile,
     }));
     setProfileDirty(true);
@@ -577,6 +582,9 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
         upstream_openai: draft.upstreamOpenAI.trim(),
         upstream_anthropic: draft.upstreamAnthropic.trim(),
         upstream_gemini: draft.upstreamGemini.trim(),
+        ...(draft.upstreamRoutesTouched || draft.upstreamRoutes.length > 0
+          ? { upstream_routes: draft.upstreamRoutes.map(routeDraftToInput) }
+          : {}),
         token_encoding: draft.tokenEncoding || 'estimate',
         validation_mode: draft.validationMode || 'compare',
         reader_profile: draft.readerProfile.trim(),
@@ -872,6 +880,20 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
             onUpdateDraft={updateDraft}
             onTestUpstream={(proto) => void handleTestUpstream(proto)}
             onRefreshHealth={onRefreshHealth}
+          />
+
+          <UpstreamRoutesSection
+            key={selectedProfile || '__new_profile__'}
+            routes={draft.upstreamRoutes}
+            profileName={draft.profileName}
+            isOffline={isOffline}
+            isSubmitting={isSubmitting}
+            onChangeRoutes={(nextRoutes) =>
+              updateDraft({
+                upstreamRoutes: nextRoutes,
+                upstreamRoutesTouched: true,
+              })
+            }
           />
 
           <CompilerSettings

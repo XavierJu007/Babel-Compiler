@@ -839,4 +839,115 @@ describe('api/client', () => {
       expected_policy_revision: 8,
     });
   });
+
+  it('calls Milestone 2 GET /api/xray (with ETag/304 reuse) and POST /api/routes/test with auth headers', async () => {
+    setBabelAuthToken('tok-m2-auth');
+
+    const xrayPayload = {
+      range: '24h',
+      requests_analyzed: 14,
+      total_tokens: 84000,
+      saved_tokens: 21000,
+      composition: {
+        system_prompt: 12000,
+        tool_schemas: 32000,
+        file_reads: 18000,
+        shell_logs: 10000,
+        conversation: 12000,
+      },
+      mcp_servers: [],
+      file_hotspots: [],
+      recommendations: [],
+      updated_at: '2026-12-25T10:00:00Z',
+    };
+
+    const routeTestPayload = {
+      matched: true,
+      route_id: 'claude-primary',
+      route_name: 'Claude 主备线',
+      candidates: [
+        {
+          url: 'https://api.anthropic.com',
+          auth_mode: 'client_passthrough',
+          role: 'primary',
+        },
+        {
+          url: 'https://relay.example.com',
+          model_rewrite: 'anthropic/claude-sonnet-4',
+          auth_mode: 'route_env',
+          role: 'fallback',
+        },
+      ],
+    };
+
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(xrayPayload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', ETag: 'W/"xray-24h-v1"' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 304,
+          headers: { ETag: 'W/"xray-24h-v1"' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(routeTestPayload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+
+    const xray1 = await apiClient.getXRay('24h');
+    expect(xray1).toEqual(xrayPayload);
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/xray?range=24h');
+    expect((fetchMock.mock.calls[0]?.[1]?.headers as Record<string, string>)['X-Babel-Auth-Token']).toBe('tok-m2-auth');
+
+    const xray2 = await apiClient.getXRay('24h');
+    expect(xray2).toEqual(xrayPayload);
+    expect((fetchMock.mock.calls[1]?.[1]?.headers as Record<string, string>)['If-None-Match']).toBe('W/"xray-24h-v1"');
+
+    const controller = new AbortController();
+    const routeRes = await apiClient.testRoutes(
+      {
+        protocol: 'anthropic',
+        model: 'claude-sonnet-4',
+        profile: 'main',
+        upstream_routes: [
+          {
+            id: 'claude-primary',
+            name: 'Claude 主备线',
+            protocol: 'anthropic',
+            model_pattern: 'claude-*',
+            primary: { url: 'https://api.anthropic.com' },
+            fallbacks: [
+              {
+                url: 'https://relay.example.com',
+                api_key: 'env:RELAY_KEY',
+                model_rewrite: 'anthropic/claude-sonnet-4',
+              },
+            ],
+            enabled: true,
+          },
+        ],
+      },
+      controller.signal,
+    );
+
+    expect(routeRes).toEqual(routeTestPayload);
+    expect(fetchMock.mock.calls[2]?.[0]).toBe('/api/routes/test');
+    const routeInit = fetchMock.mock.calls[2]?.[1];
+    expect(routeInit?.method).toBe('POST');
+    expect(routeInit?.signal).toBe(controller.signal);
+    expect((routeInit?.headers as Record<string, string>)['Content-Type']).toBe('application/json');
+    expect((routeInit?.headers as Record<string, string>)['X-Babel-Auth-Token']).toBe('tok-m2-auth');
+    expect(JSON.parse(String(routeInit?.body))).toMatchObject({
+      protocol: 'anthropic',
+      model: 'claude-sonnet-4',
+      profile: 'main',
+    });
+  });
 });

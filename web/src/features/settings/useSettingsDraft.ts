@@ -1,6 +1,34 @@
-import type { SafeProfile, StrategyPresetId } from '../../api/types';
+import type {
+  SafeProfile,
+  SafeUpstreamRoute,
+  SafeUpstreamRouteTarget,
+  StrategyPresetId,
+  UpstreamRouteInput,
+  UpstreamRouteTargetInput,
+} from '../../api/types';
 
 export type DraftStrategyPreset = StrategyPresetId | 'compat_default';
+
+export interface UpstreamRouteTargetDraft {
+  url: string;
+  modelRewrite: string;
+  apiKeyInput: string;
+  apiKeyConfigured: boolean;
+  apiKeyMasked: string;
+  apiKeySource: string;
+  apiKeyEnvRef: string;
+  clearApiKey: boolean;
+}
+
+export interface UpstreamRouteDraft {
+  id: string;
+  name: string;
+  protocol: string;
+  modelPattern: string;
+  primary: UpstreamRouteTargetDraft;
+  fallbacks: UpstreamRouteTargetDraft[];
+  enabled: boolean;
+}
 
 export interface ProfileDraft {
   profileName: string;
@@ -13,6 +41,8 @@ export interface ProfileDraft {
   upstreamOpenAI: string;
   upstreamGemini: string;
   upstreamUrl: string;
+  upstreamRoutes: UpstreamRouteDraft[];
+  upstreamRoutesTouched: boolean;
   tokenEncoding: string;
   validationMode: string;
   readerProfile: string;
@@ -80,6 +110,103 @@ function normalizeStrategyPreset(raw?: string): DraftStrategyPreset {
   return 'compat_default';
 }
 
+export function createEmptyRouteTargetDraft(): UpstreamRouteTargetDraft {
+  return {
+    url: '',
+    modelRewrite: '',
+    apiKeyInput: '',
+    apiKeyConfigured: false,
+    apiKeyMasked: '',
+    apiKeySource: 'client_passthrough',
+    apiKeyEnvRef: '',
+    clearApiKey: false,
+  };
+}
+
+export function safeTargetToDraft(target?: SafeUpstreamRouteTarget | null): UpstreamRouteTargetDraft {
+  if (!target) return createEmptyRouteTargetDraft();
+  return {
+    url: target.url || '',
+    modelRewrite: target.model_rewrite || '',
+    apiKeyInput: '',
+    apiKeyConfigured: Boolean(target.api_key_configured),
+    apiKeyMasked: target.api_key_masked || '',
+    apiKeySource: target.api_key_source || (target.api_key_configured ? 'inline' : 'client_passthrough'),
+    apiKeyEnvRef: target.api_key_env_ref || '',
+    clearApiKey: false,
+  };
+}
+
+export function safeRouteToDraft(route: SafeUpstreamRoute): UpstreamRouteDraft {
+  return {
+    id: route.id || '',
+    name: route.name || '',
+    protocol: route.protocol || 'anthropic',
+    modelPattern: route.model_pattern || '*',
+    primary: safeTargetToDraft(route.primary),
+    fallbacks: Array.isArray(route.fallbacks) ? route.fallbacks.map(safeTargetToDraft) : [],
+    enabled: Boolean(route.enabled),
+  };
+}
+
+export function routeTargetDraftToInput(target: UpstreamRouteTargetDraft): UpstreamRouteTargetInput {
+  const input: UpstreamRouteTargetInput = {
+    url: target.url.trim(),
+  };
+  const rewrite = target.modelRewrite.trim();
+  if (rewrite) {
+    input.model_rewrite = rewrite;
+  }
+  const typedKey = target.apiKeyInput.trim();
+  if (typedKey) {
+    input.api_key = typedKey;
+  } else if (target.clearApiKey) {
+    input.clear_api_key = true;
+    input.keep_existing_api_key = false;
+  } else if (target.apiKeyConfigured) {
+    input.keep_existing_api_key = true;
+  }
+  return input;
+}
+
+export function routeDraftToInput(route: UpstreamRouteDraft): UpstreamRouteInput {
+  const fallbacks = route.fallbacks
+    .filter((fb) => fb.url.trim().length > 0)
+    .map(routeTargetDraftToInput);
+  return {
+    id: route.id.trim(),
+    name: route.name.trim(),
+    protocol: route.protocol.trim() || '*',
+    model_pattern: route.modelPattern.trim() || '*',
+    primary: routeTargetDraftToInput(route.primary),
+    ...(fallbacks.length > 0 ? { fallbacks } : {}),
+    enabled: route.enabled,
+  };
+}
+
+function sanitizeTargetForDuplicate(target: UpstreamRouteTargetDraft): UpstreamRouteTargetDraft {
+  const envRef = target.apiKeySource === 'env' ? target.apiKeyEnvRef.trim() : '';
+  const carriedEnv = envRef ? (envRef.startsWith('env:') ? envRef : `env:${envRef}`) : '';
+  return {
+    url: target.url,
+    modelRewrite: target.modelRewrite,
+    apiKeyInput: carriedEnv,
+    apiKeyConfigured: false,
+    apiKeyMasked: '',
+    apiKeySource: carriedEnv ? 'env' : 'client_passthrough',
+    apiKeyEnvRef: '',
+    clearApiKey: false,
+  };
+}
+
+export function duplicateRouteDraftsForNewProfile(routes: UpstreamRouteDraft[]): UpstreamRouteDraft[] {
+  return routes.map((route) => ({
+    ...route,
+    primary: sanitizeTargetForDuplicate(route.primary),
+    fallbacks: route.fallbacks.map(sanitizeTargetForDuplicate),
+  }));
+}
+
 export function profileToDraft(name: string, prof?: SafeProfile): { draft: ProfileDraft; hadSelfLoop: boolean } {
   const rawFallback = prof?.fallback_profile || '';
   const hadSelfLoop = Boolean(rawFallback && rawFallback.trim() === name.trim());
@@ -103,6 +230,8 @@ export function profileToDraft(name: string, prof?: SafeProfile): { draft: Profi
       upstreamOpenAI: prof?.upstream_openai || '',
       upstreamGemini: prof?.upstream_gemini || '',
       upstreamUrl: prof?.upstream_url || '',
+      upstreamRoutes: Array.isArray(prof?.upstream_routes) ? prof.upstream_routes.map(safeRouteToDraft) : [],
+      upstreamRoutesTouched: false,
       tokenEncoding: prof?.token_encoding || 'estimate',
       validationMode: prof?.validation_mode || 'compare',
       readerProfile: prof?.reader_profile || '',
@@ -131,6 +260,8 @@ export function createEmptyDraft(name: string): ProfileDraft {
     upstreamOpenAI: '',
     upstreamGemini: '',
     upstreamUrl: '',
+    upstreamRoutes: [],
+    upstreamRoutesTouched: false,
     tokenEncoding: 'estimate',
     validationMode: 'compare',
     readerProfile: '',

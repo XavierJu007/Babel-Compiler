@@ -29,6 +29,8 @@ import type {
   ProxyLogActionRequest,
   ProxyLogActionResponse,
   ProxyLogsResponse,
+  RouteTestRequest,
+  RouteTestResponse,
   SavingsRange,
   SavingsSeries,
   ShutdownResponse,
@@ -39,6 +41,7 @@ import type {
   ValidateRequest,
   ValidateResponse,
   ValidationResult,
+  XRayReport,
 } from './types';
 
 export const AUTH_TOKEN_STORAGE_KEY = 'babel_auth_token';
@@ -77,6 +80,7 @@ const ETAG_CACHEABLE_PATHS = new Set([
   '/api/history',
   '/api/savings',
   '/api/ledger',
+  '/api/xray',
   '/api/dry-run/lab',
 ]);
 
@@ -793,6 +797,19 @@ export const apiClient = {
 
   getLedger(range: SavingsRange = '24h', signal?: AbortSignal): Promise<LedgerResponse> {
     return fetchJSON<LedgerResponse>(`/api/ledger?range=${encodeURIComponent(range)}`, { signal });
+  },
+
+  getXRay(range: SavingsRange = '24h', signal?: AbortSignal): Promise<XRayReport> {
+    return fetchJSON<XRayReport>(`/api/xray?range=${encodeURIComponent(range)}`, { signal });
+  },
+
+  testRoutes(payload: RouteTestRequest, signal?: AbortSignal): Promise<RouteTestResponse> {
+    return fetchJSON<RouteTestResponse>('/api/routes/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
   },
 
   getDryRunLab(signal?: AbortSignal): Promise<DryRunLabResponse> {
