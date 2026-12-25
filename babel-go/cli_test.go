@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -354,7 +355,7 @@ func TestCLISaveConfigNewFieldsAndPerRunOverrides(t *testing.T) {
 		saved.Profiles["default"].UpstreamURL != "https://upstream.example.invalid/v1/chat/completions" {
 		t.Fatalf("saved profile missing updated fields: %+v", saved.Profiles["default"])
 	}
-	if saved.Profiles["other"] != seed.Profiles["other"] {
+	if !reflect.DeepEqual(saved.Profiles["other"], seed.Profiles["other"]) {
 		t.Fatalf("unrelated profile mutated: got %+v want %+v", saved.Profiles["other"], seed.Profiles["other"])
 	}
 

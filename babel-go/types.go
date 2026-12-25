@@ -21,18 +21,101 @@ type ModelRate struct {
 }
 
 // ModelRateMap maps model (or protocol:model) keys to per-model USD rates.
-// Stored by pointer on Profile so Profile stays comparable with == / !=.
 type ModelRateMap map[string]ModelRate
 
+// UpstreamRouteTarget configures a single primary or fallback upstream destination
+// for an UpstreamRoute. Empty APIKey preserves the caller's auth headers unchanged;
+// Babel NEVER borrows the Role-2 compiler API key for upstream routing.
+type UpstreamRouteTarget struct {
+	URL          string `json:"url"`
+	APIKey       string `json:"api_key,omitempty"`       // optional: "" forwards client auth; supports "env:VAR" or secret; NEVER borrows Role-2 compiler key!
+	ModelRewrite string `json:"model_rewrite,omitempty"` // optional target model rewrite (e.g. "anthropic/claude-sonnet-4")
+}
+
+// UpstreamRoute defines a model-glob + protocol routing rule with ordered
+// pre-first-byte failover targets.
+type UpstreamRoute struct {
+	ID           string                `json:"id"`
+	Name         string                `json:"name"`
+	Protocol     string                `json:"protocol"`      // "openai" | "anthropic" | "gemini" | "responses" | "*"
+	ModelPattern string                `json:"model_pattern"` // glob pattern e.g. "claude-*", "gpt-5*", "qwen*", "*"
+	Primary      UpstreamRouteTarget   `json:"primary"`
+	Fallbacks    []UpstreamRouteTarget `json:"fallbacks,omitempty"`
+	Enabled      bool                  `json:"enabled"`
+}
+
+// SafeUpstreamRouteTarget is the redacted API/CLI representation of an
+// UpstreamRouteTarget. It never exposes plaintext API keys.
+type SafeUpstreamRouteTarget struct {
+	URL              string `json:"url"`
+	ModelRewrite     string `json:"model_rewrite,omitempty"`
+	APIKeyConfigured bool   `json:"api_key_configured"`
+	APIKeyMasked     string `json:"api_key_masked,omitempty"`
+	APIKeySource     string `json:"api_key_source,omitempty"` // "env" | "inline" | "client_passthrough"
+	APIKeyEnvRef     string `json:"api_key_env_ref,omitempty"`
+}
+
+// SafeUpstreamRoute is the redacted API/CLI representation of an UpstreamRoute.
+type SafeUpstreamRoute struct {
+	ID           string                    `json:"id"`
+	Name         string                    `json:"name"`
+	Protocol     string                    `json:"protocol"`
+	ModelPattern string                    `json:"model_pattern"`
+	Primary      SafeUpstreamRouteTarget   `json:"primary"`
+	Fallbacks    []SafeUpstreamRouteTarget `json:"fallbacks,omitempty"`
+	Enabled      bool                      `json:"enabled"`
+}
+
+// UpstreamRouteTargetInput represents an incoming target payload from POST /api/config
+// or POST /api/routes/test.
+type UpstreamRouteTargetInput struct {
+	URL                string `json:"url"`
+	APIKey             string `json:"api_key,omitempty"`
+	KeepExistingAPIKey bool   `json:"keep_existing_api_key,omitempty"`
+	ClearAPIKey        bool   `json:"clear_api_key,omitempty"`
+	ModelRewrite       string `json:"model_rewrite,omitempty"`
+}
+
+// UpstreamRouteInput represents an incoming route payload from POST /api/config
+// or POST /api/routes/test.
+type UpstreamRouteInput struct {
+	ID           string                     `json:"id"`
+	Name         string                     `json:"name"`
+	Protocol     string                     `json:"protocol"`
+	ModelPattern string                     `json:"model_pattern"`
+	Primary      UpstreamRouteTargetInput   `json:"primary"`
+	Fallbacks    []UpstreamRouteTargetInput `json:"fallbacks,omitempty"`
+	Enabled      bool                       `json:"enabled"`
+}
+
+// RouteTestCandidate describes a single resolved target in POST /api/routes/test
+// and `babel route test` output without ever exposing any credentials.
+type RouteTestCandidate struct {
+	URL          string `json:"url"`
+	ModelRewrite string `json:"model_rewrite,omitempty"`
+	AuthMode     string `json:"auth_mode"` // "client_passthrough" | "route_env" | "route_inline"
+	Role         string `json:"role"`      // "primary" | "fallback"
+}
+
+// RouteTestResponse is the dry-run routing simulation result returned by
+// POST /api/routes/test and `babel route test --json`.
+type RouteTestResponse struct {
+	Matched    bool                 `json:"matched"`
+	RouteID    string               `json:"route_id,omitempty"`
+	RouteName  string               `json:"route_name"`
+	Candidates []RouteTestCandidate `json:"candidates"`
+}
+
 type Profile struct {
-	Name              string `json:"name"`
-	APIKey            string `json:"api_key"`
-	BaseURL           string `json:"base_url"` // Exact compiler/validation POST URL; legacy field name retained.
-	Model             string `json:"model"`
-	UpstreamURL       string `json:"upstream_url"`
-	UpstreamOpenAI    string `json:"upstream_openai,omitempty"`
-	UpstreamAnthropic string `json:"upstream_anthropic,omitempty"`
-	UpstreamGemini    string `json:"upstream_gemini,omitempty"`
+	Name              string          `json:"name"`
+	APIKey            string          `json:"api_key"`
+	BaseURL           string          `json:"base_url"` // Exact compiler/validation POST URL; legacy field name retained.
+	Model             string          `json:"model"`
+	UpstreamURL       string          `json:"upstream_url"`
+	UpstreamOpenAI    string          `json:"upstream_openai,omitempty"`
+	UpstreamAnthropic string          `json:"upstream_anthropic,omitempty"`
+	UpstreamGemini    string          `json:"upstream_gemini,omitempty"`
+	UpstreamRoutes    []UpstreamRoute `json:"upstream_routes,omitempty"`
 	TokenEncoding     string `json:"token_encoding,omitempty"`
 	ValidationMode    string `json:"validation_mode,omitempty"`
 	ReaderProfile     string `json:"reader_profile,omitempty"`
@@ -214,6 +297,8 @@ type ProxyLog struct {
 	RequestID           string                   `json:"request_id,omitempty"`
 	ClientName          string                   `json:"client_name,omitempty"`
 	UpstreamModel       string                   `json:"upstream_model,omitempty"`
+	UpstreamRoute       string                   `json:"upstream_route,omitempty"`
+	UpstreamFailovers   int                      `json:"upstream_failovers,omitempty"`
 	Mode                string                   `json:"mode,omitempty"` // live | dry_run | passthrough
 	ReasonCode          telemetry.ReasonCode     `json:"reason_code,omitempty"`
 	ReasonLabel         string                   `json:"reason_label,omitempty"`

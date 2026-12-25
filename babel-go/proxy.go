@@ -5647,6 +5647,10 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	if strings.TrimRight(r.URL.Path, "/") == "/v1/responses" {
 		protoKind = protocol.KindResponses
 	}
+	routeProto := adapter.protocol
+	if protoKind == protocol.KindResponses {
+		routeProto = "responses"
+	}
 	clientName := protocol.DetectClient(r, protoKind)
 	proxyMetrics.requestsTotal.Add(1)
 	if r.Method != http.MethodPost {
@@ -5673,14 +5677,58 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			writeProxyError(w, adapter.protocol, http.StatusBadRequest, "invalid_request_error", err.Error())
 			return
 		}
-		targetURL, err := adapter.resolveTargetURL(r, p)
-		if err != nil {
-			writeProxyError(w, adapter.protocol, http.StatusBadRequest, "invalid_request_error", err.Error())
+		compileLimit := proxyMaxCompileBodyLimit()
+		var replayBody []byte
+		if status == "bypass" && body != nil && contentLength <= compileLimit {
+			buf, readErr := io.ReadAll(io.LimitReader(body, compileLimit+1))
+			if readErr != nil {
+				var maxErr *http.MaxBytesError
+				if errors.As(readErr, &maxErr) {
+					writeProxyError(w, adapter.protocol, http.StatusRequestEntityTooLarge, "invalid_request_error", fmt.Sprintf("请求正文超过 %d 字节上限", maxErr.Limit))
+					return
+				}
+				writeProxyError(w, adapter.protocol, http.StatusBadRequest, "invalid_request_error", "读取请求失败")
+				return
+			}
+			if int64(len(buf)) <= compileLimit {
+				replayBody = buf
+			} else {
+				preReadPrefix = buf
+				body = io.MultiReader(bytes.NewReader(buf), body)
+				contentLength = -1
+			}
+		}
+		var directModel string
+		if protoKind == protocol.KindGemini {
+			directModel = protocol.For(protoKind).ExtractModel(nil, r.URL.Path)
+		} else if len(replayBody) > 0 {
+			directModel = peekJSONModelPrefix(replayBody)
+		} else if len(preReadPrefix) > 0 {
+			directModel = peekJSONModelPrefix(preReadPrefix)
+		} else if body != nil && isJSONProxyRequest(r) {
+			const maxDirectPeekBytes = 8192
+			peeked, peekErr := io.ReadAll(io.LimitReader(body, maxDirectPeekBytes))
+			if peekErr != nil {
+				var maxErr *http.MaxBytesError
+				if errors.As(peekErr, &maxErr) {
+					writeProxyError(w, adapter.protocol, http.StatusRequestEntityTooLarge, "invalid_request_error", fmt.Sprintf("请求正文超过 %d 字节上限", maxErr.Limit))
+					return
+				}
+				body = io.MultiReader(bytes.NewReader(peeked), &errReader{err: peekErr})
+			} else if len(peeked) > 0 {
+				directModel = peekJSONModelPrefix(peeked)
+				preReadPrefix = peeked
+				body = io.MultiReader(bytes.NewReader(peeked), body)
+			}
+		}
+		candidates, _, directRouteName, directNamedRoute := resolveUpstreamCandidatesDetailed(r, routeProto, directModel, p)
+		if errStatus, errMsg, ok := preValidateUpstreamCandidates(r, routeProto, candidates, p.Name); !ok {
+			writeProxyError(w, adapter.protocol, errStatus, "invalid_request_error", errMsg)
 			return
 		}
-		if isProxySelfTarget(r, targetURL) {
-			writeProxyError(w, adapter.protocol, http.StatusLoopDetected, "invalid_request_error", "代理上游地址指向当前 Babel 自身监听地址，已拒绝循环转发")
-			return
+		directRouteHeader := ""
+		if directNamedRoute {
+			directRouteHeader = directRouteName
 		}
 		if status == "bypass" {
 			proxyMetrics.bypassTotal.Add(1)
@@ -5709,8 +5757,10 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			ID: directLogID, Timestamp: time.Now().Format("15:04:05"),
 			Protocol: adapter.protocol, Role: "request",
 			RequestID: requestID, ClientName: clientName,
-			Mode:     "live",
-			Original: directPlaceholder, Compiled: directPlaceholder,
+			UpstreamModel: directModel,
+			UpstreamRoute: directRouteHeader,
+			Mode:          "live",
+			Original:      directPlaceholder, Compiled: directPlaceholder,
 			Decision:         status,
 			Reason:           directReason,
 			ReasonCode:       directReasonCode,
@@ -5728,13 +5778,14 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 				upstreamStatus = http.StatusBadGateway
 				markProxyLogsUpstreamOutcomeWithStatus([]string{directLogID}, "upstream_error", "直通上游响应转发中途中断", upstreamStatus)
 			}
-			consumerPricing, consumerPricingBasis := resolveConsumerPricingSnapshot(p, adapter.protocol, "")
+			consumerPricing, consumerPricingBasis := resolveConsumerPricingSnapshot(p, adapter.protocol, directModel)
 			evt := telemetry.RequestCompleted{
 				RequestID:           requestID,
 				Timestamp:           time.Now(),
 				Protocol:            adapter.protocol,
 				ClientName:          clientName,
 				Profile:             p.Name,
+				UpstreamModel:       directModel,
 				Outcome:             termStatus,
 				Mode:                "live",
 				Strategy:            status,
@@ -5764,8 +5815,12 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			emitProxyTerminalLog(adapter.protocol, termStatus, 0, 0, 0, 0, upstreamStatus, time.Since(reqStartedAt).Milliseconds())
 		}()
 		var clientOversizeLimit int64
+		var directFailovers int
 		setDiagnosticHeader(w.Header(), "X-Babel-Request-Id", requestID)
-		upstreamStatus, clientOversizeLimit = streamPassthroughBodyWithPrefixAndOutcome(w, r, adapter.protocol, targetURL, status, body, preReadPrefix, contentLength, extra)
+		upstreamStatus, clientOversizeLimit, directFailovers = streamPassthroughCandidates(w, r, adapter, routeProto, candidates, directRouteHeader, status, replayBody, body, preReadPrefix, contentLength, extra)
+		if directRouteHeader != "" || directFailovers > 0 {
+			applyRouteMetaToProxyLogs([]string{directLogID}, directRouteHeader, directFailovers)
+		}
 		if clientOversizeLimit > 0 {
 			if status != "oversize" {
 				proxyMetrics.oversizeTotal.Add(1)
@@ -5894,17 +5949,6 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		writeProxyError(w, adapter.protocol, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
-	// Validate the final destination before any generation or audit request.
-	targetURL, err := adapter.resolveTargetURL(r, p)
-	if err != nil {
-		writeProxyError(w, adapter.protocol, http.StatusBadRequest, "invalid_request_error", err.Error())
-		return
-	}
-	if isProxySelfTarget(r, targetURL) {
-		writeProxyError(w, adapter.protocol, http.StatusLoopDetected, "invalid_request_error", "代理上游地址指向当前 Babel 自身监听地址，已拒绝循环转发")
-		return
-	}
-
 	var upstreamModel string
 	if passthroughMode {
 		ptInsp, passthroughFastOK = inspectPassthroughPayload(r.Context(), rawBody, adapter.protocol, protoKind, r.URL.Path, p.TokenEncoding)
@@ -5921,6 +5965,18 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		}
 	} else {
 		upstreamModel = protocol.For(protoKind).ExtractModel(payload, r.URL.Path)
+	}
+	// Resolve and validate upstream candidates before any generation or audit request.
+	candidates, _, matchedRouteName, matchedNamedRoute := resolveUpstreamCandidatesDetailed(r, routeProto, upstreamModel, p)
+	if errStatus, errMsg, ok := preValidateUpstreamCandidates(r, routeProto, candidates, p.Name); !ok {
+		writeProxyError(w, adapter.protocol, errStatus, "invalid_request_error", errMsg)
+		return
+	}
+	routeHeaderName := ""
+	if matchedNamedRoute {
+		routeHeaderName = matchedRouteName
+	}
+	if !passthroughMode {
 		// If the non-tools parts of the payload carry cache_control / prompt_cache_key /
 		// cachedContent, lazily materialize payload["tools"] so every protocol adapter's
 		// cache-protection accounting runs 100% identically.
@@ -7036,35 +7092,16 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 
 	upstreamStart := time.Now()
 	perfMetrics.proxyAddedLatency.Record(upstreamStart.Sub(reqStartedAt).Milliseconds())
-	var (
-		proxyReq *http.Request
-		reqErr   error
-	)
+	var bodyHolder *pooledBodyHolder
 	if modifiedBodyPoolBuf != nil {
 		if modifiedBodyPoolBuf == rawBodyPoolBuf {
 			rawBodyPoolBuf = nil
 		}
-		bodyHolder := newPooledBodyHolder(modifiedBody, modifiedBodyPoolBuf)
+		bodyHolder = newPooledBodyHolder(modifiedBody, modifiedBodyPoolBuf)
 		defer bodyHolder.Release()
-		reqBody, _ := bodyHolder.NewReader()
-		proxyReq, reqErr = http.NewRequestWithContext(proxyForwardContext(r), http.MethodPost, targetURL, reqBody)
-		if reqErr != nil {
-			_ = reqBody.Close()
-			writeProxyError(w, adapter.protocol, http.StatusInternalServerError, "api_error", reqErr.Error())
-			return
-		}
-		proxyReq.ContentLength = int64(len(modifiedBody))
-		proxyReq.GetBody = bodyHolder.NewReader
-	} else {
-		proxyReq, reqErr = http.NewRequestWithContext(proxyForwardContext(r), http.MethodPost, targetURL, bytes.NewBuffer(modifiedBody))
-		if reqErr != nil {
-			writeProxyError(w, adapter.protocol, http.StatusInternalServerError, "api_error", reqErr.Error())
-			return
-		}
 	}
-	adapter.prepareHeaders(proxyReq.Header, r.Header)
-	configureProxyUpstreamAcceptEncoding(proxyReq.Header, r.Header, isStream)
 
+	upstreamFailovers := 0
 	var finalizeOnce sync.Once
 	finalizeTelemetry := func(upOK bool, upStatus int, finalOutcome string, realUsage proxyUpstreamUsage) {
 		finalizeOnce.Do(func() {
@@ -7212,6 +7249,9 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 				BlockReasons:  obs.blockReasons,
 				Metering:      &metering,
 			})
+			if routeHeaderName != "" || upstreamFailovers > 0 {
+				applyRouteMetaToProxyLogs(logIDs, routeHeaderName, upstreamFailovers)
+			}
 			if probeCap != nil {
 				probeCap.mu.Lock()
 				probeCap.completed = true
@@ -7223,7 +7263,8 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		})
 	}
 
-	resp, err := newProxyForwardHTTPClient().Do(proxyReq)
+	resp, failovers, err, errHTTPStatus := executeStructuredCandidates(r, adapter, routeProto, candidates, modifiedBody, bodyHolder, isStream)
+	upstreamFailovers = failovers
 	if err != nil {
 		if r.Context().Err() != nil {
 			recordProxyProtocolStats(adapter.protocol, 0)
@@ -7237,19 +7278,29 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			emitProxyTerminalLog(adapter.protocol, "canceled", compileElapsedMS, 0, 0, len(blocks), 0, time.Since(reqStartedAt).Milliseconds())
 			return
 		}
+		if errHTTPStatus == 0 {
+			errHTTPStatus = http.StatusBadGateway
+		}
 		proxyMetrics.upstreamErrorTotal.Add(1)
 		if len(logIDs) > 0 {
-			markProxyLogsUpstreamOutcomeWithStatus(logIDs, "upstream_error", "上游转发失败，未计入有效节省", http.StatusBadGateway)
+			markProxyLogsUpstreamOutcomeWithStatus(logIDs, "upstream_error", "上游转发失败，未计入有效节省", errHTTPStatus)
 		}
-		finalizeTelemetry(false, http.StatusBadGateway, "upstream_error", proxyUpstreamUsage{})
+		finalizeTelemetry(false, errHTTPStatus, "upstream_error", proxyUpstreamUsage{})
 		setDiagnosticHeader(w.Header(), "X-Babel-Request-Id", requestID)
 		setDiagnosticHeader(w.Header(), "X-Babel-Status", "upstream_error")
+		emitUpstreamRouteHeaders(w.Header(), routeHeaderName, upstreamFailovers)
 		if reqOrigTokens > 0 {
 			setDiagnosticHeader(w.Header(), "X-Babel-Request-Original-Tokens", strconv.Itoa(reqOrigTokens))
 			setDiagnosticHeader(w.Header(), "X-Babel-Request-Sent-Tokens", strconv.Itoa(reqSentTokens))
 		}
-		writeProxyError(w, adapter.protocol, http.StatusBadGateway, "api_error", fmt.Sprintf("上游转发失败: %s", sanitizeOutboundError(err).Error()))
-		emitProxyTerminalLog(adapter.protocol, "upstream_error", compileElapsedMS, 0, 0, len(blocks), http.StatusBadGateway, time.Since(reqStartedAt).Milliseconds())
+		errType := "api_error"
+		errMsg := fmt.Sprintf("上游转发失败: %s", sanitizeOutboundError(err).Error())
+		if errHTTPStatus == http.StatusBadRequest || errHTTPStatus == http.StatusLoopDetected {
+			errType = "invalid_request_error"
+			errMsg = sanitizeOutboundError(err).Error()
+		}
+		writeProxyError(w, adapter.protocol, errHTTPStatus, errType, errMsg)
+		emitProxyTerminalLog(adapter.protocol, "upstream_error", compileElapsedMS, 0, 0, len(blocks), errHTTPStatus, time.Since(reqStartedAt).Milliseconds())
 		return
 	}
 	respBody := wrapIdleTimeoutBody(resp.Body, proxyStreamIdleTimeout())
@@ -7354,6 +7405,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	setDiagnosticHeader(w.Header(), "X-Babel-Request-Id", requestID)
 	setDiagnosticHeader(w.Header(), "X-Babel-Status", babelStatus)
 	setDiagnosticHeader(w.Header(), "X-Babel-Compile-Ms", fmt.Sprintf("%d", compileElapsedMS))
+	emitUpstreamRouteHeaders(w.Header(), routeHeaderName, upstreamFailovers)
 	if adaptiveBudget.Active {
 		setDiagnosticHeader(w.Header(), "X-Babel-Adaptive-Budget", "active")
 	}

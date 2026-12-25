@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -76,7 +77,7 @@ func TestAPIOverridesCannotReuseStoredKeyAtAnotherOrigin(t *testing.T) {
 	sendDomainAPI(t, http.MethodPost, "/api/config", map[string]any{
 		"action": "save", "profile_name": "saved", "base_url": provider.URL,
 	}, http.StatusBadRequest)
-	if got := loadConfig().Profiles["saved"]; got != stored {
+	if got := loadConfig().Profiles["saved"]; !reflect.DeepEqual(got, stored) {
 		t.Fatal("a rejected origin change altered the saved profile")
 	}
 	if calls.Load() != 0 {
