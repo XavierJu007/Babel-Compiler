@@ -291,6 +291,20 @@ func sanitizeMCPError(err error) string {
 	return sanitizeMCPText(sanitized.Error(), maxMCPErrorRunes)
 }
 
+func sanitizeMCPLoopbackAddrError(rawAddr string, err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	trimmed := strings.TrimSpace(rawAddr)
+	if trimmed != "" {
+		if safeAddr := sanitizeDoctorProbeAddr(trimmed); safeAddr != "" && safeAddr != trimmed {
+			msg = strings.ReplaceAll(msg, trimmed, safeAddr)
+		}
+	}
+	return sanitizeMCPText(msg, maxMCPErrorRunes)
+}
+
 func isValidMCPRequestID(raw json.RawMessage) bool {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
@@ -1150,7 +1164,7 @@ func handleMCPToolsCallWithTimeout(rawParams json.RawMessage, defaultProfile, de
 		rawAddr := firstNonEmpty(strings.TrimSpace(a.Addr), strings.TrimSpace(os.Getenv("BABEL_SERVE_ADDR")), "127.0.0.1:8080")
 		host, port, err := loopbackListenAddress(rawAddr)
 		if err != nil {
-			return makeMCPToolResult(map[string]any{"error": sanitizeMCPError(err)}, true), nil
+			return makeMCPToolResult(map[string]any{"error": sanitizeMCPLoopbackAddrError(rawAddr, err)}, true), nil
 		}
 		listenAddr := net.JoinHostPort(host, port)
 		targetURL := "http://" + listenAddr + "/healthz"
@@ -1219,7 +1233,11 @@ func handleMCPToolsCallWithTimeout(rawParams json.RawMessage, defaultProfile, de
 			docArgs = append(docArgs, "-profile", p)
 		}
 		if addr := strings.TrimSpace(a.Addr); addr != "" {
-			docArgs = append(docArgs, "-serve", addr)
+			host, port, err := loopbackListenAddress(addr)
+			if err != nil {
+				return makeMCPToolResult(map[string]any{"error": sanitizeMCPLoopbackAddrError(addr, err)}, true), nil
+			}
+			docArgs = append(docArgs, "-serve", net.JoinHostPort(host, port))
 		}
 		if a.Probe {
 			docArgs = append(docArgs, "-probe")
@@ -1231,6 +1249,19 @@ func handleMCPToolsCallWithTimeout(rawParams json.RawMessage, defaultProfile, de
 			return makeMCPToolResult(map[string]any{
 				"error": fmt.Sprintf("failed to parse doctor report: %s", sanitizeMCPText(firstNonEmpty(errBuf.String(), outBuf.String(), err.Error()), 300)),
 			}, true), nil
+		}
+		report.Summary = sanitizeMCPText(report.Summary, 0)
+		for i := range report.Checks {
+			report.Checks[i].Summary = sanitizeMCPText(report.Checks[i].Summary, 0)
+			if report.Checks[i].Detail != "" {
+				report.Checks[i].Detail = sanitizeMCPText(report.Checks[i].Detail, 0)
+			}
+			if report.Checks[i].Hint != "" {
+				report.Checks[i].Hint = sanitizeMCPText(report.Checks[i].Hint, 0)
+			}
+			if report.Checks[i].FixCmd != "" {
+				report.Checks[i].FixCmd = sanitizeMCPText(report.Checks[i].FixCmd, 0)
+			}
 		}
 		return makeMCPToolResult(report, false), nil
 
@@ -1258,7 +1289,7 @@ func handleMCPToolsCallWithTimeout(rawParams json.RawMessage, defaultProfile, de
 		rawAddr := firstNonEmpty(strings.TrimSpace(a.Addr), strings.TrimSpace(os.Getenv("BABEL_SERVE_ADDR")), "127.0.0.1:8080")
 		host, port, err := loopbackListenAddress(rawAddr)
 		if err != nil {
-			return makeMCPToolResult(map[string]any{"error": sanitizeMCPError(err)}, true), nil
+			return makeMCPToolResult(map[string]any{"error": sanitizeMCPLoopbackAddrError(rawAddr, err)}, true), nil
 		}
 		listenAddr := net.JoinHostPort(host, port)
 		verifiedAddr, _, alive := checkRunningBabelProxyWithToken(listenAddr)

@@ -836,6 +836,21 @@ func checkDoctorProxyAuth(trimmedAddr string, nonLoopback, proxyRunning bool, no
 	return nil
 }
 
+func sanitizeDoctorProbeAddr(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.Contains(trimmed, "://") {
+		return sanitizeURLForDisplay(trimmed)
+	}
+	cleaned := redactSecrets(redactURLQuerySecret(trimmed))
+	if at := strings.LastIndexByte(cleaned, '@'); at >= 0 {
+		cleaned = "***[REDACTED]" + cleaned[at:]
+	}
+	return cleaned
+}
+
 func checkDoctorProxyWithAuth(rawAddr string, explicitServe bool) []doctorCheck {
 	trimmed := strings.TrimSpace(rawAddr)
 	if trimmed == "" && !explicitServe {
@@ -844,16 +859,26 @@ func checkDoctorProxyWithAuth(rawAddr string, explicitServe bool) []doctorCheck 
 	if trimmed == "" {
 		trimmed = "127.0.0.1:8080"
 	}
+	origAddr := trimmed
 	if strings.HasPrefix(strings.ToLower(trimmed), "http://") {
 		trimmed = strings.TrimSuffix(trimmed[len("http://"):], "/")
 	}
 	normAddr, _, err := localProbeAddress(trimmed)
 	if err != nil {
+		safeAddr := sanitizeDoctorProbeAddr(origAddr)
+		detail := err.Error()
+		if trimmed != "" && safeAddr != "" && safeAddr != trimmed {
+			detail = strings.ReplaceAll(detail, trimmed, safeAddr)
+		}
+		if origAddr != "" && safeAddr != "" && safeAddr != origAddr {
+			detail = strings.ReplaceAll(detail, origAddr, safeAddr)
+		}
+		detail = redactSecrets(redactURLQuerySecret(detail))
 		return []doctorCheck{{
 			Name:    "proxy",
 			Status:  "fail",
-			Summary: fmt.Sprintf(cliText("代理探测地址非法: %s", "Invalid proxy probe address: %s"), rawAddr),
-			Detail:  err.Error(),
+			Summary: fmt.Sprintf(cliText("代理探测地址非法: %s", "Invalid proxy probe address: %s"), safeAddr),
+			Detail:  detail,
 			Hint:    cliText("请填写本机环回地址（如 127.0.0.1:8080）、通配地址（0.0.0.0:18080）或局域网私有 IP。", "Use a local loopback address (e.g. 127.0.0.1:8080), wildcard (0.0.0.0:18080), or private LAN IP."),
 		}}
 	}

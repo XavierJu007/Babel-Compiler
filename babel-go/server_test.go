@@ -368,3 +368,114 @@ func TestTargetKeyedCircuitBreakerResetsAcrossConfigHotReload(t *testing.T) {
 		t.Fatalf("expected CB CLOSED after disk config hot-reload on /healthz, got %+v", st)
 	}
 }
+
+func TestWeakETagResponsesIncludeVaryAuthTokenWithoutDroppingOrigin(t *testing.T) {
+	assertVaryTokens := func(t *testing.T, label string, h http.Header, want ...string) {
+		t.Helper()
+		vals := h.Values("Vary")
+		for _, tok := range want {
+			if !headerContainsToken(vals, tok) {
+				t.Fatalf("%s missing Vary token %q (got Vary=%v)", label, tok, vals)
+			}
+		}
+	}
+
+	// 1. Direct helper tests (200 OK & 304 Not Modified, preserving pre-existing Vary: Origin).
+	t.Run("writeJSONWithWeakETag", func(t *testing.T) {
+		rec1 := httptest.NewRecorder()
+		rec1.Header().Add("Vary", "Origin")
+		writeJSONWithWeakETag(rec1, httptest.NewRequest(http.MethodGet, "/api/test", nil), map[string]any{"k": "v"})
+		if rec1.Code != http.StatusOK {
+			t.Fatalf("status=%d want 200", rec1.Code)
+		}
+		assertVaryTokens(t, "weakETag 200", rec1.Header(), "Origin", "Authorization", "X-Babel-Auth-Token")
+
+		rec304 := httptest.NewRecorder()
+		rec304.Header().Add("Vary", "Origin")
+		req304 := httptest.NewRequest(http.MethodGet, "/api/test", nil)
+		req304.Header.Set("If-None-Match", rec1.Header().Get("ETag"))
+		writeJSONWithWeakETag(rec304, req304, map[string]any{"k": "v"})
+		if rec304.Code != http.StatusNotModified {
+			t.Fatalf("status=%d want 304", rec304.Code)
+		}
+		assertVaryTokens(t, "weakETag 304", rec304.Header(), "Origin", "Authorization", "X-Babel-Auth-Token")
+	})
+
+	t.Run("writeJSONWithWeakETagAndSnapshotSeq", func(t *testing.T) {
+		rec1 := httptest.NewRecorder()
+		rec1.Header().Add("Vary", "Origin")
+		writeJSONWithWeakETagAndSnapshotSeq(rec1, httptest.NewRequest(http.MethodGet, "/api/logs", nil), map[string]any{"logs": []any{}}, 1, 1700000000)
+		if rec1.Code != http.StatusOK {
+			t.Fatalf("status=%d want 200", rec1.Code)
+		}
+		assertVaryTokens(t, "snapshotETag 200", rec1.Header(), "Origin", "Authorization", "X-Babel-Auth-Token")
+
+		rec304 := httptest.NewRecorder()
+		req304 := httptest.NewRequest(http.MethodGet, "/api/logs", nil)
+		req304.Header.Set("If-None-Match", rec1.Header().Get("ETag"))
+		writeJSONWithWeakETagAndSnapshotSeq(rec304, req304, map[string]any{"logs": []any{}}, 2, 1700000005)
+		if rec304.Code != http.StatusNotModified {
+			t.Fatalf("status=%d want 304", rec304.Code)
+		}
+		assertVaryTokens(t, "snapshotETag 304", rec304.Header(), "Authorization", "X-Babel-Auth-Token")
+	})
+
+	t.Run("writeJSONWithRevisionETag", func(t *testing.T) {
+		rec1 := httptest.NewRecorder()
+		rec1.Header().Add("Vary", "Origin")
+		writeJSONWithRevisionETag(rec1, httptest.NewRequest(http.MethodGet, "/api/history", nil), "rev-1", func() (any, error) {
+			return map[string]any{"entries": []any{}}, nil
+		})
+		if rec1.Code != http.StatusOK {
+			t.Fatalf("status=%d want 200", rec1.Code)
+		}
+		assertVaryTokens(t, "revisionETag 200", rec1.Header(), "Origin", "Authorization", "X-Babel-Auth-Token")
+
+		rec304 := httptest.NewRecorder()
+		rec304.Header().Add("Vary", "Origin")
+		req304 := httptest.NewRequest(http.MethodGet, "/api/history", nil)
+		req304.Header.Set("If-None-Match", rec1.Header().Get("ETag"))
+		writeJSONWithRevisionETag(rec304, req304, "rev-1", func() (any, error) {
+			t.Fatal("buildPayload must not run on 304")
+			return nil, nil
+		})
+		if rec304.Code != http.StatusNotModified {
+			t.Fatalf("status=%d want 304", rec304.Code)
+		}
+		assertVaryTokens(t, "revisionETag 304", rec304.Header(), "Origin", "Authorization", "X-Babel-Auth-Token")
+	})
+
+	// 2. Full server handler check with BABEL_AUTH_TOKEN across ETag endpoints.
+	t.Run("handler_endpoints_emit_auth_Vary_on_200_and_304", func(t *testing.T) {
+		isolateProxyState(t)
+		const token = "w58-vary-auth-token-123456"
+		t.Setenv("BABEL_AUTH_TOKEN", token)
+
+		handler, err := newServerHandler("127.0.0.1:18080")
+		if err != nil {
+			t.Fatalf("newServerHandler: %v", err)
+		}
+		for _, ep := range []string{"/api/logs", "/api/history", "/api/ledger?range=24h"} {
+			req1 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18080"+ep, nil)
+			req1.Header.Set("Origin", "http://127.0.0.1:18080")
+			req1.Header.Set("X-Babel-Auth-Token", token)
+			rec1 := httptest.NewRecorder()
+			handler.ServeHTTP(rec1, req1)
+			if rec1.Code != http.StatusOK {
+				t.Fatalf("GET %s status=%d body=%s", ep, rec1.Code, rec1.Body.String())
+			}
+			assertVaryTokens(t, ep+" 200", rec1.Header(), "Authorization", "X-Babel-Auth-Token")
+
+			req304 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18080"+ep, nil)
+			req304.Header.Set("Origin", "http://127.0.0.1:18080")
+			req304.Header.Set("X-Babel-Auth-Token", token)
+			req304.Header.Set("If-None-Match", rec1.Header().Get("ETag"))
+			rec304 := httptest.NewRecorder()
+			handler.ServeHTTP(rec304, req304)
+			if rec304.Code != http.StatusNotModified {
+				t.Fatalf("GET %s conditional status=%d want 304", ep, rec304.Code)
+			}
+			assertVaryTokens(t, ep+" 304", rec304.Header(), "Authorization", "X-Babel-Auth-Token")
+		}
+	})
+}

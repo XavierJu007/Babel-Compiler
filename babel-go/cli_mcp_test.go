@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1445,5 +1446,102 @@ func TestMCPDoctorAndPreviewCompaction(t *testing.T) {
 	}
 	if prev.Messages[2].Method != "kept_recent_tool_result" {
 		t.Fatalf("expected newest tool message kept, got %+v", prev.Messages[2])
+	}
+}
+
+func TestMCPDoctorEnforcesLoopbackAndRedactsSecrets(t *testing.T) {
+	isolateProxyState(t)
+
+	const (
+		secretSK   = "sk-ant-api03-supersecretvalue1234567890"
+		secretPass = "ultraSecretPlainPass99"
+	)
+
+	// Collect non-loopback addresses to verify rejection (including a real non-loopback local NIC IP if present).
+	nonLoopbackAddrs := []string{
+		"192.168.1.50:8080",
+		"10.0.0.5:18080",
+		"0.0.0.0:18080",
+		"http://user:" + secretSK,
+		"http://user:" + secretSK + "@127.0.0.1:8080",
+		"http://user:" + secretPass + "@127.0.0.1:8080",
+	}
+	if ifAddrs, err := net.InterfaceAddrs(); err == nil {
+		for _, a := range ifAddrs {
+			var ip net.IP
+			switch v := a.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			if ip != nil && !ip.IsLoopback() && ip.To4() != nil {
+				nonLoopbackAddrs = append(nonLoopbackAddrs, net.JoinHostPort(ip.String(), "18080"))
+				break
+			}
+		}
+	}
+
+	var reqs []string
+	for i, addr := range nonLoopbackAddrs {
+		reqs = append(reqs, mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      i + 1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "babel_doctor",
+				"arguments": map[string]any{
+					"addr": addr,
+				},
+			},
+		}))
+	}
+
+	lines, errStr, code := runMCPConversation(t, nil, reqs...)
+	if code != 0 {
+		t.Fatalf("runCLIMCP failed code=%d err=%s", code, errStr)
+	}
+	if len(lines) != len(nonLoopbackAddrs) {
+		t.Fatalf("expected %d responses, got %d", len(nonLoopbackAddrs), len(lines))
+	}
+	for i, rawLine := range lines {
+		var env struct {
+			Result struct {
+				IsError bool `json:"isError"`
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal([]byte(rawLine), &env); err != nil {
+			t.Fatalf("unmarshal response[%d]: %v", i, err)
+		}
+		if !env.Result.IsError {
+			t.Fatalf("P1-5 regression: babel_doctor accepted non-loopback/invalid addr %q: %s", nonLoopbackAddrs[i], rawLine)
+		}
+		if strings.Contains(rawLine, secretSK) || strings.Contains(rawLine, secretPass) {
+			t.Fatalf("P1-5 regression: babel_doctor leaked secret for addr %q: %s", nonLoopbackAddrs[i], rawLine)
+		}
+	}
+
+	// Even when a.Addr is empty and BABEL_SERVE_ADDR holds an invalid credential-bearing URL,
+	// babel_doctor must sanitize doctorCheck.Summary & Detail via sanitizeMCPText without leaking secrets.
+	t.Setenv("BABEL_SERVE_ADDR", "http://user:"+secretSK+"@127.0.0.1:8080?key=AIzaSySecretLeakTest123456")
+	envLines, envErr, envCode := runMCPConversation(t, nil, mustJSONLine(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      99,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "babel_doctor",
+			"arguments": map[string]any{},
+		},
+	}))
+	if envCode != 0 || len(envLines) != 1 {
+		t.Fatalf("babel_doctor with env addr failed: code=%d err=%s lines=%v", envCode, envErr, envLines)
+	}
+	for _, secret := range []string{secretSK, "AIzaSySecretLeakTest123456"} {
+		if strings.Contains(envLines[0], secret) {
+			t.Fatalf("P1-5 regression: babel_doctor leaked secret %q in report: %s", secret, envLines[0])
+		}
 	}
 }

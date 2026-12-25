@@ -326,8 +326,16 @@ func ifNoneMatchMatches(headers []string, currentETag string) bool {
 	return false
 }
 
+func ensureVaryHeaderTokens(h http.Header, tokens ...string) {
+	for _, tok := range tokens {
+		if !headerContainsToken(h.Values("Vary"), tok) {
+			h.Add("Vary", tok)
+		}
+	}
+}
+
 // writeJSONWithWeakETag serializes payload deterministically, emits a weak ETag
-// and Vary: Authorization, and short-circuits with 304 Not Modified (zero body)
+// and Vary: Authorization, X-Babel-Auth-Token, and short-circuits with 304 Not Modified (zero body)
 // when If-None-Match matches. Callers must enforce auth and method checks first.
 func writeJSONWithWeakETag(w http.ResponseWriter, r *http.Request, payload any) {
 	data, err := json.Marshal(payload)
@@ -342,9 +350,7 @@ func writeJSONWithWeakETag(w http.ResponseWriter, r *http.Request, payload any) 
 
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("ETag", etag)
-	if !headerContainsToken(w.Header().Values("Vary"), "Authorization") {
-		w.Header().Add("Vary", "Authorization")
-	}
+	ensureVaryHeaderTokens(w.Header(), "Authorization", "X-Babel-Auth-Token")
 	if ifNoneMatchMatches(r.Header.Values("If-None-Match"), etag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
@@ -369,9 +375,7 @@ func writeJSONWithWeakETagAndSnapshotSeq(w http.ResponseWriter, r *http.Request,
 
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("ETag", etag)
-	if !headerContainsToken(w.Header().Values("Vary"), "Authorization") {
-		w.Header().Add("Vary", "Authorization")
-	}
+	ensureVaryHeaderTokens(w.Header(), "Authorization", "X-Babel-Auth-Token")
 	if ifNoneMatchMatches(r.Header.Values("If-None-Match"), etag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
@@ -421,9 +425,7 @@ func writeJSONWithRevisionETag(w http.ResponseWriter, r *http.Request, revKey st
 
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("ETag", etag)
-	if !headerContainsToken(w.Header().Values("Vary"), "Authorization") {
-		w.Header().Add("Vary", "Authorization")
-	}
+	ensureVaryHeaderTokens(w.Header(), "Authorization", "X-Babel-Auth-Token")
 	if ifNoneMatchMatches(r.Header.Values("If-None-Match"), etag) {
 		w.WriteHeader(http.StatusNotModified)
 		return

@@ -2232,13 +2232,14 @@ func TestCLIInstallShellFishAndPowerShell(t *testing.T) {
 		t.Fatalf("expected newly created fish config to be removed on uninstall, err=%v", statErr)
 	}
 
-	// 2. pwsh
+	// 2. pwsh (explicit BABEL_PWSH_PROFILE honored; generic OS PROFILE ignored)
 	psHome := t.TempDir()
 	psProfile := filepath.Join(psHome, "pwsh", "Microsoft.PowerShell_profile.ps1")
 	t.Setenv("HOME", psHome)
 	t.Setenv("USERPROFILE", psHome)
 	t.Setenv("SHELL", "pwsh")
-	t.Setenv("PROFILE", psProfile)
+	t.Setenv("PROFILE", "prod")
+	t.Setenv("BABEL_PWSH_PROFILE", psProfile)
 	out.Reset()
 	errBuf.Reset()
 	if code := runInstallCommand([]string{"--target", "shell", "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {

@@ -1750,3 +1750,167 @@ func TestInstallJSONSanitizesBackedUpAndSavedUpstreamURLs(t *testing.T) {
 		t.Fatalf("uninstall did not restore original Gemini URL:\n%s", restoredGemini)
 	}
 }
+
+func TestInstallShellIgnoresGenericProfileEnvAndParsesFishAndPowerShell(t *testing.T) {
+	t.Run("PROFILE_prod_does_not_clobber_cwd", func(t *testing.T) {
+		home := isolateInstallTestEnv(t)
+		workDir := t.TempDir()
+		origWD, err := os.Getwd()
+		if err != nil {
+			t.Fatalf("getwd: %v", err)
+		}
+		if err := os.Chdir(workDir); err != nil {
+			t.Fatalf("chdir: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+		// Generic CI/Unix env var PROFILE=prod MUST NEVER cause babel install --target shell
+		// to create or overwrite <cwd>/prod, even when SHELL=pwsh or SHELL is unset.
+		t.Setenv("PROFILE", "prod")
+		t.Setenv("BABEL_PWSH_PROFILE", "")
+		t.Setenv("SHELL", "pwsh")
+
+		var out, errBuf bytes.Buffer
+		if code := runInstallCommand([]string{"--target", "shell", "--yes", "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+			t.Fatalf("shell install with PROFILE=prod failed: code=%d out=%s err=%s", code, out.String(), errBuf.String())
+		}
+		if pathExists(filepath.Join(workDir, "prod")) {
+			t.Fatalf("P1-4 regression: PROFILE=prod clobbered CWD file %s", filepath.Join(workDir, "prod"))
+		}
+
+		tgt := &shellTarget{}
+		wantPath := tgt.powershellProfilePath(installContext{HomeDir: home, Env: os.Getenv})
+		if filepath.Dir(wantPath) == workDir || filepath.Base(wantPath) == "prod" {
+			t.Fatalf("powershellProfilePath resolved into CWD/prod: %q", wantPath)
+		}
+		if !pathExists(wantPath) {
+			t.Fatalf("expected standard platform PowerShell profile at %s", wantPath)
+		}
+
+		// Also verify SHELL="" with no existing rc files does not touch <cwd>/prod even if <cwd>/prod exists.
+		existingProd := filepath.Join(workDir, "prod")
+		mustWriteTestFile(t, existingProd, "DO_NOT_TOUCH=1\n")
+		home2 := isolateInstallTestEnv(t)
+		t.Setenv("PROFILE", "prod")
+		t.Setenv("BABEL_PWSH_PROFILE", "")
+		t.Setenv("SHELL", "")
+		out.Reset()
+		errBuf.Reset()
+		if code := runInstallCommand([]string{"--target", "shell", "--yes", "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+			t.Fatalf("shell install with empty SHELL and PROFILE=prod failed: code=%d err=%s", code, errBuf.String())
+		}
+		if got := mustReadTestFile(t, existingProd); got != "DO_NOT_TOUCH=1\n" {
+			t.Fatalf("P1-4 regression: existing CWD 'prod' file modified:\n%s", got)
+		}
+		_ = home2
+
+		// Explicit BABEL_PWSH_PROFILE IS honored.
+		explicitPS := filepath.Join(home, "custom-pwsh", "profile.ps1")
+		t.Setenv("SHELL", "pwsh")
+		t.Setenv("BABEL_PWSH_PROFILE", explicitPS)
+		if got := tgt.powershellProfilePath(installContext{HomeDir: home, Env: os.Getenv}); got != explicitPS {
+			t.Fatalf("BABEL_PWSH_PROFILE ignored: got %q want %q", got, explicitPS)
+		}
+	})
+
+	t.Run("fish_and_powershell_env_parser_edge_cases", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			src     string
+			key     string
+			wantVal string
+			wantOK  bool
+		}{
+			{
+				name:   "fish_erase_with_inline_comment",
+				src:    "set -e ANTHROPIC_BASE_URL # clear old relay\n",
+				key:    "ANTHROPIC_BASE_URL",
+				wantOK: false,
+			},
+			{
+				name:    "fish_erase_clears_prior_assignment",
+				src:     "set -gx ANTHROPIC_BASE_URL 'https://old-relay.example.com'\nset -e ANTHROPIC_BASE_URL # removed\n",
+				key:     "ANTHROPIC_BASE_URL",
+				wantOK:  false,
+			},
+			{
+				name:    "fish_semicolon_chaining_quoted",
+				src:     "set -gx OPENAI_BASE_URL 'https://fish-relay.example.com/v1'; echo hi\n",
+				key:     "OPENAI_BASE_URL",
+				wantVal: "https://fish-relay.example.com/v1",
+				wantOK:  true,
+			},
+			{
+				name:    "fish_semicolon_chaining_unquoted",
+				src:     "set -gx OPENAI_BASE_URL https://fish-bare.example.com/v1; echo hi\n",
+				key:     "OPENAI_BASE_URL",
+				wantVal: "https://fish-bare.example.com/v1",
+				wantOK:  true,
+			},
+			{
+				name:    "fish_tab_separators_and_comment",
+				src:     "set\t-gx\tGOOGLE_GEMINI_BASE_URL\t\"https://fish-tab.example.com/v1beta\"\t# trailing comment\n",
+				key:     "GOOGLE_GEMINI_BASE_URL",
+				wantVal: "https://fish-tab.example.com/v1beta",
+				wantOK:  true,
+			},
+			{
+				name:    "fish_quoted_hash_and_semicolon_preserved",
+				src:     "set -gx ANTHROPIC_BASE_URL 'https://relay.example.com/v1?a=1;b=2#frag' # real comment\n",
+				key:     "ANTHROPIC_BASE_URL",
+				wantVal: "https://relay.example.com/v1?a=1;b=2#frag",
+				wantOK:  true,
+			},
+			{
+				name:   "fish_query_flag_ignored",
+				src:    "set -q ANTHROPIC_BASE_URL https://not-a-value.example.com\n",
+				key:    "ANTHROPIC_BASE_URL",
+				wantOK: false,
+			},
+			{
+				name:    "pwsh_mixed_case_Env_single_quote_with_inline_comment",
+				src:     "$Env:OPENAI_BASE_URL = 'https://pwsh-relay.example.com/v1' # inline comment\n",
+				key:     "OPENAI_BASE_URL",
+				wantVal: "https://pwsh-relay.example.com/v1",
+				wantOK:  true,
+			},
+			{
+				name:    "pwsh_upper_ENV_double_quote_with_comment_no_space",
+				src:     "$ENV:ANTHROPIC_BASE_URL = \"https://pwsh-anth.example.com\"#attached-comment\n",
+				key:     "ANTHROPIC_BASE_URL",
+				wantVal: "https://pwsh-anth.example.com",
+				wantOK:  true,
+			},
+			{
+				name:    "pwsh_bom_and_semicolon_chain",
+				src:     "\xef\xbb\xbf$Env:GOOGLE_GEMINI_BASE_URL = 'https://pwsh-gem.example.com/v1beta'; Write-Host 'ok'\n",
+				key:     "GOOGLE_GEMINI_BASE_URL",
+				wantVal: "https://pwsh-gem.example.com/v1beta",
+				wantOK:  true,
+			},
+			{
+				name:    "pwsh_quoted_hash_preserved",
+				src:     "$Env:OPENAI_BASE_URL = 'https://pwsh.example.com/v1#keep' # strip this\n",
+				key:     "OPENAI_BASE_URL",
+				wantVal: "https://pwsh.example.com/v1#keep",
+				wantOK:  true,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got, ok := extractShellEnvAssignment(tc.src, tc.key)
+				if ok != tc.wantOK || got != tc.wantVal {
+					t.Fatalf("extractShellEnvAssignment(%q, %q) = (%q, %v), want (%q, %v)",
+						tc.src, tc.key, got, ok, tc.wantVal, tc.wantOK)
+				}
+			})
+		}
+
+		// Verify scanShellProfileRelays does NOT produce a bogus "#" backup on `set -e KEY # comment`.
+		relays := scanShellProfileRelays("set -e ANTHROPIC_BASE_URL # comment\n$Env:OPENAI_BASE_URL = 'https://ps.example.com/v1' # comment\n")
+		if len(relays) != 1 || relays[0].Protocol != "openai" || relays[0].URL != "https://ps.example.com/v1" {
+			t.Fatalf("unexpected scanShellProfileRelays output: %+v", relays)
+		}
+	})
+}

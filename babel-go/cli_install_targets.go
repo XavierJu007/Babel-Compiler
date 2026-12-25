@@ -1606,7 +1606,7 @@ func (t *shellTarget) shellKind(ctx installContext, profilePath string) string {
 }
 
 func (t *shellTarget) powershellProfilePath(ctx installContext) string {
-	if p := strings.TrimSpace(ctx.getenv("PROFILE")); p != "" {
+	if p := strings.TrimSpace(ctx.getenv("BABEL_PWSH_PROFILE")); p != "" {
 		return absPathOrClean(p)
 	}
 	if runtime.GOOS == "windows" {
@@ -1694,42 +1694,316 @@ func (t *shellTarget) renderBlockBodyForPath(ctx installContext, profilePath str
 	}
 }
 
+func stripShellCommentAndSplitStatements(line string, pwshMode bool) []string {
+	var (
+		stmts           []string
+		inSingle        bool
+		inDouble        bool
+		afterCloseQuote bool
+		atTokenStart    = true
+		stmtStart       = 0
+	)
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if inSingle {
+			if pwshMode {
+				if c == '\'' {
+					if i+1 < len(line) && line[i+1] == '\'' {
+						i++
+						continue
+					}
+					inSingle = false
+					afterCloseQuote = true
+				}
+			} else {
+				if c == '\\' && i+1 < len(line) {
+					i++
+					continue
+				}
+				if c == '\'' {
+					inSingle = false
+					afterCloseQuote = true
+				}
+			}
+			continue
+		}
+		if inDouble {
+			if pwshMode {
+				if c == '`' && i+1 < len(line) {
+					i++
+					continue
+				}
+			} else {
+				if c == '\\' && i+1 < len(line) {
+					i++
+					continue
+				}
+			}
+			if c == '"' {
+				inDouble = false
+				afterCloseQuote = true
+			}
+			continue
+		}
+		if !pwshMode && c == '\\' && i+1 < len(line) {
+			i++
+			atTokenStart = false
+			afterCloseQuote = false
+			continue
+		}
+		if pwshMode && c == '`' && i+1 < len(line) {
+			i++
+			atTokenStart = false
+			afterCloseQuote = false
+			continue
+		}
+		switch c {
+		case '\'':
+			inSingle = true
+			atTokenStart = false
+			afterCloseQuote = false
+		case '"':
+			inDouble = true
+			atTokenStart = false
+			afterCloseQuote = false
+		case '#':
+			if atTokenStart || (pwshMode && afterCloseQuote) {
+				line = line[:i]
+				i = len(line)
+				break
+			}
+			atTokenStart = false
+			afterCloseQuote = false
+		case ';':
+			if s := strings.TrimSpace(line[stmtStart:i]); s != "" {
+				stmts = append(stmts, s)
+			}
+			stmtStart = i + 1
+			atTokenStart = true
+			afterCloseQuote = false
+		case ' ', '\t':
+			atTokenStart = true
+			afterCloseQuote = false
+		default:
+			atTokenStart = false
+			afterCloseQuote = false
+		}
+	}
+	if stmtStart <= len(line) {
+		if s := strings.TrimSpace(line[stmtStart:]); s != "" {
+			stmts = append(stmts, s)
+		}
+	}
+	return stmts
+}
+
+func tokenizeFishCommand(stmt string) []string {
+	var (
+		tokens   []string
+		buf      strings.Builder
+		inToken  bool
+		inSingle bool
+		inDouble bool
+	)
+	flush := func() {
+		if inToken {
+			tokens = append(tokens, buf.String())
+			buf.Reset()
+			inToken = false
+		}
+	}
+	for i := 0; i < len(stmt); i++ {
+		c := stmt[i]
+		if inSingle {
+			if c == '\\' && i+1 < len(stmt) && (stmt[i+1] == '\'' || stmt[i+1] == '\\') {
+				buf.WriteByte(stmt[i+1])
+				i++
+				continue
+			}
+			if c == '\'' {
+				inSingle = false
+				continue
+			}
+			buf.WriteByte(c)
+			continue
+		}
+		if inDouble {
+			if c == '\\' && i+1 < len(stmt) && (stmt[i+1] == '"' || stmt[i+1] == '\\' || stmt[i+1] == '$') {
+				buf.WriteByte(stmt[i+1])
+				i++
+				continue
+			}
+			if c == '"' {
+				inDouble = false
+				continue
+			}
+			buf.WriteByte(c)
+			continue
+		}
+		switch c {
+		case ' ', '\t':
+			flush()
+		case '\'':
+			inToken = true
+			inSingle = true
+		case '"':
+			inToken = true
+			inDouble = true
+		case '\\':
+			inToken = true
+			if i+1 < len(stmt) {
+				i++
+				buf.WriteByte(stmt[i])
+			}
+		default:
+			inToken = true
+			buf.WriteByte(c)
+		}
+	}
+	flush()
+	return tokens
+}
+
+func parseFishSetAssignment(stmt, envKey string) (val string, matched bool, erased bool) {
+	tokens := tokenizeFishCommand(stmt)
+	if len(tokens) < 2 || tokens[0] != "set" {
+		return "", false, false
+	}
+	var (
+		isErase bool
+		isQuery bool
+		idx     = 1
+	)
+	for ; idx < len(tokens); idx++ {
+		tok := tokens[idx]
+		if tok == "--" {
+			idx++
+			break
+		}
+		if !strings.HasPrefix(tok, "-") || tok == "-" {
+			break
+		}
+		if strings.HasPrefix(tok, "--") {
+			switch tok {
+			case "--erase":
+				isErase = true
+			case "--query", "--show", "--names":
+				isQuery = true
+			}
+			continue
+		}
+		for j := 1; j < len(tok); j++ {
+			switch tok[j] {
+			case 'e':
+				isErase = true
+			case 'q', 'S', 'n':
+				isQuery = true
+			}
+		}
+	}
+	if isQuery || idx >= len(tokens) || tokens[idx] != envKey {
+		return "", false, false
+	}
+	if isErase {
+		return "", true, true
+	}
+	if idx+1 >= len(tokens) {
+		return "", true, true
+	}
+	v := strings.TrimSpace(tokens[idx+1])
+	if v == "" {
+		return "", true, true
+	}
+	return v, true, false
+}
+
+func unquotePowerShellValue(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) >= 2 && s[0] == '\'' && s[len(s)-1] == '\'' {
+		var b strings.Builder
+		b.Grow(len(s) - 2)
+		for i := 1; i < len(s)-1; i++ {
+			if s[i] == '\'' {
+				if i+1 < len(s)-1 && s[i+1] == '\'' {
+					b.WriteByte('\'')
+					i++
+					continue
+				}
+				return s
+			}
+			b.WriteByte(s[i])
+		}
+		return b.String()
+	}
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		var b strings.Builder
+		b.Grow(len(s) - 2)
+		for i := 1; i < len(s)-1; i++ {
+			if s[i] == '`' && i+1 < len(s)-1 {
+				i++
+				b.WriteByte(s[i])
+				continue
+			}
+			if s[i] == '"' {
+				return s
+			}
+			b.WriteByte(s[i])
+		}
+		return b.String()
+	}
+	return s
+}
+
 func extractShellEnvAssignment(src, envKey string) (string, bool) {
 	if val, ok := dotenvGet(src, envKey); ok && strings.TrimSpace(val) != "" {
 		return strings.TrimSpace(val), true
 	}
-	for _, rawLine := range strings.Split(strings.ReplaceAll(src, "\r\n", "\n"), "\n") {
+	body, _ := stripUTF8BOMString(src)
+	var (
+		lastVal string
+		found   bool
+	)
+	pwshTarget := "$env:" + envKey
+	for _, rawLine := range strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n") {
 		line := strings.TrimSpace(rawLine)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		// fish: set -gx KEY "VAL" or set -gx KEY VAL
-		if strings.HasPrefix(line, "set ") {
-			fields := strings.Fields(line)
-			for i := 1; i < len(fields)-1; i++ {
-				if fields[i] == envKey {
-					val := strings.Trim(fields[i+1], `"'`)
-					if val != "" {
-						return val, true
+		// PowerShell: $env:KEY = 'VAL' / $Env:KEY = "VAL" (case-insensitive)
+		if strings.Contains(strings.ToLower(line), "$env:") {
+			for _, stmt := range stripShellCommentAndSplitStatements(line, true) {
+				if eq := strings.IndexByte(stmt, '='); eq > 0 {
+					left := strings.TrimSpace(stmt[:eq])
+					if strings.EqualFold(left, pwshTarget) {
+						val := strings.TrimSpace(unquotePowerShellValue(stmt[eq+1:]))
+						if val != "" {
+							lastVal = val
+							found = true
+						} else {
+							lastVal = ""
+							found = false
+						}
 					}
 				}
 			}
+			continue
 		}
-		// PowerShell: $env:KEY = 'VAL' or $env:KEY = "VAL"
-		if strings.HasPrefix(line, "$env:"+envKey) {
-			if eq := strings.IndexByte(line, '='); eq > 0 {
-				left := strings.TrimSpace(line[:eq])
-				if left == "$env:"+envKey {
-					val := strings.TrimSpace(line[eq+1:])
-					val = strings.Trim(val, `"'`)
-					if val != "" {
-						return val, true
+		// fish: set -gx KEY "VAL" / set\t-gx KEY 'VAL'; cmd / set -e KEY # comment
+		for _, stmt := range stripShellCommentAndSplitStatements(line, false) {
+			if strings.HasPrefix(stmt, "set ") || strings.HasPrefix(stmt, "set\t") {
+				if val, matched, erased := parseFishSetAssignment(stmt, envKey); matched {
+					if erased {
+						lastVal = ""
+						found = false
+					} else {
+						lastVal = val
+						found = true
 					}
 				}
 			}
 		}
 	}
-	return "", false
+	return lastVal, found
 }
 
 func scanShellProfileRelays(src string) []backedUpUpstream {

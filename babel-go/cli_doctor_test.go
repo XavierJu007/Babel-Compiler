@@ -1189,3 +1189,33 @@ func TestCLIDoctorDaemonDriftSuggestsStopAllWhenMultipleDaemons(t *testing.T) {
 		t.Fatalf("expected FixCmd='babel daemon stop all && babel serve' for >1 daemons, got %+v", chk)
 	}
 }
+
+func TestCLIDoctorRedactsInvalidProxyProbeAddressSecrets(t *testing.T) {
+	t.Setenv("BABEL_LANG", "en")
+	const (
+		secretSK   = "sk-ant-api03-doctorsecret1234567890"
+		secretPass = "plainDoctorPass88"
+		secretQKey = "AIzaSyDoctorQuerySecret99999"
+	)
+
+	badAddrs := []string{
+		"http://user:" + secretSK,
+		"http://user:" + secretSK + "@127.0.0.1:8080",
+		"http://user:" + secretPass + "@127.0.0.1:8080?key=" + secretQKey,
+		"user:" + secretPass + "@127.0.0.1:8080",
+		"127.0.0.1:" + secretSK,
+	}
+
+	for _, raw := range badAddrs {
+		checks := checkDoctorProxyWithAuth(raw, true)
+		if len(checks) != 1 || checks[0].Name != "proxy" || checks[0].Status != "fail" {
+			t.Fatalf("expected proxy fail check for %q, got %+v", raw, checks)
+		}
+		combined := checks[0].Summary + "\n" + checks[0].Detail
+		for _, secret := range []string{secretSK, secretPass, secretQKey} {
+			if strings.Contains(combined, secret) {
+				t.Fatalf("P1-5 regression: checkDoctorProxyWithAuth(%q) leaked secret %q in Summary/Detail:\n%s", raw, secret, combined)
+			}
+		}
+	}
+}

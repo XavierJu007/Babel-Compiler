@@ -87,6 +87,158 @@ type AuditHistoryEntry struct {
 	compHash           string
 	preSanitizedBody   bool
 	preSanitizedReason bool
+	sourceCode         uint8
+	protoCode          uint8
+	decisionCode       uint8
+}
+
+const (
+	auditSourceUnset uint8 = iota
+	auditSourceProxy
+	auditSourceCompile
+	auditSourceOther
+)
+
+const (
+	auditProtoUnset uint8 = iota
+	auditProtoOpenAI
+	auditProtoResponses
+	auditProtoAnthropic
+	auditProtoGemini
+	auditProtoCompiler
+	auditProtoOther
+)
+
+const (
+	auditDecisionUnset uint8 = iota
+	auditDecisionAdopted
+	auditDecisionLocalFast
+	auditDecisionDryRunWouldAdopt
+	auditDecisionDryRun
+	auditDecisionKeptOriginal
+	auditDecisionBudgetTimeout
+	auditDecisionBypass
+	auditDecisionOversize
+	auditDecisionUpstreamError
+	auditDecisionCanceled
+	auditDecisionFailed
+	auditDecisionOther
+)
+
+type auditEntryMeta struct {
+	unixTS         int64
+	originalTokens int
+	savedTokens    int
+	sourceCode     uint8
+	protoCode      uint8
+	decisionCode   uint8
+}
+
+func classifyAuditSource(s string) uint8 {
+	switch s {
+	case "proxy":
+		return auditSourceProxy
+	case "compile":
+		return auditSourceCompile
+	default:
+		return auditSourceOther
+	}
+}
+
+func classifyAuditProtocol(raw string) uint8 {
+	switch raw {
+	case "openai":
+		return auditProtoOpenAI
+	case "responses":
+		return auditProtoResponses
+	case "anthropic":
+		return auditProtoAnthropic
+	case "gemini":
+		return auditProtoGemini
+	case "compiler":
+		return auditProtoCompiler
+	}
+	trimmed := trimSpaceASCIIFast(raw)
+	switch trimmed {
+	case "openai":
+		return auditProtoOpenAI
+	case "responses":
+		return auditProtoResponses
+	case "anthropic":
+		return auditProtoAnthropic
+	case "gemini":
+		return auditProtoGemini
+	case "compiler":
+		return auditProtoCompiler
+	}
+	switch {
+	case strings.EqualFold(trimmed, "openai"),
+		strings.EqualFold(trimmed, "openai-chat"),
+		strings.EqualFold(trimmed, "openai_chat"),
+		strings.EqualFold(trimmed, "chat"):
+		return auditProtoOpenAI
+	case strings.EqualFold(trimmed, "responses"),
+		strings.EqualFold(trimmed, "openai-responses"),
+		strings.EqualFold(trimmed, "openai_responses"):
+		return auditProtoResponses
+	case strings.EqualFold(trimmed, "anthropic"),
+		strings.EqualFold(trimmed, "claude"):
+		return auditProtoAnthropic
+	case strings.EqualFold(trimmed, "gemini"),
+		strings.EqualFold(trimmed, "google"),
+		strings.EqualFold(trimmed, "google-gemini"):
+		return auditProtoGemini
+	case strings.EqualFold(trimmed, "compiler"):
+		return auditProtoCompiler
+	default:
+		return auditProtoOther
+	}
+}
+
+func classifyAuditDecision(d string) uint8 {
+	switch d {
+	case "adopted":
+		return auditDecisionAdopted
+	case "local_fast":
+		return auditDecisionLocalFast
+	case "dry_run_would_adopt":
+		return auditDecisionDryRunWouldAdopt
+	case "dry_run":
+		return auditDecisionDryRun
+	case "kept_original":
+		return auditDecisionKeptOriginal
+	case "budget_timeout":
+		return auditDecisionBudgetTimeout
+	case "bypass":
+		return auditDecisionBypass
+	case "oversize":
+		return auditDecisionOversize
+	case "upstream_error":
+		return auditDecisionUpstreamError
+	case "canceled":
+		return auditDecisionCanceled
+	case "failed":
+		return auditDecisionFailed
+	default:
+		return auditDecisionOther
+	}
+}
+
+func (e *AuditHistoryEntry) normalizeFilterCodes() {
+	e.sourceCode = classifyAuditSource(e.Source)
+	e.protoCode = classifyAuditProtocol(e.Protocol)
+	e.decisionCode = classifyAuditDecision(e.Decision)
+}
+
+func makeAuditEntryMeta(e *AuditHistoryEntry) auditEntryMeta {
+	return auditEntryMeta{
+		unixTS:         e.UnixTS,
+		originalTokens: e.OriginalTokens,
+		savedTokens:    e.SavedTokens,
+		sourceCode:     e.sourceCode,
+		protoCode:      e.protoCode,
+		decisionCode:   e.decisionCode,
+	}
 }
 
 type auditBlobRef struct {
@@ -150,11 +302,14 @@ type persistedAuditHistoryFile struct {
 type auditHistoryManager struct {
 	mu              sync.RWMutex
 	entries         []AuditHistoryEntry // oldest at head .. newest at len-1
+	meta            []auditEntryMeta    // compact parallel metadata aligned 1:1 with entries
 	head            int
 	firstNonEvicted int
 	idIndex         map[string]int
 	blobs           map[string]*auditBlobRef
 	uniqueBytes     int64
+	logicalBytes    int64
+	evictedCount    int64
 	evictedTotal    int64
 	minUnixTS       int64
 	outOfOrderTS    bool
@@ -192,10 +347,12 @@ var (
 )
 
 type auditHistoryPathCacheEntry struct {
-	override string
-	envCfg   string
-	home     string
-	path     string
+	override    string
+	envCfg      string
+	home        string
+	userProfile string
+	cwd         string
+	path        string
 }
 
 func isASCIIWhitespace(b byte) bool {
@@ -262,30 +419,59 @@ func auditHistoryFilePathCached() string {
 	curOverride := currentConfigPathOverride()
 	curEnv := strings.TrimSpace(os.Getenv("BABEL_CONFIG"))
 	curHome := os.Getenv("HOME")
+	curUserProfile := os.Getenv("USERPROFILE")
+	curCWD := ""
+	if curOverride == "" && curEnv == "" {
+		curCWD, _ = os.Getwd()
+	}
 	if cached := auditHistoryPathCache.Load(); cached != nil &&
 		cached.override == curOverride &&
 		cached.envCfg == curEnv &&
-		cached.home == curHome {
+		cached.home == curHome &&
+		cached.userProfile == curUserProfile &&
+		cached.cwd == curCWD {
 		return cached.path
 	}
 	p := auditHistoryFilePath()
 	auditHistoryPathCache.Store(&auditHistoryPathCacheEntry{
-		override: curOverride,
-		envCfg:   curEnv,
-		home:     curHome,
-		path:     p,
+		override:    curOverride,
+		envCfg:      curEnv,
+		home:        curHome,
+		userProfile: curUserProfile,
+		cwd:         curCWD,
+		path:        p,
 	})
 	return p
+}
+
+func (m *auditHistoryManager) addEntryStorageLocked(e *AuditHistoryEntry) {
+	m.logicalBytes += int64(len(e.Original) + len(e.Compiled))
+	if e.BodyEvicted {
+		m.evictedCount++
+	}
+}
+
+func (m *auditHistoryManager) subtractEntryStorageLocked(e *AuditHistoryEntry) {
+	m.logicalBytes -= int64(len(e.Original) + len(e.Compiled))
+	if m.logicalBytes < 0 {
+		m.logicalBytes = 0
+	}
+	if e.BodyEvicted && m.evictedCount > 0 {
+		m.evictedCount--
+	}
 }
 
 func (m *auditHistoryManager) resetLocked() {
 	auditHistoryPathCache.Store(nil)
 	m.entries = nil
+	m.meta = nil
 	m.head = 0
 	m.firstNonEvicted = 0
 	m.idIndex = make(map[string]int)
 	m.blobs = make(map[string]*auditBlobRef)
 	m.uniqueBytes = 0
+	m.logicalBytes = 0
+	m.evictedCount = 0
 	m.evictedTotal = 0
 	m.minUnixTS = 0
 	m.outOfOrderTS = false
@@ -304,8 +490,11 @@ func (m *auditHistoryManager) compactLocked() {
 	}
 	if m.head >= len(m.entries) {
 		m.entries = nil
+		m.meta = nil
 		m.head = 0
 		m.firstNonEvicted = 0
+		m.logicalBytes = 0
+		m.evictedCount = 0
 		m.idIndex = make(map[string]int)
 		return
 	}
@@ -315,6 +504,10 @@ func (m *auditHistoryManager) compactLocked() {
 		m.entries[i] = AuditHistoryEntry{}
 	}
 	m.entries = m.entries[:active]
+	if len(m.meta) >= m.head+active {
+		copy(m.meta[:active], m.meta[m.head:m.head+active])
+		m.meta = m.meta[:active]
+	}
 	m.firstNonEvicted -= m.head
 	if m.firstNonEvicted < 0 {
 		m.firstNonEvicted = 0
@@ -395,6 +588,8 @@ func (m *auditHistoryManager) hasExclusiveLargeBodyLocked(entry AuditHistoryEntr
 }
 
 func (m *auditHistoryManager) evictEntryBodyLocked(entry *AuditHistoryEntry) {
+	oldBytes := int64(len(entry.Original) + len(entry.Compiled))
+	wasEvicted := entry.BodyEvicted
 	origPreview := truncateProxyLogPreview(entry.Original, auditHistoryEvictedPreviewBytes, auditHistoryEvictedNotice)
 	compPreview := origPreview
 	if entry.Compiled != entry.Original {
@@ -415,6 +610,13 @@ func (m *auditHistoryManager) evictEntryBodyLocked(entry *AuditHistoryEntry) {
 		entry.Compiled, entry.compHash = m.internBlobLocked(compPreview)
 	}
 	entry.BodyEvicted = true
+	m.logicalBytes += int64(len(entry.Original)+len(entry.Compiled)) - oldBytes
+	if m.logicalBytes < 0 {
+		m.logicalBytes = 0
+	}
+	if !wasEvicted {
+		m.evictedCount++
+	}
 	m.evictedTotal++
 }
 
@@ -453,6 +655,7 @@ func (m *auditHistoryManager) pruneAndBoundLocked(now time.Time) {
 	if m.minUnixTS > 0 && m.minUnixTS < cutoffUnix {
 		for m.head < len(m.entries) && m.entries[m.head].UnixTS > 0 && m.entries[m.head].UnixTS < cutoffUnix {
 			oldest := m.entries[m.head]
+			m.subtractEntryStorageLocked(&oldest)
 			m.releaseEntryBlobsLocked(oldest)
 			delete(m.idIndex, oldest.ID)
 			m.entries[m.head] = AuditHistoryEntry{}
@@ -466,12 +669,17 @@ func (m *auditHistoryManager) pruneAndBoundLocked(now time.Time) {
 			m.minUnixTS = m.entries[m.head].UnixTS
 		} else {
 			kept := m.entries[:0]
+			var keptMeta []auditEntryMeta
+			if len(m.meta) >= len(m.entries) {
+				keptMeta = m.meta[:0]
+			}
 			m.minUnixTS = 0
 			m.outOfOrderTS = false
 			var prevTS int64
 			for i := m.head; i < len(m.entries); i++ {
 				e := m.entries[i]
 				if e.UnixTS > 0 && e.UnixTS < cutoffUnix {
+					m.subtractEntryStorageLocked(&e)
 					m.releaseEntryBlobsLocked(e)
 					delete(m.idIndex, e.ID)
 					m.markDirtyLocked()
@@ -489,11 +697,17 @@ func (m *auditHistoryManager) pruneAndBoundLocked(now time.Time) {
 					prevTS = e.UnixTS
 				}
 				kept = append(kept, e)
+				if keptMeta != nil {
+					keptMeta = append(keptMeta, m.meta[i])
+				}
 			}
 			for i := len(kept); i < len(m.entries); i++ {
 				m.entries[i] = AuditHistoryEntry{}
 			}
 			m.entries = kept
+			if keptMeta != nil {
+				m.meta = keptMeta
+			}
 			m.head = 0
 			m.firstNonEvicted = 0
 			m.idIndex = make(map[string]int, len(kept))
@@ -509,6 +723,7 @@ func (m *auditHistoryManager) pruneAndBoundLocked(now time.Time) {
 	}
 	for len(m.entries)-m.head > maxEntries {
 		oldest := m.entries[m.head]
+		m.subtractEntryStorageLocked(&oldest)
 		m.releaseEntryBlobsLocked(oldest)
 		delete(m.idIndex, oldest.ID)
 		m.entries[m.head] = AuditHistoryEntry{}
@@ -520,8 +735,11 @@ func (m *auditHistoryManager) pruneAndBoundLocked(now time.Time) {
 	}
 	if m.head >= len(m.entries) {
 		m.entries = nil
+		m.meta = nil
 		m.head = 0
 		m.firstNonEvicted = 0
+		m.logicalBytes = 0
+		m.evictedCount = 0
 		m.minUnixTS = 0
 		m.outOfOrderTS = false
 		if len(m.idIndex) > 0 {
@@ -612,10 +830,17 @@ func (m *auditHistoryManager) insertLocked(entry AuditHistoryEntry, now time.Tim
 		entry.Compiled, entry.compHash = m.internBlobWithHashLocked(entry.Compiled, preCompHash)
 	}
 
+	entry.normalizeFilterCodes()
+
 	// Deduplicate by ID in O(1) when updating/re-inserting.
 	if oldIdx, exists := m.idIndex[entry.ID]; exists && oldIdx >= m.head && oldIdx < len(m.entries) {
+		m.subtractEntryStorageLocked(&m.entries[oldIdx])
 		m.releaseEntryBlobsLocked(m.entries[oldIdx])
 		m.entries[oldIdx] = entry
+		if oldIdx < len(m.meta) {
+			m.meta[oldIdx] = makeAuditEntryMeta(&entry)
+		}
+		m.addEntryStorageLocked(&entry)
 		if oldIdx < m.firstNonEvicted {
 			m.firstNonEvicted = oldIdx
 		}
@@ -643,6 +868,8 @@ func (m *auditHistoryManager) insertLocked(entry AuditHistoryEntry, now time.Tim
 	}
 	idx := len(m.entries)
 	m.entries = append(m.entries, entry)
+	m.meta = append(m.meta, makeAuditEntryMeta(&entry))
+	m.addEntryStorageLocked(&entry)
 	m.idIndex[entry.ID] = idx
 	m.markDirtyLocked()
 	m.pruneAndBoundLocked(now)
@@ -809,7 +1036,8 @@ func recordPreparedProxyAuditHistory(hist AuditHistoryEntry, now time.Time) {
 	auditHistory.mu.Unlock()
 }
 
-func applyOutcomeToAuditHistoryEntryLocked(e *AuditHistoryEntry, decision, safeNote string, redNote bool, upstreamStatus int) {
+func applyOutcomeToAuditHistoryEntryLocked(idx int, decision, safeNote string, redNote bool, upstreamStatus int) {
+	e := &auditHistory.entries[idx]
 	if upstreamStatus > 0 {
 		e.UpstreamStatus = upstreamStatus
 		auditHistory.markDirtyLocked()
@@ -823,11 +1051,16 @@ func applyOutcomeToAuditHistoryEntryLocked(e *AuditHistoryEntry, decision, safeN
 		if tmp.Decision != e.Decision || tmp.Reason != e.Reason {
 			e.Decision = tmp.Decision
 			e.Reason = tmp.Reason
+			e.decisionCode = classifyAuditDecision(e.Decision)
 			if redNote {
 				e.Redacted = true
 			}
 			if decision == "upstream_error" || decision == "canceled" || decision == "budget_timeout" {
 				e.SavedTokens = 0
+			}
+			if idx < len(auditHistory.meta) {
+				auditHistory.meta[idx].decisionCode = e.decisionCode
+				auditHistory.meta[idx].savedTokens = e.SavedTokens
 			}
 			auditHistory.markDirtyLocked()
 		}
@@ -844,7 +1077,7 @@ func updateProxyAuditHistoryOutcome(logIDs []string, decision, note string, upst
 	defer auditHistory.mu.Unlock()
 	if len(logIDs) == 1 {
 		if idx, ok := auditHistory.idIndex[logIDs[0]]; ok && idx >= auditHistory.head && idx < len(auditHistory.entries) {
-			applyOutcomeToAuditHistoryEntryLocked(&auditHistory.entries[idx], decision, safeNote, redNote, upstreamStatus)
+			applyOutcomeToAuditHistoryEntryLocked(idx, decision, safeNote, redNote, upstreamStatus)
 		}
 		return
 	}
@@ -855,7 +1088,7 @@ func updateProxyAuditHistoryOutcome(logIDs []string, decision, note string, upst
 		}
 		seen[id] = struct{}{}
 		if idx, ok := auditHistory.idIndex[id]; ok && idx >= auditHistory.head && idx < len(auditHistory.entries) {
-			applyOutcomeToAuditHistoryEntryLocked(&auditHistory.entries[idx], decision, safeNote, redNote, upstreamStatus)
+			applyOutcomeToAuditHistoryEntryLocked(idx, decision, safeNote, redNote, upstreamStatus)
 		}
 	}
 }
@@ -1085,17 +1318,21 @@ const (
 )
 
 type auditHistoryQueryFilter struct {
-	source        string
-	checkSource   bool
-	decision      string
-	decisionMode  uint8
-	protoLower    string
-	protoKind     protocol.Kind
-	checkProto    bool
-	minUnix       int64
-	checkRange    bool
-	queryLower    string
-	queryASCII    bool
+	source         string
+	sourceCode     uint8
+	checkSource    bool
+	decision       string
+	decisionMode   uint8
+	decisionMask   uint16
+	protoLower     string
+	protoTrimLower string
+	protoKind      protocol.Kind
+	protoCode      uint8
+	checkProto     bool
+	minUnix        int64
+	checkRange     bool
+	queryLower     string
+	queryASCII     bool
 }
 
 func newAuditHistoryQueryFilter(source, decision, protocolFilter, rangeKey, queryLower string, nowUnix int64) auditHistoryQueryFilter {
@@ -1106,6 +1343,7 @@ func newAuditHistoryQueryFilter(source, decision, protocolFilter, rangeKey, quer
 	}
 	if source != "" && source != "all" {
 		f.checkSource = true
+		f.sourceCode = classifyAuditSource(source)
 	}
 	if protocolFilter == "compile" {
 		protocolFilter = "compiler"
@@ -1113,25 +1351,36 @@ func newAuditHistoryQueryFilter(source, decision, protocolFilter, rangeKey, quer
 	if protocolFilter != "" && protocolFilter != "all" {
 		f.checkProto = true
 		f.protoLower = protocolFilter
+		f.protoTrimLower = trimSpaceASCIIFast(protocolFilter)
 		f.protoKind = protocol.NormalizeKind(protocolFilter)
+		f.protoCode = classifyAuditProtocol(protocolFilter)
 	}
 	switch decision {
 	case "", "all":
 		f.decisionMode = auditDecFilterAll
 	case "adopted":
 		f.decisionMode = auditDecFilterAdopted
+		f.decisionMask = 1 << auditDecisionAdopted
 	case "local_fast":
 		f.decisionMode = auditDecFilterLocalFast
+		f.decisionMask = 1 << auditDecisionLocalFast
 	case "dry_run":
 		f.decisionMode = auditDecFilterDryRun
+		f.decisionMask = (1 << auditDecisionDryRunWouldAdopt) | (1 << auditDecisionDryRun)
 	case "kept_original":
 		f.decisionMode = auditDecFilterKeptOriginal
+		f.decisionMask = (1 << auditDecisionKeptOriginal) | (1 << auditDecisionBudgetTimeout) | (1 << auditDecisionBypass) | (1 << auditDecisionOversize)
 	case "upstream_error", "error":
 		f.decisionMode = auditDecFilterUpstreamError
+		f.decisionMask = (1 << auditDecisionUpstreamError) | (1 << auditDecisionCanceled)
 	case "failed":
 		f.decisionMode = auditDecFilterFailed
+		f.decisionMask = 1 << auditDecisionFailed
 	default:
 		f.decisionMode = auditDecFilterExact
+		if dc := classifyAuditDecision(decision); dc != auditDecisionOther {
+			f.decisionMask = 1 << dc
+		}
 	}
 	switch rangeKey {
 	case "1h":
@@ -1151,6 +1400,38 @@ func newAuditHistoryQueryFilter(source, decision, protocolFilter, rangeKey, quer
 		f.queryASCII = isASCII(queryLower)
 	}
 	return f
+}
+
+func (f *auditHistoryQueryFilter) canUseMetaOnly() bool {
+	if f.queryLower != "" {
+		return false
+	}
+	if f.checkSource && f.sourceCode == auditSourceOther {
+		return false
+	}
+	if f.checkProto && f.protoCode == auditProtoOther {
+		return false
+	}
+	if f.decisionMode == auditDecFilterExact && f.decisionMask == 0 {
+		return false
+	}
+	return true
+}
+
+func (f *auditHistoryQueryFilter) matchesMeta(m *auditEntryMeta) bool {
+	if f.checkSource && m.sourceCode != f.sourceCode {
+		return false
+	}
+	if f.checkProto && m.protoCode != f.protoCode {
+		return false
+	}
+	if f.decisionMask != 0 && (f.decisionMask&(1<<m.decisionCode)) == 0 {
+		return false
+	}
+	if f.checkRange && m.unixTS > 0 && m.unixTS < f.minUnix {
+		return false
+	}
+	return true
 }
 
 func trimSpaceASCIIFast(s string) string {
@@ -1196,44 +1477,37 @@ func matchesAuditProtocolFilter(itemProto, filterLower string, filterKind protoc
 }
 
 func (f *auditHistoryQueryFilter) matches(item *AuditHistoryEntry) bool {
-	if f.checkSource && item.Source != f.source {
-		return false
+	if f.checkSource {
+		sc := item.sourceCode
+		if sc == auditSourceUnset {
+			sc = classifyAuditSource(item.Source)
+		}
+		if sc != f.sourceCode || (sc == auditSourceOther && item.Source != f.source) {
+			return false
+		}
 	}
-	if f.checkProto && !matchesAuditProtocolFilter(item.Protocol, f.protoLower, f.protoKind) {
-		return false
+	if f.checkProto {
+		pc := item.protoCode
+		if pc == auditProtoUnset {
+			pc = classifyAuditProtocol(item.Protocol)
+		}
+		if pc != f.protoCode {
+			return false
+		}
+		if pc == auditProtoOther && !strings.EqualFold(trimSpaceASCIIFast(item.Protocol), f.protoTrimLower) {
+			return false
+		}
 	}
-	switch f.decisionMode {
-	case auditDecFilterAll:
-	case auditDecFilterAdopted:
-		if item.Decision != "adopted" {
+	if f.decisionMask != 0 {
+		dc := item.decisionCode
+		if dc == auditDecisionUnset {
+			dc = classifyAuditDecision(item.Decision)
+		}
+		if (f.decisionMask & (1 << dc)) == 0 {
 			return false
 		}
-	case auditDecFilterLocalFast:
-		if item.Decision != "local_fast" {
-			return false
-		}
-	case auditDecFilterDryRun:
-		if item.Decision != "dry_run_would_adopt" && item.Decision != "dry_run" {
-			return false
-		}
-	case auditDecFilterKeptOriginal:
-		switch item.Decision {
-		case "kept_original", "budget_timeout", "bypass", "oversize":
-		default:
-			return false
-		}
-	case auditDecFilterUpstreamError:
-		if item.Decision != "upstream_error" && item.Decision != "canceled" {
-			return false
-		}
-	case auditDecFilterFailed:
-		if item.Decision != "failed" {
-			return false
-		}
-	default:
-		if item.Decision != f.decision {
-			return false
-		}
+	} else if f.decisionMode == auditDecFilterExact && item.Decision != f.decision {
+		return false
 	}
 	if f.checkRange && item.UnixTS > 0 && item.UnixTS < f.minUnix {
 		return false
@@ -1374,48 +1648,100 @@ func queryAuditHistory(source, decision, protocol, rangeKey, query string, page,
 		failedCount    int
 		savedTokTotal  int64
 		origTokTotal   int64
-		logicalBytes   int64
-		evictedCount   int64
 	)
 	entries := auditHistory.entries
+	meta := auditHistory.meta
 	head := auditHistory.head
-	for i := len(entries) - 1; i >= head; i-- {
-		item := &entries[i]
-		logicalBytes += int64(len(item.Original) + len(item.Compiled))
-		if item.BodyEvicted {
-			evictedCount++
-		}
-		if !filter.matches(item) {
-			continue
-		}
-		if filteredTotal >= wantStart && filteredTotal < wantEnd {
-			pageIdx = append(pageIdx, i)
-		}
-		filteredTotal++
-		if item.Source == "compile" {
-			compileCount++
-		} else {
-			proxyCount++
-		}
-		switch item.Decision {
-		case "adopted":
-			adoptedCount++
-			if item.SavedTokens > 0 {
-				savedTokTotal += int64(item.SavedTokens)
-				origTokTotal += int64(item.OriginalTokens)
+	logicalBytes := auditHistory.logicalBytes
+	evictedCount := auditHistory.evictedCount
+	useMetaOnly := len(meta) == len(entries) && filter.canUseMetaOnly()
+	if useMetaOnly {
+		checkSource := filter.checkSource
+		wantSource := filter.sourceCode
+		checkProto := filter.checkProto
+		wantProto := filter.protoCode
+		decMask := filter.decisionMask
+		checkRange := filter.checkRange
+		minUnix := filter.minUnix
+		for i := len(meta) - 1; i >= head; i-- {
+			m := &meta[i]
+			if checkSource && m.sourceCode != wantSource {
+				continue
 			}
-		case "local_fast":
-			localFastCount++
-			if item.SavedTokens > 0 {
-				savedTokTotal += int64(item.SavedTokens)
-				origTokTotal += int64(item.OriginalTokens)
+			if checkProto && m.protoCode != wantProto {
+				continue
 			}
-		case "dry_run_would_adopt":
-			dryRunCount++
-		case "upstream_error", "canceled":
-			errorCount++
-		case "failed":
-			failedCount++
+			if decMask != 0 && (decMask&(1<<m.decisionCode)) == 0 {
+				continue
+			}
+			if checkRange && m.unixTS > 0 && m.unixTS < minUnix {
+				continue
+			}
+			if filteredTotal >= wantStart && filteredTotal < wantEnd {
+				pageIdx = append(pageIdx, i)
+			}
+			filteredTotal++
+			if m.sourceCode == auditSourceCompile {
+				compileCount++
+			} else {
+				proxyCount++
+			}
+			switch m.decisionCode {
+			case auditDecisionAdopted:
+				adoptedCount++
+				if m.savedTokens > 0 {
+					savedTokTotal += int64(m.savedTokens)
+					origTokTotal += int64(m.originalTokens)
+				}
+			case auditDecisionLocalFast:
+				localFastCount++
+				if m.savedTokens > 0 {
+					savedTokTotal += int64(m.savedTokens)
+					origTokTotal += int64(m.originalTokens)
+				}
+			case auditDecisionDryRunWouldAdopt:
+				dryRunCount++
+			case auditDecisionUpstreamError, auditDecisionCanceled:
+				errorCount++
+			case auditDecisionFailed:
+				failedCount++
+			}
+		}
+	} else {
+		for i := len(entries) - 1; i >= head; i-- {
+			item := &entries[i]
+			if !filter.matches(item) {
+				continue
+			}
+			if filteredTotal >= wantStart && filteredTotal < wantEnd {
+				pageIdx = append(pageIdx, i)
+			}
+			filteredTotal++
+			if item.sourceCode == auditSourceCompile {
+				compileCount++
+			} else {
+				proxyCount++
+			}
+			switch item.decisionCode {
+			case auditDecisionAdopted:
+				adoptedCount++
+				if item.SavedTokens > 0 {
+					savedTokTotal += int64(item.SavedTokens)
+					origTokTotal += int64(item.OriginalTokens)
+				}
+			case auditDecisionLocalFast:
+				localFastCount++
+				if item.SavedTokens > 0 {
+					savedTokTotal += int64(item.SavedTokens)
+					origTokTotal += int64(item.OriginalTokens)
+				}
+			case auditDecisionDryRunWouldAdopt:
+				dryRunCount++
+			case auditDecisionUpstreamError, auditDecisionCanceled:
+				errorCount++
+			case auditDecisionFailed:
+				failedCount++
+			}
 		}
 	}
 
@@ -1438,9 +1764,17 @@ func queryAuditHistory(source, decision, protocol, rangeKey, query string, page,
 	if end > start && start != wantStart {
 		need := end - start
 		pageIdx = pageIdx[:0]
-		for i := head; i < len(entries) && len(pageIdx) < need; i++ {
-			if filter.matches(&entries[i]) {
-				pageIdx = append(pageIdx, i)
+		if useMetaOnly {
+			for i := head; i < len(meta) && len(pageIdx) < need; i++ {
+				if filter.matchesMeta(&meta[i]) {
+					pageIdx = append(pageIdx, i)
+				}
+			}
+		} else {
+			for i := head; i < len(entries) && len(pageIdx) < need; i++ {
+				if filter.matches(&entries[i]) {
+					pageIdx = append(pageIdx, i)
+				}
 			}
 		}
 		for l, r := 0, len(pageIdx)-1; l < r; l, r = l+1, r-1 {
@@ -1561,9 +1895,58 @@ type auditBlobSnapshot struct {
 	text string
 }
 
-func writePersistedAuditHistoryStream(bw *bufio.Writer, blobs []auditBlobSnapshot, entries []persistedAuditEntry) error {
+func toPersistedAuditEntry(e *AuditHistoryEntry) persistedAuditEntry {
+	return persistedAuditEntry{
+		ID:                          e.ID,
+		CreatedAt:                   e.CreatedAt,
+		UnixTS:                      e.UnixTS,
+		Timestamp:                   e.Timestamp,
+		Source:                      e.Source,
+		Protocol:                    e.Protocol,
+		Role:                        e.Role,
+		Decision:                    e.Decision,
+		Strategy:                    e.Strategy,
+		ValidationMethod:            e.ValidationMethod,
+		UpstreamStatus:              e.UpstreamStatus,
+		ElapsedMs:                   e.ElapsedMs,
+		CacheHit:                    e.CacheHit,
+		Redacted:                    e.Redacted,
+		Dialect:                     e.Dialect,
+		Domains:                     e.Domains,
+		Ratio:                       e.Ratio,
+		Reason:                      e.Reason,
+		OriginalTokens:              e.OriginalTokens,
+		CompiledTokens:              e.CompiledTokens,
+		SavedTokens:                 e.SavedTokens,
+		RealPromptTokens:            e.RealPromptTokens,
+		UpstreamCachedTokens:        e.UpstreamCachedTokens,
+		UpstreamCacheCreationTokens: e.UpstreamCacheCreationTokens,
+		EstOrigTokens:               e.EstOrigTokens,
+		RealBillingRatio:            e.RealBillingRatio,
+		MeasurementKind:             e.MeasurementKind,
+		MeasurementEncoding:         e.MeasurementEncoding,
+		OriginalChars:               e.OriginalChars,
+		CompiledChars:               e.CompiledChars,
+		BodyEvicted:                 e.BodyEvicted,
+		RequestID:                   e.RequestID,
+		ClientName:                  e.ClientName,
+		UpstreamModel:               e.UpstreamModel,
+		Mode:                        e.Mode,
+		ReasonCode:                  e.ReasonCode,
+		ReasonLabel:                 e.ReasonLabel,
+		ReasonDetail:                e.ReasonDetail,
+		BlockReasons:                e.BlockReasons,
+		WhyAdopted:                  e.WhyAdopted,
+		Stages:                      e.Stages,
+		Metering:                    e.Metering,
+		OrigHash:                    e.origHash,
+		CompHash:                    e.compHash,
+	}
+}
+
+func writePersistedAuditHistoryStream(bw *bufio.Writer, blobs []auditBlobSnapshot, rawEntries []AuditHistoryEntry) error {
 	var scratch bytes.Buffer
-	scratch.Grow(64 * 1024)
+	scratch.Grow(128 * 1024)
 	enc := json.NewEncoder(&scratch)
 
 	if _, err := bw.WriteString(`{"schema_version":"` + auditHistorySchemaVersion + `","blobs":{`); err != nil {
@@ -1608,15 +1991,23 @@ func writePersistedAuditHistoryStream(bw *bufio.Writer, blobs []auditBlobSnapsho
 		return err
 	}
 	const chunkSize = 64
-	for i := 0; i < len(entries); i += chunkSize {
-		end := min(i+chunkSize, len(entries))
-		if i > 0 {
+	var chunk [chunkSize]persistedAuditEntry
+	wroteChunk := false
+	for pos := len(rawEntries) - 1; pos >= 0; {
+		n := 0
+		for n < chunkSize && pos >= 0 {
+			chunk[n] = toPersistedAuditEntry(&rawEntries[pos])
+			n++
+			pos--
+		}
+		if wroteChunk {
 			if err := bw.WriteByte(','); err != nil {
 				return err
 			}
 		}
+		wroteChunk = true
 		scratch.Reset()
-		if err := enc.Encode(entries[i:end]); err != nil {
+		if err := enc.Encode(chunk[:n]); err != nil {
 			return err
 		}
 		b := scratch.Bytes()
@@ -1634,32 +2025,66 @@ func writePersistedAuditHistoryStream(bw *bufio.Writer, blobs []auditBlobSnapsho
 	return err
 }
 
+func openBoundedRegularAuditHistoryFile(path string, maxBytes int64) (*os.File, int64, error) {
+	linfo, err := os.Lstat(path)
+	if err != nil {
+		return nil, 0, err
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
+		return nil, 0, fmt.Errorf("仅允许读取常规文件: %s", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, 0, err
+	}
+	finfo, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, 0, err
+	}
+	if !finfo.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, 0, fmt.Errorf("仅允许读取常规文件: %s", path)
+	}
+	size := finfo.Size()
+	if size > maxBytes {
+		_ = f.Close()
+		return nil, 0, fmt.Errorf("输入文件超过单文件大小上限 (%d 字节): %s", maxBytes, path)
+	}
+	return f, size, nil
+}
+
+type boundedAuditReader struct {
+	r    io.Reader
+	read int64
+	max  int64
+	path string
+}
+
+func (b *boundedAuditReader) Read(p []byte) (int, error) {
+	rem := b.max - b.read + 1
+	if rem <= 0 {
+		return 0, fmt.Errorf("输入文件超过单文件大小上限 (%d 字节): %s", b.max, b.path)
+	}
+	if int64(len(p)) > rem {
+		p = p[:rem]
+	}
+	n, err := b.r.Read(p)
+	b.read += int64(n)
+	if b.read > b.max {
+		return n, fmt.Errorf("输入文件超过单文件大小上限 (%d 字节): %s", b.max, b.path)
+	}
+	return n, err
+}
+
 // readBoundedAuditHistoryFile reads a regular non-symlink file up to maxBytes using a
 // single size-hinted allocation instead of io.ReadAll's 512B doubling growth.
 func readBoundedAuditHistoryFile(path string, maxBytes int64) ([]byte, error) {
-	linfo, err := os.Lstat(path)
-	if err != nil {
-		return nil, err
-	}
-	if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
-		return nil, fmt.Errorf("仅允许读取常规文件: %s", path)
-	}
-	f, err := os.Open(path)
+	f, size, err := openBoundedRegularAuditHistoryFile(path, maxBytes)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	finfo, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !finfo.Mode().IsRegular() {
-		return nil, fmt.Errorf("仅允许读取常规文件: %s", path)
-	}
-	size := finfo.Size()
-	if size > maxBytes {
-		return nil, fmt.Errorf("输入文件超过单文件大小上限 (%d 字节): %s", maxBytes, path)
-	}
 	initCap := int(size) + 1
 	if initCap < 512 {
 		initCap = 512
@@ -1694,33 +2119,165 @@ func readBoundedAuditHistoryFile(path string, maxBytes int64) ([]byte, error) {
 	return buf, nil
 }
 
+func skipAuditJSONWS(br *bufio.Reader) (byte, error) {
+	for {
+		n := br.Buffered()
+		if n == 0 {
+			if _, err := br.Peek(1); err != nil {
+				return 0, err
+			}
+			n = br.Buffered()
+		}
+		buf, err := br.Peek(n)
+		if len(buf) == 0 {
+			if err != nil {
+				return 0, err
+			}
+			return 0, io.EOF
+		}
+		for i, c := range buf {
+			if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+				continue
+			}
+			if i > 0 {
+				_, _ = br.Discard(i)
+			}
+			return c, nil
+		}
+		_, _ = br.Discard(len(buf))
+	}
+}
+
+func readAuditJSONValueRaw(br *bufio.Reader, dst []byte) ([]byte, error) {
+	first, err := skipAuditJSONWS(br)
+	if err != nil {
+		return dst, err
+	}
+	switch first {
+	case '{', '[':
+		depth := 0
+		inString := false
+		escaped := false
+		for {
+			n := br.Buffered()
+			if n == 0 {
+				if _, peekErr := br.Peek(1); peekErr != nil {
+					if peekErr == io.EOF {
+						return dst, io.ErrUnexpectedEOF
+					}
+					return dst, peekErr
+				}
+				n = br.Buffered()
+			}
+			buf, _ := br.Peek(n)
+			for i, c := range buf {
+				if inString {
+					if escaped {
+						escaped = false
+					} else if c == '\\' {
+						escaped = true
+					} else if c == '"' {
+						inString = false
+					}
+					continue
+				}
+				switch c {
+				case '"':
+					inString = true
+				case '{', '[':
+					depth++
+				case '}', ']':
+					depth--
+					if depth == 0 {
+						dst = append(dst, buf[:i+1]...)
+						_, _ = br.Discard(i + 1)
+						return dst, nil
+					}
+				}
+			}
+			dst = append(dst, buf...)
+			_, _ = br.Discard(len(buf))
+		}
+	case '"':
+		started := false
+		escaped := false
+		for {
+			n := br.Buffered()
+			if n == 0 {
+				if _, peekErr := br.Peek(1); peekErr != nil {
+					if peekErr == io.EOF {
+						return dst, io.ErrUnexpectedEOF
+					}
+					return dst, peekErr
+				}
+				n = br.Buffered()
+			}
+			buf, _ := br.Peek(n)
+			startIdx := 0
+			if !started {
+				started = true
+				startIdx = 1
+			}
+			for i := startIdx; i < len(buf); i++ {
+				c := buf[i]
+				if escaped {
+					escaped = false
+					continue
+				}
+				if c == '\\' {
+					escaped = true
+					continue
+				}
+				if c == '"' {
+					dst = append(dst, buf[:i+1]...)
+					_, _ = br.Discard(i + 1)
+					return dst, nil
+				}
+			}
+			dst = append(dst, buf...)
+			_, _ = br.Discard(len(buf))
+		}
+	case ',', ']', '}', ':':
+		return dst, fmt.Errorf("unexpected JSON token %q", first)
+	default:
+		for {
+			n := br.Buffered()
+			if n == 0 {
+				if _, peekErr := br.Peek(1); peekErr != nil {
+					if peekErr == io.EOF {
+						return dst, nil
+					}
+					return dst, peekErr
+				}
+				n = br.Buffered()
+			}
+			buf, _ := br.Peek(n)
+			for i, c := range buf {
+				switch c {
+				case ' ', '\t', '\r', '\n', ',', ']', '}':
+					dst = append(dst, buf[:i]...)
+					_, _ = br.Discard(i)
+					return dst, nil
+				}
+			}
+			dst = append(dst, buf...)
+			_, _ = br.Discard(len(buf))
+		}
+	}
+}
+
 func loadAuditHistory() {
-	data, err := readBoundedAuditHistoryFile(auditHistoryFilePath(), maxAuditHistoryMaxBytesCap*2)
+	path := auditHistoryFilePath()
+	const maxBytes = maxAuditHistoryMaxBytesCap * 2
+	f, fileSize, err := openBoundedRegularAuditHistoryFile(path, maxBytes)
 	if err != nil {
 		if !os.IsNotExist(err) {
 			recordPersistenceRead("audit_history_load", err)
 		}
 		return
 	}
-	var doc persistedAuditHistoryFile
-	if len(data) >= 4096 {
-		estCap := len(data) / 600
-		maxCap := max(auditHistoryMaxEntries+32, defaultAuditHistoryMaxEntries)
-		if estCap > maxCap {
-			estCap = maxCap
-		}
-		if estCap > 64 {
-			doc.Entries = make([]persistedAuditEntry, 0, estCap)
-		}
-	}
-	if err := json.Unmarshal(data, &doc); err != nil {
-		recordPersistenceRead("audit_history_load", err)
-		return
-	}
-	if doc.SchemaVersion != auditHistorySchemaVersion {
-		recordPersistenceRead("audit_history_load", fmt.Errorf("unsupported audit history schema: %s", doc.SchemaVersion))
-		return
-	}
+	defer f.Close()
+
 	now := time.Now()
 	retentionDays := auditHistoryRetentionDays
 	if retentionDays <= 0 {
@@ -1728,22 +2285,32 @@ func loadAuditHistory() {
 	}
 	cutoffUnix := now.Add(-time.Duration(retentionDays) * 24 * time.Hour).Unix()
 
-	// Sanitize each referenced blob in doc.Blobs once rather than redundantly per entry,
+	// Sanitize each referenced blob once rather than redundantly per entry,
 	// preserving known SHA-256 hashes when content is unchanged to avoid per-entry re-hashing.
 	type sanitizedAuditBlob struct {
 		text     string
 		hash     string
 		redacted bool
 	}
-	sanitizedBlobs := make(map[string]sanitizedAuditBlob, len(doc.Blobs))
+	var (
+		schemaVersion  string
+		rawBlobs       map[string]string
+		blobsSeen      bool
+		deferredBlobs  bool
+		sanitizedBlobs map[string]sanitizedAuditBlob
+		prepared       []AuditHistoryEntry
+	)
 	getSanitizedBlob := func(hash string) (string, string, bool) {
 		if hash == "" {
 			return "", "", false
 		}
+		if sanitizedBlobs == nil {
+			sanitizedBlobs = make(map[string]sanitizedAuditBlob, len(rawBlobs))
+		}
 		if sb, ok := sanitizedBlobs[hash]; ok {
 			return sb.text, sb.hash, sb.redacted
 		}
-		raw, exists := doc.Blobs[hash]
+		raw, exists := rawBlobs[hash]
 		if !exists || raw == "" {
 			sanitizedBlobs[hash] = sanitizedAuditBlob{}
 			return "", "", false
@@ -1757,120 +2324,376 @@ func loadAuditHistory() {
 		return cleaned, outHash, red
 	}
 
-	prepared := make([]AuditHistoryEntry, 0, len(doc.Entries))
-	for i := len(doc.Entries) - 1; i >= 0; i-- {
-		pe := &doc.Entries[i]
-		if pe.UnixTS > 0 && pe.UnixTS < cutoffUnix {
-			continue
+	br := bufio.NewReaderSize(&boundedAuditReader{r: f, max: maxBytes, path: path}, 256*1024)
+	firstByte, err := skipAuditJSONWS(br)
+	if err != nil {
+		recordPersistenceRead("audit_history_load", err)
+		return
+	}
+	if firstByte != '{' {
+		recordPersistenceRead("audit_history_load", fmt.Errorf("invalid audit history root token: %q", firstByte))
+		return
+	}
+	_, _ = br.ReadByte()
+
+	scratch := make([]byte, 0, 128*1024)
+	firstField := true
+	for {
+		next, err := skipAuditJSONWS(br)
+		if err != nil {
+			recordPersistenceRead("audit_history_load", err)
+			return
 		}
-		origText, origHash, redOrig := getSanitizedBlob(pe.OrigHash)
-		compText, compHash, redComp := origText, origHash, redOrig
-		if pe.CompHash != pe.OrigHash {
-			compText, compHash, redComp = getSanitizedBlob(pe.CompHash)
+		if next == '}' {
+			_, _ = br.ReadByte()
+			break
 		}
-		redacted := pe.Redacted || redOrig || redComp
-		safeRole := pe.Role
-		if !isCleanStandardAuditRole(safeRole) {
-			var redRole bool
-			safeRole, redRole = sanitizeAuditText(safeRole)
-			safeRole = truncateProxyLogText(safeRole, maxProxyLogRoleBytes)
-			if redRole {
-				redacted = true
+		if !firstField {
+			if next != ',' {
+				recordPersistenceRead("audit_history_load", fmt.Errorf("expected ',' in audit history root object, got %q", next))
+				return
+			}
+			_, _ = br.ReadByte()
+			next, err = skipAuditJSONWS(br)
+			if err != nil {
+				recordPersistenceRead("audit_history_load", err)
+				return
 			}
 		}
-		safeReason := pe.Reason
-		if safeReason != "" {
-			var redReason bool
-			safeReason, redReason = sanitizeAuditText(safeReason)
-			if redReason {
-				redacted = true
+		firstField = false
+		if next != '"' {
+			recordPersistenceRead("audit_history_load", fmt.Errorf("expected string key in audit history root object, got %q", next))
+			return
+		}
+		scratch, err = readAuditJSONValueRaw(br, scratch[:0])
+		if err != nil {
+			recordPersistenceRead("audit_history_load", err)
+			return
+		}
+		var key string
+		if err := json.Unmarshal(scratch, &key); err != nil {
+			recordPersistenceRead("audit_history_load", err)
+			return
+		}
+		colon, err := skipAuditJSONWS(br)
+		if err != nil {
+			recordPersistenceRead("audit_history_load", err)
+			return
+		}
+		if colon != ':' {
+			recordPersistenceRead("audit_history_load", fmt.Errorf("expected ':' after key %q, got %q", key, colon))
+			return
+		}
+		_, _ = br.ReadByte()
+
+		switch key {
+		case "schema_version":
+			scratch, err = readAuditJSONValueRaw(br, scratch[:0])
+			if err != nil {
+				recordPersistenceRead("audit_history_load", err)
+				return
+			}
+			if err := json.Unmarshal(scratch, &schemaVersion); err != nil {
+				recordPersistenceRead("audit_history_load", err)
+				return
+			}
+			if schemaVersion != auditHistorySchemaVersion {
+				recordPersistenceRead("audit_history_load", fmt.Errorf("unsupported audit history schema: %s", schemaVersion))
+				return
+			}
+		case "blobs":
+			scratch, err = readAuditJSONValueRaw(br, scratch[:0])
+			if err != nil {
+				recordPersistenceRead("audit_history_load", err)
+				return
+			}
+			if err := json.Unmarshal(scratch, &rawBlobs); err != nil {
+				recordPersistenceRead("audit_history_load", err)
+				return
+			}
+			blobsSeen = true
+			if len(rawBlobs) > 0 {
+				sanitizedBlobs = make(map[string]sanitizedAuditBlob, len(rawBlobs))
+			}
+			if cap(scratch) > 512*1024 {
+				scratch = make([]byte, 0, 128*1024)
+			}
+		case "entries":
+			arrStart, err := skipAuditJSONWS(br)
+			if err != nil {
+				recordPersistenceRead("audit_history_load", err)
+				return
+			}
+			if arrStart == 'n' {
+				scratch, err = readAuditJSONValueRaw(br, scratch[:0])
+				if err != nil {
+					recordPersistenceRead("audit_history_load", err)
+					return
+				}
+				if !bytes.Equal(scratch, []byte("null")) {
+					recordPersistenceRead("audit_history_load", fmt.Errorf("invalid entries value: %q", string(scratch)))
+					return
+				}
+				continue
+			}
+			if arrStart != '[' {
+				recordPersistenceRead("audit_history_load", fmt.Errorf("invalid audit history entries token: %q", arrStart))
+				return
+			}
+			_, _ = br.ReadByte()
+
+			if prepared == nil && fileSize >= 4096 {
+				estCap := int(fileSize / 600)
+				maxCap := max(auditHistoryMaxEntries+32, defaultAuditHistoryMaxEntries)
+				if estCap > maxCap {
+					estCap = maxCap
+				}
+				if estCap > 64 {
+					prepared = make([]AuditHistoryEntry, 0, estCap)
+				}
+			}
+
+			const decodeBatchSize = 64
+			batch := make([]persistedAuditEntry, 0, decodeBatchSize)
+			flushBatch := func() error {
+				scratch = append(scratch, ']')
+				batch = batch[:0]
+				if err := json.Unmarshal(scratch, &batch); err != nil {
+					return err
+				}
+				for j := range batch {
+					pe := &batch[j]
+					if pe.UnixTS > 0 && pe.UnixTS < cutoffUnix {
+						continue
+					}
+					var (
+						origText, origHash string
+						compText, compHash string
+						redOrig, redComp   bool
+					)
+					if blobsSeen {
+						origText, origHash, redOrig = getSanitizedBlob(pe.OrigHash)
+						compText, compHash, redComp = origText, origHash, redOrig
+						if pe.CompHash != pe.OrigHash {
+							compText, compHash, redComp = getSanitizedBlob(pe.CompHash)
+						}
+					} else {
+						if pe.OrigHash != "" || pe.CompHash != "" {
+							deferredBlobs = true
+						}
+						origHash = pe.OrigHash
+						compHash = pe.CompHash
+					}
+					redacted := pe.Redacted || redOrig || redComp
+					safeRole := pe.Role
+					if !isCleanStandardAuditRole(safeRole) {
+						var redRole bool
+						safeRole, redRole = sanitizeAuditText(safeRole)
+						safeRole = truncateProxyLogText(safeRole, maxProxyLogRoleBytes)
+						if redRole {
+							redacted = true
+						}
+					}
+					safeReason := pe.Reason
+					if safeReason != "" {
+						var redReason bool
+						safeReason, redReason = sanitizeAuditText(safeReason)
+						if redReason {
+							redacted = true
+						}
+					}
+					safeReasonLabel := pe.ReasonLabel
+					if safeReasonLabel != "" {
+						if cleaned, changed := redactSecretText(safeReasonLabel); changed {
+							safeReasonLabel = cleaned
+							redacted = true
+						}
+					}
+					safeReasonDetail := pe.ReasonDetail
+					if safeReasonDetail != "" {
+						if cleaned, changed := redactSecretText(safeReasonDetail); changed {
+							safeReasonDetail = truncateProxyLogText(cleaned, maxProxyLogTextBytes)
+							redacted = true
+						} else if len(safeReasonDetail) > maxProxyLogTextBytes {
+							safeReasonDetail = truncateProxyLogText(safeReasonDetail, maxProxyLogTextBytes)
+						}
+					}
+					safeBlockReasons := pe.BlockReasons
+					if len(safeBlockReasons) > 0 {
+						if cleaned, changed := redactBlockReasonsCOW(safeBlockReasons); changed {
+							safeBlockReasons = cleaned
+							redacted = true
+						}
+					}
+					safeWhyAdopted := pe.WhyAdopted
+					if len(safeWhyAdopted) > 0 {
+						if cleaned, changed := redactStringsCOW(safeWhyAdopted); changed {
+							safeWhyAdopted = cleaned
+							redacted = true
+						}
+					}
+					safeStages := pe.Stages
+					if len(safeStages) > 0 {
+						if cleaned, changed := redactStagesCOW(safeStages); changed {
+							safeStages = cleaned
+							redacted = true
+						}
+					}
+					prepared = append(prepared, AuditHistoryEntry{
+						ID:                          pe.ID,
+						CreatedAt:                   pe.CreatedAt,
+						UnixTS:                      pe.UnixTS,
+						Timestamp:                   pe.Timestamp,
+						Source:                      pe.Source,
+						Protocol:                    pe.Protocol,
+						Role:                        safeRole,
+						Decision:                    pe.Decision,
+						Strategy:                    pe.Strategy,
+						ValidationMethod:            pe.ValidationMethod,
+						UpstreamStatus:              pe.UpstreamStatus,
+						ElapsedMs:                   pe.ElapsedMs,
+						CacheHit:                    pe.CacheHit,
+						Redacted:                    redacted,
+						Dialect:                     pe.Dialect,
+						Domains:                     pe.Domains,
+						Ratio:                       pe.Ratio,
+						Reason:                      safeReason,
+						OriginalTokens:              pe.OriginalTokens,
+						CompiledTokens:              pe.CompiledTokens,
+						SavedTokens:                 pe.SavedTokens,
+						RealPromptTokens:            pe.RealPromptTokens,
+						UpstreamCachedTokens:        pe.UpstreamCachedTokens,
+						UpstreamCacheCreationTokens: pe.UpstreamCacheCreationTokens,
+						EstOrigTokens:               pe.EstOrigTokens,
+						RealBillingRatio:            pe.RealBillingRatio,
+						MeasurementKind:             pe.MeasurementKind,
+						MeasurementEncoding:         pe.MeasurementEncoding,
+						OriginalChars:               pe.OriginalChars,
+						CompiledChars:               pe.CompiledChars,
+						BodyEvicted:                 pe.BodyEvicted,
+						RequestID:                   pe.RequestID,
+						ClientName:                  pe.ClientName,
+						UpstreamModel:               pe.UpstreamModel,
+						Mode:                        pe.Mode,
+						ReasonCode:                  pe.ReasonCode,
+						ReasonLabel:                 safeReasonLabel,
+						ReasonDetail:                safeReasonDetail,
+						BlockReasons:                safeBlockReasons,
+						WhyAdopted:                  safeWhyAdopted,
+						Stages:                      safeStages,
+						Metering:                    pe.Metering,
+						Original:                    origText,
+						Compiled:                    compText,
+						origHash:                    origHash,
+						compHash:                    compHash,
+					})
+				}
+				clear(batch)
+				return nil
+			}
+
+			firstElem := true
+			batchCount := 0
+			scratch = append(scratch[:0], '[')
+			for {
+				elStart, err := skipAuditJSONWS(br)
+				if err != nil {
+					recordPersistenceRead("audit_history_load", err)
+					return
+				}
+				if firstElem && elStart == ']' {
+					_, _ = br.ReadByte()
+					break
+				}
+				firstElem = false
+				if batchCount > 0 {
+					scratch = append(scratch, ',')
+				}
+				scratch, err = readAuditJSONValueRaw(br, scratch)
+				if err != nil {
+					recordPersistenceRead("audit_history_load", err)
+					return
+				}
+				batchCount++
+				sep, err := skipAuditJSONWS(br)
+				if err != nil {
+					recordPersistenceRead("audit_history_load", err)
+					return
+				}
+				if sep == ']' {
+					_, _ = br.ReadByte()
+					if err := flushBatch(); err != nil {
+						recordPersistenceRead("audit_history_load", err)
+						return
+					}
+					break
+				}
+				if sep != ',' {
+					recordPersistenceRead("audit_history_load", fmt.Errorf("expected ',' or ']' in audit history entries, got %q", sep))
+					return
+				}
+				_, _ = br.ReadByte()
+				afterComma, err := skipAuditJSONWS(br)
+				if err != nil {
+					recordPersistenceRead("audit_history_load", err)
+					return
+				}
+				if afterComma == ']' {
+					recordPersistenceRead("audit_history_load", fmt.Errorf("trailing comma in audit history entries"))
+					return
+				}
+				if batchCount >= decodeBatchSize {
+					if err := flushBatch(); err != nil {
+						recordPersistenceRead("audit_history_load", err)
+						return
+					}
+					scratch = append(scratch[:0], '[')
+					batchCount = 0
+				}
+			}
+		default:
+			scratch, err = readAuditJSONValueRaw(br, scratch[:0])
+			if err != nil {
+				recordPersistenceRead("audit_history_load", err)
+				return
+			}
+			if !json.Valid(scratch) {
+				recordPersistenceRead("audit_history_load", fmt.Errorf("invalid JSON value for field %q", key))
+				return
 			}
 		}
-		safeReasonLabel := pe.ReasonLabel
-		if safeReasonLabel != "" {
-			if cleaned, changed := redactSecretText(safeReasonLabel); changed {
-				safeReasonLabel = cleaned
-				redacted = true
+	}
+	if _, err := skipAuditJSONWS(br); err != io.EOF {
+		if err == nil {
+			err = fmt.Errorf("unexpected trailing data in audit history")
+		}
+		recordPersistenceRead("audit_history_load", err)
+		return
+	}
+	if schemaVersion != auditHistorySchemaVersion {
+		recordPersistenceRead("audit_history_load", fmt.Errorf("unsupported audit history schema: %s", schemaVersion))
+		return
+	}
+	if deferredBlobs {
+		for i := range prepared {
+			e := &prepared[i]
+			origText, origHash, redOrig := getSanitizedBlob(e.origHash)
+			compText, compHash, redComp := origText, origHash, redOrig
+			if e.compHash != e.origHash {
+				compText, compHash, redComp = getSanitizedBlob(e.compHash)
+			}
+			e.Original = origText
+			e.origHash = origHash
+			e.Compiled = compText
+			e.compHash = compHash
+			if redOrig || redComp {
+				e.Redacted = true
 			}
 		}
-		safeReasonDetail := pe.ReasonDetail
-		if safeReasonDetail != "" {
-			if cleaned, changed := redactSecretText(safeReasonDetail); changed {
-				safeReasonDetail = truncateProxyLogText(cleaned, maxProxyLogTextBytes)
-				redacted = true
-			} else if len(safeReasonDetail) > maxProxyLogTextBytes {
-				safeReasonDetail = truncateProxyLogText(safeReasonDetail, maxProxyLogTextBytes)
-			}
-		}
-		safeBlockReasons := pe.BlockReasons
-		if len(safeBlockReasons) > 0 {
-			if cleaned, changed := redactBlockReasonsCOW(safeBlockReasons); changed {
-				safeBlockReasons = cleaned
-				redacted = true
-			}
-		}
-		safeWhyAdopted := pe.WhyAdopted
-		if len(safeWhyAdopted) > 0 {
-			if cleaned, changed := redactStringsCOW(safeWhyAdopted); changed {
-				safeWhyAdopted = cleaned
-				redacted = true
-			}
-		}
-		safeStages := pe.Stages
-		if len(safeStages) > 0 {
-			if cleaned, changed := redactStagesCOW(safeStages); changed {
-				safeStages = cleaned
-				redacted = true
-			}
-		}
-		prepared = append(prepared, AuditHistoryEntry{
-			ID:                          pe.ID,
-			CreatedAt:                   pe.CreatedAt,
-			UnixTS:                      pe.UnixTS,
-			Timestamp:                   pe.Timestamp,
-			Source:                      pe.Source,
-			Protocol:                    pe.Protocol,
-			Role:                        safeRole,
-			Decision:                    pe.Decision,
-			Strategy:                    pe.Strategy,
-			ValidationMethod:            pe.ValidationMethod,
-			UpstreamStatus:              pe.UpstreamStatus,
-			ElapsedMs:                   pe.ElapsedMs,
-			CacheHit:                    pe.CacheHit,
-			Redacted:                    redacted,
-			Dialect:                     pe.Dialect,
-			Domains:                     pe.Domains,
-			Ratio:                       pe.Ratio,
-			Reason:                      safeReason,
-			OriginalTokens:              pe.OriginalTokens,
-			CompiledTokens:              pe.CompiledTokens,
-			SavedTokens:                 pe.SavedTokens,
-			RealPromptTokens:            pe.RealPromptTokens,
-			UpstreamCachedTokens:        pe.UpstreamCachedTokens,
-			UpstreamCacheCreationTokens: pe.UpstreamCacheCreationTokens,
-			EstOrigTokens:               pe.EstOrigTokens,
-			RealBillingRatio:            pe.RealBillingRatio,
-			MeasurementKind:             pe.MeasurementKind,
-			MeasurementEncoding:         pe.MeasurementEncoding,
-			OriginalChars:               pe.OriginalChars,
-			CompiledChars:               pe.CompiledChars,
-			BodyEvicted:                 pe.BodyEvicted,
-			RequestID:                   pe.RequestID,
-			ClientName:                  pe.ClientName,
-			UpstreamModel:               pe.UpstreamModel,
-			Mode:                        pe.Mode,
-			ReasonCode:                  pe.ReasonCode,
-			ReasonLabel:                 safeReasonLabel,
-			ReasonDetail:                safeReasonDetail,
-			BlockReasons:                safeBlockReasons,
-			WhyAdopted:                  safeWhyAdopted,
-			Stages:                      safeStages,
-			Metering:                    pe.Metering,
-			Original:                    origText,
-			Compiled:                    compText,
-			origHash:                    origHash,
-			compHash:                    compHash,
-		})
+	}
+	// Disk format stores newest-first; reverse in-place to oldest-first before interning/deduping.
+	for l, r := 0, len(prepared)-1; l < r; l, r = l+1, r-1 {
+		prepared[l], prepared[r] = prepared[r], prepared[l]
 	}
 
 	auditHistory.mu.Lock()
@@ -1881,6 +2704,7 @@ func loadAuditHistory() {
 
 	var prevTS int64
 	entries := prepared[:0]
+	meta := make([]auditEntryMeta, 0, len(prepared))
 	for i := range prepared {
 		entry := prepared[i]
 		entry.Original, entry.origHash = auditHistory.internBlobWithHashLocked(entry.Original, entry.origHash)
@@ -1896,13 +2720,19 @@ func loadAuditHistory() {
 		} else {
 			entry.Compiled, entry.compHash = auditHistory.internBlobWithHashLocked(entry.Compiled, entry.compHash)
 		}
+		entry.normalizeFilterCodes()
 		if oldIdx, dup := auditHistory.idIndex[entry.ID]; dup && oldIdx >= 0 && oldIdx < len(entries) {
+			auditHistory.subtractEntryStorageLocked(&entries[oldIdx])
 			auditHistory.releaseEntryBlobsLocked(entries[oldIdx])
 			entries[oldIdx] = entry
+			meta[oldIdx] = makeAuditEntryMeta(&entry)
+			auditHistory.addEntryStorageLocked(&entry)
 			auditHistory.outOfOrderTS = true
 		} else {
 			idx := len(entries)
 			entries = append(entries, entry)
+			meta = append(meta, makeAuditEntryMeta(&entry))
+			auditHistory.addEntryStorageLocked(&entry)
 			auditHistory.idIndex[entry.ID] = idx
 			if entry.UnixTS <= 0 {
 				auditHistory.outOfOrderTS = true
@@ -1919,6 +2749,7 @@ func loadAuditHistory() {
 	}
 	clear(prepared[len(entries):])
 	auditHistory.entries = entries
+	auditHistory.meta = meta
 	auditHistory.dirty = false
 	auditHistory.pruneAndBoundLocked(now)
 	auditHistoryRevision.Add(1)
@@ -1970,13 +2801,14 @@ func saveAuditHistoryErr() (bool, error) {
 	snapSeq := auditHistory.dirtySeq
 	auditHistory.mu.RUnlock()
 
+	// Fill any missing blob hashes directly on our private rawEntries snapshot so we stream
+	// without allocating a second 10k-entry persistedAuditEntry slice.
 	var extraBlobs map[string]string
 	var localTextHashes map[string]string
-	entriesSnap := make([]persistedAuditEntry, 0, len(rawEntries))
 	for i := len(rawEntries) - 1; i >= 0; i-- {
 		e := &rawEntries[i]
-		origHash := e.origHash
-		if origHash == "" && e.Original != "" {
+		if e.origHash == "" && e.Original != "" {
+			origHash := ""
 			if localTextHashes != nil {
 				origHash = localTextHashes[e.Original]
 			}
@@ -1987,16 +2819,17 @@ func saveAuditHistoryErr() (bool, error) {
 				}
 				localTextHashes[e.Original] = origHash
 			}
+			e.origHash = origHash
 			if extraBlobs == nil {
 				extraBlobs = make(map[string]string)
 			}
 			extraBlobs[origHash] = e.Original
 		}
-		compHash := e.compHash
-		if compHash == "" && e.Compiled != "" {
-			if e.Compiled == e.Original && origHash != "" {
-				compHash = origHash
+		if e.compHash == "" && e.Compiled != "" {
+			if e.Compiled == e.Original && e.origHash != "" {
+				e.compHash = e.origHash
 			} else {
+				compHash := ""
 				if localTextHashes != nil {
 					compHash = localTextHashes[e.Compiled]
 				}
@@ -2007,58 +2840,13 @@ func saveAuditHistoryErr() (bool, error) {
 					}
 					localTextHashes[e.Compiled] = compHash
 				}
+				e.compHash = compHash
 				if extraBlobs == nil {
 					extraBlobs = make(map[string]string)
 				}
 				extraBlobs[compHash] = e.Compiled
 			}
 		}
-		entriesSnap = append(entriesSnap, persistedAuditEntry{
-			ID:                          e.ID,
-			CreatedAt:                   e.CreatedAt,
-			UnixTS:                      e.UnixTS,
-			Timestamp:                   e.Timestamp,
-			Source:                      e.Source,
-			Protocol:                    e.Protocol,
-			Role:                        e.Role,
-			Decision:                    e.Decision,
-			Strategy:                    e.Strategy,
-			ValidationMethod:            e.ValidationMethod,
-			UpstreamStatus:              e.UpstreamStatus,
-			ElapsedMs:                   e.ElapsedMs,
-			CacheHit:                    e.CacheHit,
-			Redacted:                    e.Redacted,
-			Dialect:                     e.Dialect,
-			Domains:                     e.Domains,
-			Ratio:                       e.Ratio,
-			Reason:                      e.Reason,
-			OriginalTokens:              e.OriginalTokens,
-			CompiledTokens:              e.CompiledTokens,
-			SavedTokens:                 e.SavedTokens,
-			RealPromptTokens:            e.RealPromptTokens,
-			UpstreamCachedTokens:        e.UpstreamCachedTokens,
-			UpstreamCacheCreationTokens: e.UpstreamCacheCreationTokens,
-			EstOrigTokens:               e.EstOrigTokens,
-			RealBillingRatio:            e.RealBillingRatio,
-			MeasurementKind:             e.MeasurementKind,
-			MeasurementEncoding:         e.MeasurementEncoding,
-			OriginalChars:               e.OriginalChars,
-			CompiledChars:               e.CompiledChars,
-			BodyEvicted:                 e.BodyEvicted,
-			RequestID:                   e.RequestID,
-			ClientName:                  e.ClientName,
-			UpstreamModel:               e.UpstreamModel,
-			Mode:                        e.Mode,
-			ReasonCode:                  e.ReasonCode,
-			ReasonLabel:                 e.ReasonLabel,
-			ReasonDetail:                e.ReasonDetail,
-			BlockReasons:                e.BlockReasons,
-			WhyAdopted:                  e.WhyAdopted,
-			Stages:                      e.Stages,
-			Metering:                    e.Metering,
-			OrigHash:                    origHash,
-			CompHash:                    compHash,
-		})
 	}
 
 	if len(extraBlobs) > 0 {
@@ -2093,8 +2881,8 @@ func saveAuditHistoryErr() (bool, error) {
 		recordPersistenceWrite("audit_history_save", false, err)
 		return false, err
 	}
-	bw := bufio.NewWriterSize(f, 64*1024)
-	if err := writePersistedAuditHistoryStream(bw, blobsSnap, entriesSnap); err != nil {
+	bw := bufio.NewWriterSize(f, 256*1024)
+	if err := writePersistedAuditHistoryStream(bw, blobsSnap, rawEntries); err != nil {
 		_ = f.Close()
 		recordPersistenceWrite("audit_history_save", false, err)
 		return false, err

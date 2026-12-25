@@ -1707,3 +1707,192 @@ func TestAuditHistoryQueryMatchesClientNameAndUpstreamModel(t *testing.T) {
 		})
 	}
 }
+
+func TestAuditHistoryFilePathCacheInvalidatesOnUserProfileAndCWD(t *testing.T) {
+	homeDir := isolateAuditHistoryState(t)
+	prevOverride := currentConfigPathOverride()
+	setConfigPathOverride("")
+	t.Cleanup(func() { setConfigPathOverride(prevOverride) })
+	t.Setenv("BABEL_CONFIG", "")
+
+	dirNoCfg := t.TempDir()
+	dirWithCfg := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dirWithCfg, "babel.config.json"), []byte(`{}`), 0600); err != nil {
+		t.Fatalf("write babel.config.json: %v", err)
+	}
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	// 1. CWD without local config resolves to $HOME/.babel_audit_history.json.
+	if err := os.Chdir(dirNoCfg); err != nil {
+		t.Fatalf("chdir dirNoCfg: %v", err)
+	}
+	wantHome := filepath.Join(homeDir, ".babel_audit_history.json")
+	if got := auditHistoryFilePathCached(); got != wantHome {
+		t.Fatalf("dirNoCfg cached path=%q want %q", got, wantHome)
+	}
+
+	// 2. Switching CWD into a workspace with regular babel.config.json must invalidate cache immediately.
+	if err := os.Chdir(dirWithCfg); err != nil {
+		t.Fatalf("chdir dirWithCfg: %v", err)
+	}
+	if got := auditHistoryFilePathCached(); got != "babel.audit_history.json" {
+		t.Fatalf("P2-14 regression: CWD switch to workspace config returned stale cached path %q, want babel.audit_history.json", got)
+	}
+
+	// 3. Switching CWD back out must invalidate cache back to $HOME/.babel_audit_history.json.
+	if err := os.Chdir(dirNoCfg); err != nil {
+		t.Fatalf("chdir back to dirNoCfg: %v", err)
+	}
+	if got := auditHistoryFilePathCached(); got != wantHome {
+		t.Fatalf("P2-14 regression: CWD switch back returned stale cached path %q, want %q", got, wantHome)
+	}
+
+	// 4. Changing USERPROFILE must invalidate the cache (Windows os.UserHomeDir reads USERPROFILE).
+	primed := auditHistoryPathCache.Load()
+	if primed == nil {
+		t.Fatal("expected auditHistoryPathCache to be populated")
+	}
+	// Poison cached path while keeping keys identical; USERPROFILE change must trigger recomputation.
+	poisoned := *primed
+	poisoned.path = "/stale/userprofile/path"
+	auditHistoryPathCache.Store(&poisoned)
+
+	altUserProfile := t.TempDir()
+	t.Setenv("USERPROFILE", altUserProfile)
+	gotAfterUP := auditHistoryFilePathCached()
+	if gotAfterUP == "/stale/userprofile/path" {
+		t.Fatalf("P2-14 regression: changing USERPROFILE did not invalidate auditHistoryPathCache")
+	}
+	refreshed := auditHistoryPathCache.Load()
+	if refreshed == nil || refreshed.userProfile != altUserProfile {
+		t.Fatalf("expected refreshed cache entry with userProfile=%q, got %+v", altUserProfile, refreshed)
+	}
+}
+
+func TestAuditHistoryStreamPersistLoadRoundTripMultiBatchAndPreNormalizedQuery(t *testing.T) {
+	isolateAuditHistoryState(t)
+	now := time.Now().Truncate(time.Second)
+
+	// 1. Seed 150 entries (>2x 64-entry stream chunks & decode batches) with mixed protocol aliases,
+	// decisions, sources, shared blobs, and missing-hash fallback entry.
+	protos := []string{"Anthropic", "Claude", "openai-chat", "OPENAI", "openai-responses", "gemini", "compiler", "Custom-Proto"}
+	decisions := []string{"adopted", "local_fast", "dry_run_would_adopt", "kept_original", "upstream_error", "canceled", "failed"}
+	sources := []string{"proxy", "compile"}
+
+	auditHistory.mu.Lock()
+	for i := 0; i < 150; i++ {
+		ts := now.Add(-time.Duration(150-i) * time.Second)
+		src := sources[i%len(sources)]
+		proto := protos[i%len(protos)]
+		dec := decisions[i%len(decisions)]
+		auditHistory.insertLocked(AuditHistoryEntry{
+			ID:             fmt.Sprintf("rt-%03d", i),
+			UnixTS:         ts.Unix(),
+			CreatedAt:      ts.Format(time.RFC3339),
+			Timestamp:      ts.Format("2006-01-02 15:04:05"),
+			Source:         src,
+			Protocol:       proto,
+			Role:           "system",
+			Decision:       dec,
+			OriginalTokens: 200,
+			CompiledTokens: 120,
+			SavedTokens:    80,
+			Original:       fmt.Sprintf("shared-prompt-body-%d", i%10),
+			Compiled:       fmt.Sprintf("shared-compiled-body-%d", i%10),
+		}, ts)
+	}
+	// Clear origHash/compHash on one entry to exercise extraBlobs path in zero-double-copy saveAuditHistoryErr.
+	auditHistory.entries[0].origHash = ""
+	auditHistory.entries[0].compHash = ""
+	expectedStorage := auditHistory.storageSnapshotLocked()
+	auditHistory.mu.Unlock()
+
+	// Verify outcome update syncs pre-normalized decisionCode & compact meta!
+	updateProxyAuditHistoryOutcome([]string{"rt-140"}, "upstream_error", "bad gateway", http.StatusBadGateway)
+	upEntries, upPag, _, _ := queryAuditHistory("all", "upstream_error", "all", "all", "bad gateway", 1, 20, false)
+	if len(upEntries) != 1 || upEntries[0].ID != "rt-140" || upPag["filtered_total"].(int) != 1 {
+		t.Fatalf("expected outcome-updated rt-140 matched under upstream_error, got len=%d pag=%+v entries=%+v", len(upEntries), upPag, upEntries)
+	}
+	gotMut, ok := findAuditHistoryByID("rt-140")
+	if !ok || gotMut.Decision != "upstream_error" || gotMut.SavedTokens != 0 {
+		t.Fatalf("expected rt-140 updated to upstream_error with SavedTokens=0, got %+v", gotMut)
+	}
+
+	// Capture pre-save query results across filters.
+	_, pagAnthBefore, sumAnthBefore, storBefore := queryAuditHistory("proxy", "adopted", "anthropic", "7d", "", 1, 50, true)
+	if storBefore["logical_bytes"] != expectedStorage["logical_bytes"] ||
+		storBefore["evicted_bodies"] != expectedStorage["evicted_bodies"] {
+		t.Fatalf("incremental storage stats mismatch: got %+v want %+v", storBefore, expectedStorage)
+	}
+
+	wrote, err := saveAuditHistoryErr()
+	if err != nil || !wrote {
+		t.Fatalf("saveAuditHistoryErr failed: wrote=%v err=%v", wrote, err)
+	}
+
+	// Wipe memory and stream-reload from disk.
+	auditHistory.mu.Lock()
+	auditHistory.resetLocked()
+	auditHistory.mu.Unlock()
+	loadAuditHistory()
+
+	reloadedAll, pagAll, _, storAfter := queryAuditHistory("all", "all", "all", "all", "", 1, 200, false)
+	if len(reloadedAll) != 150 || pagAll["total_entries"].(int) != 150 {
+		t.Fatalf("expected 150 reloaded entries, got len=%d pag=%+v", len(reloadedAll), pagAll)
+	}
+	if reloadedAll[0].ID != "rt-149" || reloadedAll[149].ID != "rt-000" {
+		t.Fatalf("reloaded order mismatch: first=%q last=%q", reloadedAll[0].ID, reloadedAll[149].ID)
+	}
+	if reloadedAll[149].Original != "shared-prompt-body-0" || reloadedAll[149].Compiled != "shared-compiled-body-0" {
+		t.Fatalf("extraBlobs entry lost body on round-trip: %+v", reloadedAll[149])
+	}
+	if storAfter["logical_bytes"] != storBefore["logical_bytes"] {
+		t.Fatalf("logical_bytes mismatch after reload: got %v want %v", storAfter["logical_bytes"], storBefore["logical_bytes"])
+	}
+
+	_, pagAnthAfter, sumAnthAfter, _ := queryAuditHistory("proxy", "adopted", "anthropic", "7d", "", 1, 50, true)
+	if pagAnthAfter["filtered_total"] != pagAnthBefore["filtered_total"] ||
+		sumAnthAfter["saved_tokens"] != sumAnthBefore["saved_tokens"] {
+		t.Fatalf("query parity mismatch after reload: before=(%v,%v) after=(%v,%v)",
+			pagAnthBefore, sumAnthBefore, pagAnthAfter, sumAnthAfter)
+	}
+
+	// Custom protocol & exact decision filter parity after reload.
+	customEntries, customPag, _, _ := queryAuditHistory("all", "all", "custom-proto", "all", "", 1, 50, true)
+	if customPag["filtered_total"].(int) == 0 || len(customEntries) != customPag["filtered_total"].(int) {
+		t.Fatalf("custom-proto query failed after reload: len=%d pag=%+v", len(customEntries), customPag)
+	}
+	cancelEntries, cancelPag, _, _ := queryAuditHistory("all", "canceled", "all", "all", "", 1, 50, true)
+	if cancelPag["filtered_total"].(int) == 0 || len(cancelEntries) != cancelPag["filtered_total"].(int) {
+		t.Fatalf("exact decision 'canceled' query failed after reload: len=%d pag=%+v", len(cancelEntries), cancelPag)
+	}
+
+	// 2. Verify streaming loader handles out-of-order root JSON keys ("entries" BEFORE "blobs", "schema_version" last).
+	reorderedJSON := fmt.Sprintf(
+		`{"entries":[{"id":"reord-1","unix_ts":%d,"source":"proxy","protocol":"openai","role":"user","decision":"adopted","orig_hash":"h1","comp_hash":"h2"}],"blobs":{"h1":"orig text sk-proj-abcdefghijklmnopqrstuvwxyz123456","h2":"comp text"},"schema_version":"%s"}`,
+		now.Unix(), auditHistorySchemaVersion,
+	)
+	if err := os.WriteFile(auditHistoryFilePath(), []byte(reorderedJSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+	loadAuditHistory()
+	reord, ok := findAuditHistoryByID("reord-1")
+	if !ok || !reord.Redacted || strings.Contains(reord.Original, "sk-proj-abcdefghijklmnopqrstuvwxyz123456") || reord.Compiled != "comp text" {
+		t.Fatalf("reordered JSON streaming load mismatch: ok=%v entry=%+v", ok, reord)
+	}
+
+	// 3. Verify streaming loader rejects trailing garbage without wiping existing in-memory entries.
+	badTrailing := fmt.Sprintf(`{"schema_version":"%s","blobs":{},"entries":[]} garbage`, auditHistorySchemaVersion)
+	if err := os.WriteFile(auditHistoryFilePath(), []byte(badTrailing), 0600); err != nil {
+		t.Fatal(err)
+	}
+	loadAuditHistory()
+	if _, stillPresent := findAuditHistoryByID("reord-1"); !stillPresent {
+		t.Fatal("malformed trailing JSON should not overwrite valid in-memory audit history")
+	}
+}
