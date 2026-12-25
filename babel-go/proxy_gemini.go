@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/XavierJu007/Babel-Compiler/internal/compression"
 	"github.com/XavierJu007/Babel-Compiler/internal/protocol"
 )
 
@@ -221,6 +222,7 @@ func collectGeminiMCPContentSlice(
 	skipLocal bool,
 	turnNum, slotGroup int,
 	callID, toolName string,
+	fileTarget compression.FileReadTarget,
 	toolTracker *proxyToolResultTracker,
 	blocks *[]proxyTextBlock,
 	estOrig, estComp *int,
@@ -238,13 +240,13 @@ func collectGeminiMCPContentSlice(
 				if !subProtected {
 					targetSub := subMap
 					prevLen := len(*blocks)
-					appendProxyToolResultBlockWithEpochContext(ctx, blocks, toolTracker, txt, encoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, func(v string) { targetSub["text"] = v }, estOrig, estComp)
+					appendProxyToolResultBlockWithEpochAndTargetContext(ctx, blocks, toolTracker, txt, encoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, fileTarget, func(v string) { targetSub["text"] = v }, estOrig, estComp)
 					setLastBlockJSONPath(blocks, prevLen, appendJSONPath(basePath, jsonIdxStep(subIdx), jsonKeyStep("text"))...)
 				} else {
 					t := countProxyTokensContext(ctx, txt, encoding)
 					*estOrig += t
 					*estComp += t
-					toolTracker.record(txt, turnNum, slotGroup, callID, toolName, "", -1)
+					toolTracker.recordWithTarget(txt, turnNum, slotGroup, callID, toolName, "", -1, fileTarget)
 				}
 				continue
 			}
@@ -380,6 +382,7 @@ var geminiProxyAdapter = proxyProtocolAdapter{
 			protectedToolTurns := protectedIndicesFromLogicalTurns(gemTurns, opts.keepRecentTurns())
 			toolTurnNums := toolTurnNumbersFromLogicalTurns(gemTurns)
 			toolTracker := newProxyToolResultTrackerWithMode(opts.compressToolResults && !cachedProtected, opts.toolResultDistill)
+			fileTargets := newToolCallFileTargetIndex()
 			slotGroup := 0
 			var distillableToolEpochs map[int]int
 			if !cachedProtected {
@@ -406,6 +409,11 @@ var geminiProxyAdapter = proxyProtocolAdapter{
 						fnCall, hasFnCall = partMap["function_call"].(map[string]any)
 					}
 					if hasFnCall {
+						cid, _ := fnCall["id"].(string)
+						name, _ := fnCall["name"].(string)
+						if name != "" {
+							fileTargets.recordCall(cid, name, fnCall["args"])
+						}
 						accumulateRawJSONValueTokensWithContext(opts.ctx, fnCall["name"], opts.tokenEncoding, estOrig, estComp)
 						accumulateRawJSONValueTokensWithContext(opts.ctx, fnCall["args"], opts.tokenEncoding, estOrig, estComp)
 						continue
@@ -420,6 +428,7 @@ var geminiProxyAdapter = proxyProtocolAdapter{
 						slotGroup++
 						callID, _ := fnResp["id"].(string)
 						toolName, _ := fnResp["name"].(string)
+						fileTarget := fileTargets.lookup(callID, toolName)
 						turnNum := toolTurnNums[idx]
 						partSigned := geminiPartHasThoughtSignature(partMap) || geminiPartHasThoughtSignature(fnResp)
 						canCompact := opts.compressToolResults && !cachedProtected && !protectedToolTurns[idx] && !partSigned
@@ -447,13 +456,13 @@ var geminiProxyAdapter = proxyProtocolAdapter{
 										targetObj := respObj
 										fieldKey := k
 										prevLen := len(*blocks)
-										appendProxyToolResultBlockWithEpochContext(opts.ctx, blocks, toolTracker, fieldVal, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, func(v string) { targetObj[fieldKey] = v }, estOrig, estComp)
+										appendProxyToolResultBlockWithEpochAndTargetContext(opts.ctx, blocks, toolTracker, fieldVal, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, fileTarget, func(v string) { targetObj[fieldKey] = v }, estOrig, estComp)
 										setLastBlockJSONPath(blocks, prevLen, appendJSONPath(fnRespBasePath, jsonKeyStep("response"), jsonKeyStep(fieldKey))...)
 									} else {
 										t := countProxyTokensContext(opts.ctx, fieldVal, opts.tokenEncoding)
 										*estOrig += t
 										*estComp += t
-										toolTracker.record(fieldVal, turnNum, slotGroup, callID, toolName, "", -1)
+										toolTracker.recordWithTarget(fieldVal, turnNum, slotGroup, callID, toolName, "", -1, fileTarget)
 									}
 								case map[string]any:
 									if k == "result" {
@@ -465,7 +474,7 @@ var geminiProxyAdapter = proxyProtocolAdapter{
 											sort.Strings(resKeys)
 											for _, rk := range resKeys {
 												if rk == "content" {
-													collectGeminiMCPContentSlice(opts.ctx, contentArr, appendJSONPath(fnRespBasePath, jsonKeyStep("response"), jsonKeyStep("result"), jsonKeyStep("content")), canCompact, opts.skipCacheControl, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, toolTracker, blocks, estOrig, estComp)
+													collectGeminiMCPContentSlice(opts.ctx, contentArr, appendJSONPath(fnRespBasePath, jsonKeyStep("response"), jsonKeyStep("result"), jsonKeyStep("content")), canCompact, opts.skipCacheControl, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, fileTarget, toolTracker, blocks, estOrig, estComp)
 												} else {
 													accumulateRawJSONValueTokensWithContext(opts.ctx, fieldVal[rk], opts.tokenEncoding, estOrig, estComp)
 												}
@@ -476,7 +485,7 @@ var geminiProxyAdapter = proxyProtocolAdapter{
 									accumulateRawJSONValueTokensWithContext(opts.ctx, fieldVal, opts.tokenEncoding, estOrig, estComp)
 								case []any:
 									if k == "content" {
-										collectGeminiMCPContentSlice(opts.ctx, fieldVal, appendJSONPath(fnRespBasePath, jsonKeyStep("response"), jsonKeyStep("content")), canCompact, opts.skipCacheControl, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, toolTracker, blocks, estOrig, estComp)
+										collectGeminiMCPContentSlice(opts.ctx, fieldVal, appendJSONPath(fnRespBasePath, jsonKeyStep("response"), jsonKeyStep("content")), canCompact, opts.skipCacheControl, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, fileTarget, toolTracker, blocks, estOrig, estComp)
 									} else {
 										accumulateRawJSONValueTokensWithContext(opts.ctx, fieldVal, opts.tokenEncoding, estOrig, estComp)
 									}
@@ -495,13 +504,13 @@ var geminiProxyAdapter = proxyProtocolAdapter{
 									if canCompact {
 										targetSub := subPartMap
 										prevLen := len(*blocks)
-										appendProxyToolResultBlockWithEpochContext(opts.ctx, blocks, toolTracker, txt, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, func(v string) { targetSub["text"] = v }, estOrig, estComp)
+										appendProxyToolResultBlockWithEpochAndTargetContext(opts.ctx, blocks, toolTracker, txt, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, fileTarget, func(v string) { targetSub["text"] = v }, estOrig, estComp)
 										setLastBlockJSONPath(blocks, prevLen, appendJSONPath(fnRespBasePath, jsonKeyStep("parts"), jsonIdxStep(fnPartIdx), jsonKeyStep("text"))...)
 									} else {
 										t := countProxyTokensContext(opts.ctx, txt, opts.tokenEncoding)
 										*estOrig += t
 										*estComp += t
-										toolTracker.record(txt, turnNum, slotGroup, callID, toolName, "", -1)
+										toolTracker.recordWithTarget(txt, turnNum, slotGroup, callID, toolName, "", -1, fileTarget)
 									}
 									continue
 								}
