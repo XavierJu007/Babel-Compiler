@@ -652,3 +652,157 @@ func TestCLITopRealEmbeddedServerEndToEnd(t *testing.T) {
 		t.Fatalf("expected real server mode switch to [DRY-RUN]:\n%s", stdout.String())
 	}
 }
+
+func TestCLITopEscapeSequenceFilteringAndPolish(t *testing.T) {
+	t.Run("escape_sequence_filter_discards_csi_ss3_osc_and_mouse", func(t *testing.T) {
+		var filter topEscapeKeyFilter
+		feedAll := func(in string) string {
+			var out []byte
+			for i := 0; i < len(in); i++ {
+				if k, ok := filter.Feed(in[i]); ok {
+					out = append(out, k)
+				}
+			}
+			return string(out)
+		}
+
+		// Home (\x1b[1~), Insert (\x1b[2~), Delete (\x1b[3~), Arrows, F1-F4 SS3 (\x1bOP..\x1bOS),
+		// F5-F12 CSI, SGR mouse scroll (\x1b[<64;10;20m/M), OSC BEL and OSC ST must emit ZERO bytes.
+		noisy := "\x1b[1~" + // Home (contains '1')
+			"\x1b[2~" + // Insert (contains '2')
+			"\x1b[3~" + // Delete (contains '3')
+			"\x1b[A\x1b[B\x1b[C\x1b[D\x1b[1;5C" + // Arrows & Ctrl+Right
+			"\x1bOP\x1bOQ\x1bOR\x1bOS" + // F1..F4 SS3 (contains 'Q' and 'R'!)
+			"\x1b[15~\x1b[24~" + // F5 / F12
+			"\x1b[<64;10;20M\x1b[<64;10;20m" + // SGR mouse scroll (contains 'M' and 'm'!)
+			"\x1b]0;title-123mrq\x07" + // OSC terminated by BEL
+			"\x1b]11;rgb:1234/5678/9abc\x1b\\" // OSC terminated by ST
+		if got := feedAll(noisy); got != "" {
+			t.Fatalf("escape sequences leaked command bytes: %q", got)
+		}
+
+		// Regular commands right after escape sequences still fire cleanly.
+		if got := feedAll("\x1b[1~1\x1b[<64;1;1m2\x1bOQ\x1b]0;q\x07r\x1bq"); got != "12rq" {
+			t.Fatalf("expected 12rq after filtering escape sequences, got %q", got)
+		}
+
+		// Ctrl+C (0x03) inside an incomplete escape sequence always passes through immediately.
+		if got := feedAll("\x1b[12\x03"); got != "\x03" {
+			t.Fatalf("Ctrl+C inside partial CSI should pass through, got %q", got)
+		}
+	})
+
+	t.Run("interactive_loop_ignores_escape_sequences_before_quit", func(t *testing.T) {
+		var (
+			fetchCount int
+			modeCalls  int
+			ranges     []string
+		)
+		ctrl := &topController{
+			listenAddr: "127.0.0.1:8080",
+			rng:        "24h",
+			interval:   time.Hour,
+			fetchFn: func(addr, rng string) topSnapshot {
+				fetchCount++
+				ranges = append(ranges, rng)
+				return topSnapshot{
+					Addr:      addr,
+					Range:     rng,
+					Online:    true,
+					ProxyMode: "active",
+				}
+			},
+			setModeFn: func(addr, mode string) (string, error) {
+				modeCalls++
+				return mode, nil
+			},
+			sizeFn: func() (int, int) { return 100, 30 },
+		}
+
+		var out bytes.Buffer
+		seq := "\x1b[1~\x1b[2~\x1b[3~\x1b[A\x1bOQ\x1bOR\x1b[<64;10;20M\x1b[<64;10;20m\x1b]0;123mq\x07q"
+		code := ctrl.runInteractive(strings.NewReader(seq), &out, false)
+		if code != 0 {
+			t.Fatalf("runInteractive exit=%d, want 0", code)
+		}
+		if fetchCount != 1 || len(ranges) != 1 || ranges[0] != "24h" {
+			t.Fatalf("escape sequences triggered unintended range/refresh actions: fetchCount=%d ranges=%v", fetchCount, ranges)
+		}
+		if modeCalls != 0 {
+			t.Fatalf("mouse/escape sequences triggered %d unintended mode toggles", modeCalls)
+		}
+	})
+
+	t.Run("healthz_ledger_roi_zero_adopted_overrides_metrics_and_ascii_truncation", func(t *testing.T) {
+		isolateProxyState(t)
+		resetProxySpeedVars(t)
+
+		var srvAddr string
+		mux := http.NewServeMux()
+		mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Babel-Service", "babel-compiler")
+			if ch := strings.TrimSpace(r.Header.Get("X-Babel-Instance-Challenge")); ch != "" {
+				if proof, ok := signInstanceChallenge(srvAddr, ch); ok {
+					w.Header().Set("X-Babel-Instance-Proof", proof)
+				}
+			}
+			_, _ = w.Write([]byte(`{
+				"status":"ok",
+				"version":"4.0.0",
+				"proxy_mode":"active",
+				"effective_preset":"balanced",
+				"metrics":{"requests_total":9,"adopted_total":7,"adopted_orig_tokens_total":5000,"adopted_saved_tokens_total":2000},
+				"ledger_roi":{"requests":4,"adopted_requests":0,"proxy_full_orig_tokens":4000,"adopted_saved_tokens":0,"full_traffic_savings_rate_pct":0,"net_saved_usd":0,"pricing_configured":false}
+			}`))
+		})
+		// Return 401 on management endpoints so /healthz ledger_roi fallback is preserved verbatim.
+		mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusUnauthorized)
+		})
+
+		srv := httptest.NewServer(mux)
+		srvAddr = srv.Listener.Addr().String()
+		cleanupProof := registerTestInstanceProof(t, srvAddr)
+		defer func() {
+			cleanupProof()
+			srv.Close()
+		}()
+
+		snap := fetchTopSnapshot(srvAddr, "24h")
+		if !snap.Online || snap.Requests != 4 || snap.AdoptedRequests != 0 {
+			t.Fatalf("expected ledger_roi AdoptedRequests=0 to override stale metrics.adopted_total=7, got requests=%d adopted=%d", snap.Requests, snap.AdoptedRequests)
+		}
+
+		// ASCIIOnly truncation uses "..." instead of "…" and stays within maxWidth.
+		if got := truncateDisplayWidth("mcp__super_long_server_name", 12, true); got != "mcp__supe..." || displayWidth(got) > 12 {
+			t.Fatalf("ASCIIOnly truncateDisplayWidth mismatch: got %q (width=%d)", got, displayWidth(got))
+		}
+		if got := truncateDisplayWidth("abcdef", 3, true); got != "abc" || displayWidth(got) > 3 {
+			t.Fatalf("ASCIIOnly tiny-width truncateDisplayWidth mismatch: got %q", got)
+		}
+		if got := truncateDisplayWidth("mcp__super_long_server_name", 12, false); !strings.HasSuffix(got, "…") || displayWidth(got) > 12 {
+			t.Fatalf("Unicode truncateDisplayWidth mismatch: got %q (width=%d)", got, displayWidth(got))
+		}
+		frame := renderTopFrame(topSnapshot{
+			Online:        true,
+			Addr:          "127.0.0.1:8080",
+			Range:         "24h",
+			ProxyMode:     "active",
+			Preset:        "balanced",
+			XRayAvailable: true,
+			ZombieMCPs: []telemetry.XRayMCPServer{
+				{Server: "mcp__very_long_zombie_mcp_server_name_exceeding_col", DefinedTools: 10, UnusedTools: 10, AvgTokensPerTurn: 1000, WastedTokens: 5000, IsZombie: true},
+			},
+			RecentLogs: []topLogEntry{
+				{Timestamp: "2026-12-25T14:22:05Z", Protocol: "anthropic", UpstreamModel: "claude-sonnet-4-5-20250929-super-long-model", Decision: "adopted", UpstreamStatus: 200},
+			},
+		}, topRenderOpts{Width: 72, Height: 24, Color: false, ASCIIOnly: true, Once: true})
+		if strings.Contains(frame, "…") {
+			t.Fatalf("ASCIIOnly frame emitted non-ASCII ellipsis:\n%s", frame)
+		}
+		if !strings.Contains(frame, "...") {
+			t.Fatalf("ASCIIOnly frame expected '...' truncation:\n%s", frame)
+		}
+	})
+}

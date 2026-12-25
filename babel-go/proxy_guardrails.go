@@ -774,6 +774,15 @@ func (m *guardrailManager) snapshotConfig() (GuardrailConfig, TierRoutingConfig)
 	return m.guardrails, m.tierRouting
 }
 
+func (m *guardrailManager) isLoopDetectionEnabled() bool {
+	g, _ := m.snapshotConfig()
+	return g.LoopDetectionEnabled
+}
+
+func isGuardrailLoopDetectionEnabled() bool {
+	return proxyGuardrails.isLoopDetectionEnabled()
+}
+
 func (m *guardrailManager) updateConfig(gPatch *guardrailConfigPatch, tPatch *tierRoutingConfigPatch, persist bool) (GuardrailConfig, TierRoutingConfig, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1205,7 +1214,7 @@ func extractResponsesLatestFailure(payload map[string]any) (extractedFailureSign
 			itemType, _ := im["type"].(string)
 			role, _ := im["role"].(string)
 			switch itemType {
-			case "function_call", "custom_tool_call", "local_shell_call", "computer_call", "mcp_call":
+			case "function_call", "custom_tool_call", "local_shell_call", "shell_call", "apply_patch_call", "computer_call", "mcp_call":
 				lastModelTurnIdx = i
 				cid, _ := im["call_id"].(string)
 				if cid == "" {
@@ -1237,7 +1246,7 @@ func extractResponsesLatestFailure(payload map[string]any) (extractedFailureSign
 			}
 			itemType, _ := im["type"].(string)
 			switch itemType {
-			case "function_call_output", "custom_tool_call_output", "local_shell_call_output", "computer_call_output":
+			case "function_call_output", "custom_tool_call_output", "local_shell_call_output", "shell_call_output", "apply_patch_call_output", "computer_call_output":
 				txt := extractTextFromContentValue(im["output"], guardrailMaxErrorExcerptBytes)
 				status, _ := im["status"].(string)
 				explicitErr := strings.EqualFold(strings.TrimSpace(status), "failed") || strings.EqualFold(strings.TrimSpace(status), "error")
@@ -1776,7 +1785,9 @@ func emitGuardrailAndTierHeaders(h http.Header, decision GuardrailDecision, tier
 // evaluateFastTierRouting runs a deterministic <0.2ms complexity classifier to decide
 // whether an incoming request qualifies for automatic routing to a fast/cheap model.
 // STRICTLY NO-OP unless TierRouting.Enabled && strings.TrimSpace(TierRouting.FastModel) != "".
-func evaluateFastTierRouting(r *http.Request, proto, origModel string, payload map[string]any, origTokens int) (fastModel, fastUpstreamURL, reason string, eligible bool) {
+// When FastUpstreamURL is set, it is STRICTLY enforced to share the exact same origin
+// as candidates[0].URL so caller credentials or route api_key can NEVER leak cross-origin.
+func evaluateFastTierRouting(r *http.Request, proto, origModel string, payload map[string]any, origTokens int, candidates []resolvedUpstreamCandidate) (fastModel, fastUpstreamURL, reason string, eligible bool) {
 	_, cfg := proxyGuardrails.snapshotConfig()
 	if !cfg.Enabled {
 		return "", "", "disabled", false
@@ -1815,6 +1826,10 @@ func evaluateFastTierRouting(r *http.Request, proto, origModel string, payload m
 		if payloadRequestsDeepReasoning(payload) {
 			return "", "", "deep_reasoning_requested", false
 		}
+		// Never downgrade multimodal inputs (images, PDFs, audio, files) to a cheaper/text-only tier.
+		if payloadContainsMultimodalContent(normProto, payload) {
+			return "", "", "multimodal_payload", false
+		}
 		if cfg.SkipIfToolsUsed && payloadHasActiveToolsOrForcedChoice(normProto, payload) {
 			return "", "", "tools_active", false
 		}
@@ -1831,25 +1846,36 @@ func evaluateFastTierRouting(r *http.Request, proto, origModel string, payload m
 		if r != nil && isProxySelfTarget(r, fastUpstreamURL) {
 			return "", "", "fast_upstream_self_loop", false
 		}
+		if len(candidates) == 0 || !sameUpstreamTargetOrigin(candidates[0].URL, fastUpstreamURL) {
+			return "", "", "fast_upstream_cross_origin", false
+		}
 	}
 
 	return fastModel, fastUpstreamURL, "low_complexity", true
 }
 
 // applyFastTierCandidateOverride rewrites candidate model/upstream cleanly for proxy.go
-// without mutating shared slices or borrowing compiler credentials.
-func applyFastTierCandidateOverride(candidates []resolvedUpstreamCandidate, fastModel, fastUpstreamURL string) []resolvedUpstreamCandidate {
+// without mutating shared slices, leaking credentials cross-origin, or overwriting
+// ModelRewrite on cross-protocol fallback candidates.
+func applyFastTierCandidateOverride(incomingProto string, candidates []resolvedUpstreamCandidate, fastModel, fastUpstreamURL string) []resolvedUpstreamCandidate {
 	fastModel = strings.TrimSpace(fastModel)
 	fastUpstreamURL = strings.TrimSpace(fastUpstreamURL)
-	if fastModel == "" {
+	if fastModel == "" || len(candidates) == 0 {
 		return candidates
 	}
 	if fastUpstreamURL != "" {
+		// Strictly enforce same-origin at runtime: NEVER prepend a cross-origin candidate
+		// carrying caller credentials or route api_key.
+		if !sameUpstreamTargetOrigin(candidates[0].URL, fastUpstreamURL) {
+			return candidates
+		}
 		out := make([]resolvedUpstreamCandidate, 0, 1+len(candidates))
 		out = append(out, resolvedUpstreamCandidate{
-			URL:          fastUpstreamURL,
-			ModelRewrite: fastModel,
-			Role:         "primary",
+			URL:            fastUpstreamURL,
+			APIKey:         candidates[0].APIKey,
+			ModelRewrite:   fastModel,
+			TargetProtocol: candidates[0].TargetProtocol,
+			Role:           "primary",
 		})
 		for _, c := range candidates {
 			cp := c
@@ -1858,13 +1884,12 @@ func applyFastTierCandidateOverride(candidates []resolvedUpstreamCandidate, fast
 		}
 		return out
 	}
-	if len(candidates) == 0 {
-		return candidates
-	}
 	out := make([]resolvedUpstreamCandidate, len(candidates))
 	for i, c := range candidates {
 		cp := c
-		cp.ModelRewrite = fastModel
+		if !isCrossProtocolCandidate(incomingProto, cp) {
+			cp.ModelRewrite = fastModel
+		}
 		out[i] = cp
 	}
 	return out
@@ -1884,23 +1909,177 @@ func formatTierRoutedHeader(origModel, fastModel string) string {
 	return orig + "->" + fast
 }
 
+func isHighReasoningEffort(raw any) bool {
+	effort, ok := raw.(string)
+	if !ok {
+		return false
+	}
+	le := strings.ToLower(strings.TrimSpace(effort))
+	return le == "high" || le == "xhigh" || le == "max"
+}
+
+func isGeminiThinkingConfigActive(tc map[string]any) bool {
+	if len(tc) == 0 {
+		return false
+	}
+	for _, budgetKey := range []string{"thinkingBudget", "thinking_budget"} {
+		if b, ok := jsonNumberToInt(tc[budgetKey]); ok && b > 0 {
+			return true
+		}
+	}
+	for _, levelKey := range []string{"thinkingLevel", "thinking_level"} {
+		if lvl, ok := tc[levelKey].(string); ok {
+			ll := strings.ToLower(strings.TrimSpace(lvl))
+			if ll != "" && ll != "off" && ll != "none" && ll != "disabled" {
+				return true
+			}
+		}
+	}
+	for _, incKey := range []string{"includeThoughts", "include_thoughts"} {
+		if inc, ok := tc[incKey].(bool); ok && inc {
+			return true
+		}
+	}
+	return false
+}
+
 func payloadRequestsDeepReasoning(payload map[string]any) bool {
 	if thinking, ok := payload["thinking"].(map[string]any); ok {
-		if tType, _ := thinking["type"].(string); strings.EqualFold(strings.TrimSpace(tType), "enabled") {
+		if tType, _ := thinking["type"].(string); strings.EqualFold(strings.TrimSpace(tType), "enabled") ||
+			strings.EqualFold(strings.TrimSpace(tType), "adaptive") {
 			return true
 		}
 	}
-	if effort, ok := payload["reasoning_effort"].(string); ok {
-		le := strings.ToLower(strings.TrimSpace(effort))
-		if le == "high" || le == "xhigh" || le == "max" {
+	if outCfg, ok := payload["output_config"].(map[string]any); ok {
+		if isHighReasoningEffort(outCfg["effort"]) {
 			return true
 		}
+	}
+	if isHighReasoningEffort(payload["reasoning_effort"]) {
+		return true
 	}
 	if reasoning, ok := payload["reasoning"].(map[string]any); ok {
-		if effort, ok := reasoning["effort"].(string); ok {
-			le := strings.ToLower(strings.TrimSpace(effort))
-			if le == "high" || le == "xhigh" || le == "max" {
+		if isHighReasoningEffort(reasoning["effort"]) {
+			return true
+		}
+	}
+	// Gemini thinkingConfig / thinking_config (inside generationConfig/generation_config or top-level).
+	for _, tcKey := range []string{"thinkingConfig", "thinking_config"} {
+		if tc, ok := payload[tcKey].(map[string]any); ok && isGeminiThinkingConfigActive(tc) {
+			return true
+		}
+	}
+	for _, genKey := range []string{"generationConfig", "generation_config"} {
+		if genCfg, ok := payload[genKey].(map[string]any); ok {
+			for _, tcKey := range []string{"thinkingConfig", "thinking_config"} {
+				if tc, ok := genCfg[tcKey].(map[string]any); ok && isGeminiThinkingConfigActive(tc) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isMultimodalContentBlock(bm map[string]any, depth int) bool {
+	if len(bm) == 0 {
+		return false
+	}
+	if rawType, ok := bm["type"].(string); ok {
+		switch strings.ToLower(strings.TrimSpace(rawType)) {
+		case "image_url", "input_audio", "file",
+			"image", "document",
+			"input_image", "input_file", "computer_screenshot":
+			return true
+		}
+	}
+	if bm["image_url"] != nil || bm["input_audio"] != nil || bm["file"] != nil ||
+		bm["inlineData"] != nil || bm["inline_data"] != nil ||
+		bm["fileData"] != nil || bm["file_data"] != nil {
+		return true
+	}
+	if depth >= 2 {
+		return false
+	}
+	if nested, ok := bm["content"].([]any); ok && contentSliceHasMultimodal(nested, depth+1) {
+		return true
+	}
+	if nested, ok := bm["output"].([]any); ok && contentSliceHasMultimodal(nested, depth+1) {
+		return true
+	}
+	for _, frKey := range []string{"functionResponse", "function_response"} {
+		if fr, ok := bm[frKey].(map[string]any); ok {
+			if parts, ok := fr["parts"].([]any); ok && contentSliceHasMultimodal(parts, depth+1) {
 				return true
+			}
+		}
+	}
+	return false
+}
+
+func contentSliceHasMultimodal(items []any, depth int) bool {
+	for _, raw := range items {
+		bm, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if isMultimodalContentBlock(bm, depth) {
+			return true
+		}
+	}
+	return false
+}
+
+func payloadContainsMultimodalContent(proto string, payload map[string]any) bool {
+	switch proto {
+	case "anthropic":
+		if sysBlocks, ok := payload["system"].([]any); ok && contentSliceHasMultimodal(sysBlocks, 0) {
+			return true
+		}
+		if msgs, ok := payload["messages"].([]any); ok {
+			for _, raw := range msgs {
+				mm, ok := raw.(map[string]any)
+				if !ok {
+					continue
+				}
+				if blocks, ok := mm["content"].([]any); ok && contentSliceHasMultimodal(blocks, 0) {
+					return true
+				}
+			}
+		}
+	case "responses":
+		if inp, ok := payload["input"].([]any); ok && contentSliceHasMultimodal(inp, 0) {
+			return true
+		}
+	case "gemini":
+		for _, sysKey := range []string{"systemInstruction", "system_instruction"} {
+			if si, ok := payload[sysKey].(map[string]any); ok {
+				if parts, ok := si["parts"].([]any); ok && contentSliceHasMultimodal(parts, 0) {
+					return true
+				}
+			}
+		}
+		if contents, ok := payload["contents"].([]any); ok {
+			for _, raw := range contents {
+				cm, ok := raw.(map[string]any)
+				if !ok {
+					continue
+				}
+				if parts, ok := cm["parts"].([]any); ok && contentSliceHasMultimodal(parts, 0) {
+					return true
+				}
+			}
+		}
+	default: // openai chat
+		if msgs, ok := payload["messages"].([]any); ok {
+			for _, raw := range msgs {
+				mm, ok := raw.(map[string]any)
+				if !ok {
+					continue
+				}
+				if parts, ok := mm["content"].([]any); ok && contentSliceHasMultimodal(parts, 0) {
+					return true
+				}
 			}
 		}
 	}
@@ -1999,6 +2178,8 @@ func payloadHasActiveToolsOrForcedChoice(proto string, payload map[string]any) b
 				case "function_call", "function_call_output",
 					"custom_tool_call", "custom_tool_call_output",
 					"local_shell_call", "local_shell_call_output",
+					"shell_call", "shell_call_output",
+					"apply_patch_call", "apply_patch_call_output",
 					"computer_call", "computer_call_output",
 					"mcp_call", "web_search_call", "file_search_call":
 					return true
@@ -2020,7 +2201,8 @@ func payloadHasActiveToolsOrForcedChoice(proto string, payload map[string]any) b
 						}
 						if pm["functionCall"] != nil || pm["function_call"] != nil ||
 							pm["functionResponse"] != nil || pm["function_response"] != nil ||
-							pm["executableCode"] != nil || pm["codeExecutionResult"] != nil {
+							pm["executableCode"] != nil || pm["executable_code"] != nil ||
+							pm["codeExecutionResult"] != nil || pm["code_execution_result"] != nil {
 							return true
 						}
 					}

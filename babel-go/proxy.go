@@ -5679,6 +5679,90 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		}
 	}
 
+	handleGuardrailHardBlock := func(guardProfile Profile, model, rLogName, reqMode string, dec GuardrailDecision) {
+		const (
+			guardReasonCode  = telemetry.ReasonCode("guardrail_blocked")
+			guardReasonLabel = "护栏拦截"
+		)
+		reasonDetail := strings.TrimSpace(dec.BlockMessage)
+		if reasonDetail == "" {
+			reasonDetail = "请求被 Babel 防失控护栏拦截（HTTP 429）"
+		}
+		logMode := reqMode
+		if logMode == "" || logMode == string(telemetry.ProxyModeActive) {
+			logMode = "live"
+		}
+		evtMode := logMode
+		if evtMode == "dry_run" {
+			evtMode = "live"
+		}
+		guardLogID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
+		appendProxyLog(ProxyLog{
+			ID:               guardLogID,
+			Timestamp:        time.Now().Format("15:04:05"),
+			Protocol:         adapter.protocol,
+			Role:             "request",
+			RequestID:        requestID,
+			ClientName:       clientName,
+			UpstreamModel:    model,
+			UpstreamRoute:    rLogName,
+			GuardAlert:       dec.LogAlert,
+			UpstreamStatus:   http.StatusTooManyRequests,
+			Mode:             logMode,
+			Original:         "(请求已被防失控护栏拦截，未发往上游或编译器)",
+			Compiled:         "(请求已被防失控护栏拦截，未发往上游或编译器)",
+			Decision:         "guardrail_blocked",
+			Reason:           reasonDetail,
+			ReasonCode:       guardReasonCode,
+			ReasonLabel:      guardReasonLabel,
+			ReasonDetail:     reasonDetail,
+			ValidationMethod: "none",
+			Strategy:         "guardrail",
+		})
+		recordProxyProtocolStats(adapter.protocol, 0)
+		consumerPricing, consumerPricingBasis := resolveConsumerPricingSnapshot(guardProfile, adapter.protocol, model)
+		evt := telemetry.RequestCompleted{
+			RequestID:           requestID,
+			Timestamp:           time.Now(),
+			Protocol:            adapter.protocol,
+			ClientName:          clientName,
+			Profile:             guardProfile.Name,
+			UpstreamModel:       model,
+			Outcome:             "guardrail_blocked",
+			Mode:                evtMode,
+			Strategy:            "guardrail",
+			Unmetered:           true,
+			ModelCallsAccounted: true,
+			UpstreamStatus:      http.StatusTooManyRequests,
+			UpstreamOK:          false,
+			ReasonCode:          guardReasonCode,
+			ReasonLabel:         guardReasonLabel,
+			ReasonDetail:        reasonDetail,
+			ExactMetering:       false,
+			MeteringQuality: telemetry.MeteringQuality{
+				Original: "unknown",
+				Sent:     "unknown",
+				Savings:  "estimated",
+				Pricing:  consumerPricingBasis,
+			},
+			PricingBasis:    consumerPricingBasis,
+			TokenEncoding:   normalizeTokenEncoding(guardProfile.TokenEncoding),
+			PricingSnapshot: consumerPricing,
+			LatencyMs:       time.Since(reqStartedAt).Milliseconds(),
+		}
+		evt = telemetryBus.EmitRequestCompleted(evt)
+		if probeCap != nil {
+			probeCap.mu.Lock()
+			probeCap.completed = true
+			probeCap.event = evt
+			probeCap.decision = "guardrail_blocked"
+			probeCap.compilerCalled = false
+			probeCap.mu.Unlock()
+		}
+		writeGuardrailBlockResponse(w, adapter.protocol, requestID, dec)
+		emitProxyTerminalLog(adapter.protocol, "guardrail_blocked", 0, 0, 0, 0, http.StatusTooManyRequests, time.Since(reqStartedAt).Milliseconds())
+	}
+
 	forwardDirect := func(status string, body io.Reader, contentLength int64, preReadPrefix []byte) {
 		cfg := loadConfigHot()
 		p, err := resolveProxyProfile(r, cfg)
@@ -5741,6 +5825,22 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			directRouteLogName = sanitizeRouteLogName(directRouteName)
 			directRouteHeader = formatUpstreamRouteHeaderValue(directRouteName, directRouteID)
 		}
+		var directPayload map[string]any
+		if replayBody != nil && isGuardrailLoopDetectionEnabled() {
+			if decoded, decErr := decodeProxyPayload(replayBody); decErr == nil {
+				directPayload = decoded
+			}
+		}
+		var directGuardDec GuardrailDecision
+		if len(directPayload) > 0 {
+			directGuardDec = evaluateRequestGuardrails(routeProto, directModel, directPayload)
+		} else {
+			directGuardDec = evaluateBudgetGuard(routeProto, directModel)
+		}
+		if directGuardDec.HardBlock {
+			handleGuardrailHardBlock(p, directModel, directRouteLogName, "live", directGuardDec)
+			return
+		}
 		if status == "bypass" {
 			proxyMetrics.bypassTotal.Add(1)
 		} else {
@@ -5770,6 +5870,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			RequestID: requestID, ClientName: clientName,
 			UpstreamModel: directModel,
 			UpstreamRoute: directRouteLogName,
+			GuardAlert:    directGuardDec.LogAlert,
 			Mode:          "live",
 			Original:      directPlaceholder, Compiled: directPlaceholder,
 			Decision:         status,
@@ -5828,9 +5929,10 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		var clientOversizeLimit int64
 		var directFailovers int
 		setDiagnosticHeader(w.Header(), "X-Babel-Request-Id", requestID)
+		emitGuardrailAndTierHeaders(w.Header(), directGuardDec, "")
 		upstreamStatus, clientOversizeLimit, directFailovers = streamPassthroughCandidates(w, r, adapter, routeProto, candidates, directRouteHeader, status, replayBody, body, preReadPrefix, contentLength, extra)
-		if directRouteLogName != "" || directFailovers > 0 {
-			applyRouteMetaToProxyLogs([]string{directLogID}, directRouteLogName, directFailovers)
+		if directRouteLogName != "" || directFailovers > 0 || directGuardDec.LogAlert != "" {
+			applyProxyLogRoutingAndGuardMeta([]string{directLogID}, directRouteLogName, directFailovers, "", "", directGuardDec.LogAlert)
 		}
 		if clientOversizeLimit > 0 {
 			if status != "oversize" {
@@ -5967,6 +6069,11 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		if passthroughFastOK {
 			upstreamModel = ptInsp.upstreamModel
 			passthroughHeuristic = ptInsp.heuristicEst
+			if isGuardrailLoopDetectionEnabled() {
+				if decoded, decErr := decodeProxyPayload(rawBody); decErr == nil {
+					payload = decoded
+				}
+			}
 		} else {
 			payload, err = decodeProxyPayload(rawBody)
 			if err != nil {
@@ -5993,29 +6100,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	}
 	guardDec := evaluateRequestGuardrails(routeProto, upstreamModel, payload)
 	if guardDec.HardBlock {
-		guardLogID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
-		appendProxyLog(ProxyLog{
-			ID:               guardLogID,
-			Timestamp:        time.Now().Format("15:04:05"),
-			Protocol:         adapter.protocol,
-			Role:             "request",
-			RequestID:        requestID,
-			ClientName:       clientName,
-			UpstreamModel:    upstreamModel,
-			UpstreamRoute:    routeLogName,
-			GuardAlert:       guardDec.LogAlert,
-			UpstreamStatus:   http.StatusTooManyRequests,
-			Mode:             string(reqProxyMode),
-			Original:         "(请求已被防失控护栏拦截，未发往上游或编译器)",
-			Compiled:         "(请求已被防失控护栏拦截，未发往上游或编译器)",
-			Decision:         "guardrail_blocked",
-			Reason:           guardDec.BlockMessage,
-			ReasonDetail:     guardDec.BlockMessage,
-			ValidationMethod: "none",
-			Strategy:         "guardrail",
-		})
-		writeGuardrailBlockResponse(w, adapter.protocol, requestID, guardDec)
-		emitProxyTerminalLog(adapter.protocol, "guardrail_blocked", 0, 0, 0, 0, http.StatusTooManyRequests, time.Since(reqStartedAt).Milliseconds())
+		handleGuardrailHardBlock(p, upstreamModel, routeLogName, string(reqProxyMode), guardDec)
 		return
 	}
 	if !passthroughMode {
@@ -7258,9 +7343,13 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	translatedProtoLabel := ""
 	fastTierModel := ""
 	tierRoutedHeader := ""
-	if !dryRun && !passthroughMode {
-		if fm, fu, _, ok := evaluateFastTierRouting(r, routeProto, upstreamModel, payload, reqOrigTokens); ok {
-			candidates = applyFastTierCandidateOverride(candidates, fm, fu)
+	if !dryRun && !passthroughMode &&
+		matchedRouteName != "probe_override" && matchedRouteName != "header_override" &&
+		len(candidates) > 0 &&
+		!isCrossProtocolCandidate(routeProto, candidates[0]) &&
+		strings.TrimSpace(candidates[0].ModelRewrite) == "" {
+		if fm, fu, _, ok := evaluateFastTierRouting(r, routeProto, upstreamModel, payload, reqOrigTokens, candidates); ok {
+			candidates = applyFastTierCandidateOverride(routeProto, candidates, fm, fu)
 			fastTierModel = fm
 		}
 	}
