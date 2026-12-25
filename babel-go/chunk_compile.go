@@ -516,6 +516,61 @@ func chunkPromptHintAndKey(dialect Dialect, p Profile, chunks []string, idx int,
 	return chunkHint, chunkKey
 }
 
+func chunkShrinks(src, cand, encoding string) bool {
+	if strings.TrimSpace(cand) == "" {
+		return false
+	}
+	srcMeasure, sErr := measureTokens(src, encoding)
+	candMeasure, cErr := measureTokens(cand, encoding)
+	return sErr == nil && cErr == nil && srcMeasure.Tokens > 0 && candMeasure.Tokens < srcMeasure.Tokens
+}
+
+func cacheChunkCandidate(dialect Dialect, p Profile, chunks []string, idx int, englishOnly, continuationHint bool, compiled string) {
+	if strings.TrimSpace(compiled) == "" {
+		return
+	}
+	_, chunkKey := chunkPromptHintAndKey(dialect, p, chunks, idx, englishOnly, continuationHint)
+	if chunkKey == "" {
+		return
+	}
+	now := time.Now()
+	cacheMutex.Lock()
+	setDiskCacheEntryLocked(chunkKey, CacheEntry{
+		Compiled:   compiled,
+		Model:      p.Model,
+		Mode:       dialect.Name,
+		CreatedAt:  now.Format(time.RFC3339),
+		LastAccess: now.Unix(),
+	})
+	evictCacheIfNeededLocked()
+	cacheMutex.Unlock()
+	scheduleDiskCacheSave()
+}
+
+func deleteDiskCacheEntryIfMatch(key, expectedCompiled string) {
+	if key == "" {
+		return
+	}
+	cacheMutex.Lock()
+	syncDiskCacheTrackerLocked()
+	prev, exists := diskCache[key]
+	deleted := false
+	if exists && (expectedCompiled == "" || prev.Compiled == expectedCompiled) {
+		diskCacheTrackedBytes -= cacheEntryApproxBytes(key, prev)
+		if diskCacheTrackedBytes < 0 {
+			diskCacheTrackedBytes = 0
+		}
+		delete(diskCache, key)
+		diskCacheTrackedLen = len(diskCache)
+		diskCacheCount.Store(int64(diskCacheTrackedLen))
+		deleted = true
+	}
+	cacheMutex.Unlock()
+	if deleted {
+		scheduleDiskCacheSave()
+	}
+}
+
 func generateChunk(ctx context.Context, p Profile, dialect Dialect, chunks []string, idx int, englishOnly, continuationHint, noCache bool, live *streamHooks) (result string, cacheHit bool, err error) {
 	chunkHint, computedKey := chunkPromptHintAndKey(dialect, p, chunks, idx, englishOnly, continuationHint)
 	chunkKey := ""
@@ -597,20 +652,6 @@ func generateChunk(ctx context.Context, p Profile, dialect Dialect, chunks []str
 		if genErr != nil {
 			return out, genErr
 		}
-		if !noCache && strings.TrimSpace(out) != "" {
-			now := time.Now()
-			cacheMutex.Lock()
-			setDiskCacheEntryLocked(chunkKey, CacheEntry{
-				Compiled:   out,
-				Model:      p.Model,
-				Mode:       dialect.Name,
-				CreatedAt:  now.Format(time.RFC3339),
-				LastAccess: now.Unix(),
-			})
-			evictCacheIfNeededLocked()
-			cacheMutex.Unlock()
-			scheduleDiskCacheSave()
-		}
 		return out, nil
 	}
 
@@ -680,6 +721,9 @@ func runParallelChunkGenerationWithOptions(ctx context.Context, p Profile, diale
 					return
 				}
 				results[idx] = res
+				if !noCache && !cacheHit && chunkShrinks(chunks[idx], res, p.TokenEncoding) {
+					cacheChunkCandidate(dialect, p, chunks, idx, englishOnly, continuationHint, res)
+				}
 				if hooks.onProgress != nil || hooks.onOrderedChunk != nil {
 					emitMu.Lock()
 					doneCount++
@@ -874,13 +918,17 @@ func runParallelChunkGenerationPartial(ctx context.Context, req CompileReq, p Pr
 					srcMeasure, sErr := measureTokens(src, p.TokenEncoding)
 					candMeasure, cErr := measureTokens(cand, p.TokenEncoding)
 					if sErr == nil && cErr == nil && candMeasure.Tokens >= srcMeasure.Tokens {
+						if !req.NoCache && cacheHit {
+							_, chunkKey := chunkPromptHintAndKey(dialect, p, chunks, idx, englishOnly, true)
+							deleteDiskCacheEntryIfMatch(chunkKey, cand)
+						}
 						outcomes[idx].note = "未缩短"
 						continue
 					}
 				}
 
+				kw := keywordsPresentIn(req.RequiredKeywords, src)
 				if checkChunkLocal {
-					kw := keywordsPresentIn(req.RequiredKeywords, src)
 					issues := checkDeterministicInvariants(src, cand, kw)
 					if len(issues) > 0 && req.AutoRepairLiterals && ctx.Err() == nil {
 						relGen, acqGen, canGen := chunkCompileSem.Acquire(ctx, proxyCompileQueueTimeout)
@@ -903,34 +951,29 @@ func runParallelChunkGenerationPartial(ctx context.Context, req CompileReq, p Pr
 									cand = repaired
 									outcomes[idx].candidate = repaired
 									issues = nil
-									if !req.NoCache {
-										_, chunkKey := chunkPromptHintAndKey(dialect, p, chunks, idx, englishOnly, true)
-										if chunkKey != "" {
-											now := time.Now()
-											cacheMutex.Lock()
-											setDiskCacheEntryLocked(chunkKey, CacheEntry{
-												Compiled:   repaired,
-												Model:      p.Model,
-												Mode:       dialect.Name,
-												CreatedAt:  now.Format(time.RFC3339),
-												LastAccess: now.Unix(),
-											})
-											evictCacheIfNeededLocked()
-											cacheMutex.Unlock()
-											scheduleDiskCacheSave()
-										}
-									}
 								}
 							}
 						}
 					}
 					if len(issues) > 0 {
+						if !req.NoCache && cacheHit {
+							_, chunkKey := chunkPromptHintAndKey(dialect, p, chunks, idx, englishOnly, true)
+							deleteDiskCacheEntryIfMatch(chunkKey, cand)
+						}
 						outcomes[idx].note = "本地字面量不变量未通过: " + issues[0]
 						continue
 					}
 				}
 
 				outcomes[idx].adopted = true
+				if !req.NoCache {
+					if chunkShrinks(src, cand, p.TokenEncoding) && len(checkLiteralRetention(src, cand, kw)) == 0 {
+						cacheChunkCandidate(dialect, p, chunks, idx, englishOnly, true, cand)
+					} else if cacheHit {
+						_, chunkKey := chunkPromptHintAndKey(dialect, p, chunks, idx, englishOnly, true)
+						deleteDiskCacheEntryIfMatch(chunkKey, cand)
+					}
+				}
 			}
 		}()
 	}
@@ -997,36 +1040,33 @@ func runParallelChunkGenerationPartial(ctx context.Context, req CompileReq, p Pr
 			len(outcomes), adopted, len(outcomes)-adopted, strings.Join(fallbackNotes, "；"))
 	}
 
-	// Verify whole-document literal integrity & net token savings after partial stitching.
-	if adopted < len(outcomes) || checkChunkLocal {
-		if stitchIssues := checkLiteralRetention(req.Text, final, req.RequiredKeywords); len(stitchIssues) > 0 {
-			if origIssues := checkLiteralRetention(req.Text, req.Text, req.RequiredKeywords); len(origIssues) == 0 {
-				return parallelChunkPartialResult{
-					Compiled:       req.Text,
-					AllGenerated:   allGenerated,
-					AllCacheHit:    allCacheHit,
-					AdoptedChunks:  0,
-					FallbackChunks: len(outcomes),
-					TotalChunks:    len(outcomes),
-					Reason:         fmt.Sprintf("分块拼接触发整文不变量校验失败，已安全回退原文（%s）", strings.Join(stitchIssues, "；")),
-				}, nil
-			}
-		}
+	// Always verify whole-document literal/fence integrity and net token savings before
+	// returning or caching, even when all chunks adopted, and independently of RequiredKeywords
+	// absent from req.Text.
+	presentKeywords := keywordsPresentIn(req.RequiredKeywords, req.Text)
+	if stitchIssues := checkLiteralRetention(req.Text, final, presentKeywords); len(stitchIssues) > 0 {
+		return parallelChunkPartialResult{
+			Compiled:       req.Text,
+			AllGenerated:   allGenerated,
+			AllCacheHit:    allCacheHit,
+			AdoptedChunks:  0,
+			FallbackChunks: len(outcomes),
+			TotalChunks:    len(outcomes),
+			Reason:         fmt.Sprintf("分块拼接触发整文不变量校验失败，已安全回退原文（%s）", strings.Join(stitchIssues, "；")),
+		}, nil
 	}
-	if adopted < len(outcomes) {
-		origMeasure, oErr := measureTokens(req.Text, p.TokenEncoding)
-		finalMeasure, fErr := measureTokens(final, p.TokenEncoding)
-		if oErr == nil && fErr == nil && origMeasure.Tokens > 0 && finalMeasure.Tokens >= origMeasure.Tokens {
-			return parallelChunkPartialResult{
-				Compiled:       req.Text,
-				AllGenerated:   allGenerated,
-				AllCacheHit:    allCacheHit,
-				AdoptedChunks:  0,
-				FallbackChunks: len(outcomes),
-				TotalChunks:    len(outcomes),
-				Reason:         "分块拼接后未产生净 Token 节省，已回退原文",
-			}, nil
-		}
+	origMeasure, oErr := measureTokens(req.Text, p.TokenEncoding)
+	finalMeasure, fErr := measureTokens(final, p.TokenEncoding)
+	if oErr == nil && fErr == nil && origMeasure.Tokens > 0 && finalMeasure.Tokens >= origMeasure.Tokens {
+		return parallelChunkPartialResult{
+			Compiled:       req.Text,
+			AllGenerated:   allGenerated,
+			AllCacheHit:    allCacheHit,
+			AdoptedChunks:  0,
+			FallbackChunks: len(outcomes),
+			TotalChunks:    len(outcomes),
+			Reason:         "分块拼接后未产生净 Token 节省，已回退原文",
+		}, nil
 	}
 
 	return parallelChunkPartialResult{

@@ -72,9 +72,43 @@ type abEvalResponse struct {
 }
 
 type abEvalExecOpts struct {
-	HTTPRequest   *http.Request
-	UpstreamKey   string // optional pre-resolved key (CLI reads env var; never logged/persisted)
-	AllowEmptyKey bool
+	HTTPRequest         *http.Request
+	UpstreamKey         string // optional pre-resolved key (CLI reads env var; never logged/persisted)
+	AllowEnvKeyFallback bool   // HTTP path: only fall back to BABEL_EVAL_UPSTREAM_KEY on server-configured origin
+	AllowEmptyKey       bool
+}
+
+func upstreamCredentialOrigin(raw string, stripUser bool) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Hostname() == "" {
+		return "", false
+	}
+	if !stripUser && u.User != nil {
+		return "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", false
+	}
+	port := u.Port()
+	if port == "" {
+		if scheme == "http" {
+			port = "80"
+		} else {
+			port = "443"
+		}
+	}
+	return scheme + "://" + strings.ToLower(u.Hostname()) + ":" + port, true
+}
+
+func sameUpstreamCredentialOrigin(configuredBase, overrideURL string) bool {
+	cfgOrigin, cfgOK := upstreamCredentialOrigin(configuredBase, true)
+	ovOrigin, ovOK := upstreamCredentialOrigin(overrideURL, false)
+	return cfgOK && ovOK && cfgOrigin == ovOrigin
 }
 
 type abEvalUpstreamArmResult struct {
@@ -131,22 +165,25 @@ func handleCompileABEval(w http.ResponseWriter, r *http.Request) {
 	}
 
 	upstreamKey := strings.TrimSpace(req.UpstreamAPIKey)
-	if upstreamKey == "" {
-		upstreamKey = strings.TrimSpace(os.Getenv("BABEL_EVAL_UPSTREAM_KEY"))
-	}
+	allowEnvKeyFallback := upstreamKey == ""
 	// Clear secret from struct immediately so it cannot accidentally be inspected later.
 	req.UpstreamAPIKey = ""
 
 	res, statusCode, err := executeABEval(proxyForwardContext(r), req, abEvalExecOpts{
-		HTTPRequest: r,
-		UpstreamKey: upstreamKey,
+		HTTPRequest:         r,
+		UpstreamKey:         upstreamKey,
+		AllowEnvKeyFallback: allowEnvKeyFallback,
 	})
 	if err != nil {
 		if statusCode <= 0 {
 			statusCode = http.StatusBadRequest
 		}
 		w.WriteHeader(statusCode)
-		_ = json.NewEncoder(w).Encode(map[string]string{"detail": sanitizeABEvalError(err.Error(), upstreamKey)})
+		detail := sanitizeABEvalError(err.Error(), upstreamKey)
+		if allowEnvKeyFallback {
+			detail = sanitizeABEvalError(detail, os.Getenv("BABEL_EVAL_UPSTREAM_KEY"))
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"detail": detail})
 		return
 	}
 	_ = json.NewEncoder(w).Encode(res)
@@ -284,19 +321,34 @@ func executeABEval(ctx context.Context, req abEvalRequest, opts abEvalExecOpts) 
 	}
 
 	// Strictly resolve Role-1 upstream URL — NEVER fall back to prof.BaseURL (Role-2 compiler URL).
+	configuredBase := resolveProfileUpstreamBaseForTest(prof, kind, "")
 	baseURL := resolveProfileUpstreamBaseForTest(prof, kind, upstreamOverride)
 	if baseURL == "" {
 		out.UpstreamError = fmt.Sprintf("未配置 %s 上游地址（Babel 绝不会回退使用编译模型地址）", kind)
 		return out, http.StatusOK, nil
 	}
 
+	upstreamKey := strings.TrimSpace(opts.UpstreamKey)
+	envKeyWithheld := false
+	if upstreamKey == "" && opts.AllowEnvKeyFallback {
+		envKey := strings.TrimSpace(os.Getenv("BABEL_EVAL_UPSTREAM_KEY"))
+		if envKey != "" {
+			rawReqURL := strings.TrimSpace(req.UpstreamURL)
+			if rawReqURL == "" || sameUpstreamCredentialOrigin(configuredBase, rawReqURL) {
+				upstreamKey = envKey
+			} else {
+				envKeyWithheld = true
+			}
+		}
+	}
+
 	targetURL, model, buildErr := buildUpstreamProbeTarget(kind, baseURL, strings.TrimSpace(req.UpstreamModel))
 	if buildErr != nil {
-		out.UpstreamError = sanitizeABEvalError(buildErr.Error(), opts.UpstreamKey)
+		out.UpstreamError = sanitizeABEvalError(buildErr.Error(), upstreamKey)
 		return out, http.StatusOK, nil
 	}
 	if err := validateOutboundURL(targetURL); err != nil {
-		out.UpstreamError = "上游地址未通过出站安全校验: " + sanitizeABEvalError(err.Error(), opts.UpstreamKey)
+		out.UpstreamError = "上游地址未通过出站安全校验: " + sanitizeABEvalError(err.Error(), upstreamKey)
 		return out, http.StatusOK, nil
 	}
 	if opts.HTTPRequest != nil && isProxySelfTarget(opts.HTTPRequest, targetURL) {
@@ -306,12 +358,15 @@ func executeABEval(ctx context.Context, req abEvalRequest, opts abEvalExecOpts) 
 
 	parsedTarget, parseErr := url.Parse(targetURL)
 	if parseErr != nil {
-		out.UpstreamError = "上游地址解析失败: " + sanitizeABEvalError(parseErr.Error(), opts.UpstreamKey)
+		out.UpstreamError = "上游地址解析失败: " + sanitizeABEvalError(parseErr.Error(), upstreamKey)
 		return out, http.StatusOK, nil
 	}
-	upstreamKey := strings.TrimSpace(opts.UpstreamKey)
 	if upstreamKey == "" && !opts.AllowEmptyKey && !isOutboundLoopback(parsedTarget.Hostname()) {
-		out.UpstreamError = "执行远端上游对比需要提供 upstream_api_key 或设置环境变量 BABEL_EVAL_UPSTREAM_KEY（Babel 绝不会借用编译模型 Key）"
+		if envKeyWithheld {
+			out.UpstreamError = "自定义 upstream_url 与服务端配置上游源（scheme+host+port）不一致，必须显式提供 upstream_api_key（绝不会向任意地址发送服务端 BABEL_EVAL_UPSTREAM_KEY）"
+		} else {
+			out.UpstreamError = "执行远端上游对比需要提供 upstream_api_key 或设置环境变量 BABEL_EVAL_UPSTREAM_KEY（Babel 绝不会借用编译模型 Key）"
+		}
 		return out, http.StatusOK, nil
 	}
 

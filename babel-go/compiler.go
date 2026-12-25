@@ -765,7 +765,7 @@ func validateAndFinalizeCompileResponseWithCache(ctx context.Context, req Compil
 			out.Strategy = "llm_compile"
 		}
 	}
-	if normalizeCompileStrategy(req.Strategy) == "auto" {
+	if normalizeCompileStrategy(req.Strategy) == "auto" && out.Strategy != "passthrough" {
 		if err := fillCompileStats(&out, req.Text, p.TokenEncoding); err != nil {
 			out.ElapsedMs = time.Since(startedAt).Milliseconds()
 			return out, err
@@ -777,7 +777,7 @@ func validateAndFinalizeCompileResponseWithCache(ctx context.Context, req Compil
 		}
 	}
 	validated, err := validateCompileResponseWithRepair(ctx, req, p, auditor, reader, dialect, cacheKey, out)
-	if err == nil && normalizeCompileStrategy(req.Strategy) == "auto" &&
+	if err == nil && normalizeCompileStrategy(req.Strategy) == "auto" && out.Strategy != "passthrough" &&
 		validated.Stats.OriginalTokens > 0 && validated.Stats.CompiledTokens >= validated.Stats.OriginalTokens {
 		validated = autoFallbackCompileResp(req, p, validated)
 	}
@@ -924,7 +924,25 @@ func doCompileContext(ctx context.Context, req CompileReq) (CompileResp, error) 
 				chunkRes, genErr = runParallelChunkGenerationPartial(generationContext, req, p, dialect, chunks, chunkStreamHooks{})
 				compiled = chunkRes.Compiled
 				if genErr == nil && chunkRes.AllGenerated && chunkRes.AdoptedChunks == chunkRes.TotalChunks {
-					compiled, genErr = enforceBabelStructureContract(generationContext, p, dialect, req.Text, compiled, "")
+					rewritten, rwErr := enforceBabelStructureContract(generationContext, p, dialect, req.Text, compiled, "")
+					if rwErr != nil {
+						compiled, genErr = rewritten, rwErr
+					} else if rewritten != compiled {
+						presentKeywords := keywordsPresentIn(req.RequiredKeywords, req.Text)
+						if issues := checkLiteralRetention(req.Text, rewritten, presentKeywords); len(issues) > 0 {
+							compiled = req.Text
+							chunkRes.AdoptedChunks = 0
+							chunkRes.FallbackChunks = chunkRes.TotalChunks
+							chunkRes.Reason = fmt.Sprintf("分块结构重写触发整文不变量校验失败，已安全回退原文（%s）", strings.Join(issues, "；"))
+						} else if !chunkShrinks(req.Text, rewritten, p.TokenEncoding) {
+							compiled = req.Text
+							chunkRes.AdoptedChunks = 0
+							chunkRes.FallbackChunks = chunkRes.TotalChunks
+							chunkRes.Reason = "分块结构重写后未产生净 Token 节省，已回退原文"
+						} else {
+							compiled = rewritten
+						}
+					}
 				}
 			} else {
 				compiled, genErr = generateBabelCandidate(generationContext, p, dialect, req.Text)
@@ -941,6 +959,9 @@ func doCompileContext(ctx context.Context, req CompileReq) (CompileResp, error) 
 			llmErrDetail = genErr.Error()
 		}
 		recordRequestLLMCompileObservation(generationContext, time.Since(tGen), isFallbackCall, effectiveCompilerProfile(p).Model, genErr == nil && strings.TrimSpace(compiled) != "", llmErrDetail)
+		if usedPartialChunks && genErr == nil && chunkRes.AdoptedChunks == 0 {
+			strategy = "passthrough"
+		}
 		out := CompileResp{Compiled: compiled, Dialect: dialect.Name, Strategy: strategy}
 		if usedPartialChunks {
 			out.AdoptedChunks = chunkRes.AdoptedChunks

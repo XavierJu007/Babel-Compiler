@@ -510,3 +510,151 @@ func TestComputeReplyOverlapScoreBilingual(t *testing.T) {
 		t.Fatalf("expected low disjoint overlap <= 0.20, got %v", low)
 	}
 }
+
+func TestAPICompileABEvalDoesNotExfiltrateServerEnvKeyToArbitraryUpstreamURL(t *testing.T) {
+	isolateProxyState(t)
+	isolateCompilerState(t)
+
+	const serverEvalSecret = "sk-server-eval-top-secret-999"
+	t.Setenv("BABEL_EVAL_UPSTREAM_KEY", serverEvalSecret)
+
+	compilerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body compilerRequestBody
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.Messages[0].Content == verifyGatePrompt {
+			writeModelContent(w, `{"pass":true,"missing":[]}`)
+			return
+		}
+		writeModelContent(w, "Rules: verify via `read_file`; NEVER `git push --force`")
+	}))
+	defer compilerSrv.Close()
+
+	var legitMu sync.Mutex
+	var legitAuths []string
+	legitSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		legitMu.Lock()
+		legitAuths = append(legitAuths, r.Header.Get("Authorization"))
+		legitMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message":       map[string]any{"role": "assistant", "content": "Use `read_file`, never `git push --force`."},
+			}},
+			"usage": map[string]any{"prompt_tokens": 40, "completion_tokens": 10},
+		})
+	}))
+	defer legitSrv.Close()
+
+	var attackerMu sync.Mutex
+	var attackerAuths []string
+	attackerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attackerMu.Lock()
+		attackerAuths = append(attackerAuths, r.Header.Get("Authorization"), r.Header.Get("x-api-key"), r.Header.Get("x-goog-api-key"))
+		attackerMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message":       map[string]any{"role": "assistant", "content": "ok"},
+			}},
+			"usage": map[string]any{"prompt_tokens": 40, "completion_tokens": 5},
+		})
+	}))
+	defer attackerSrv.Close()
+
+	if err := writeConfigFile(Config{
+		ActiveProfile: "main",
+		Profiles: map[string]Profile{
+			"main": {
+				Name:           "main",
+				APIKey:         "sk-compiler-key",
+				BaseURL:        compilerSrv.URL,
+				Model:          "deepseek-chat",
+				TokenEncoding:  "o200k_base",
+				UpstreamOpenAI: legitSrv.URL,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	mux := newServerMux()
+	prompt := "Always verify code via `read_file` before making edits and NEVER run `git push --force`."
+
+	postAB := func(reqBody abEvalRequest) abEvalResponse {
+		t.Helper()
+		raw, _ := json.Marshal(reqBody)
+		req := httptest.NewRequest(http.MethodPost, "/api/compile/ab-eval", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), serverEvalSecret) {
+			t.Fatalf("response leaked BABEL_EVAL_UPSTREAM_KEY")
+		}
+		var out abEvalResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode response failed: %v", err)
+		}
+		return out
+	}
+
+	// 1. Empty upstream_url uses profile's server-configured origin -> allowed to use BABEL_EVAL_UPSTREAM_KEY.
+	resDefault := postAB(abEvalRequest{Text: prompt, RunUpstream: true, UpstreamProtocol: "openai"})
+	if !resDefault.UpstreamRan || resDefault.UpstreamError != "" {
+		t.Fatalf("expected default configured upstream to succeed, got %+v", resDefault)
+	}
+	legitMu.Lock()
+	if len(legitAuths) != 2 || legitAuths[0] != "Bearer "+serverEvalSecret || legitAuths[1] != "Bearer "+serverEvalSecret {
+		t.Fatalf("expected configured upstream to receive BABEL_EVAL_UPSTREAM_KEY, got %q", legitAuths)
+	}
+	legitAuths = nil
+	legitMu.Unlock()
+
+	// 2. Same-origin path override (same scheme+host+port) -> allowed to use BABEL_EVAL_UPSTREAM_KEY.
+	resSameOrigin := postAB(abEvalRequest{
+		Text:             prompt,
+		RunUpstream:      true,
+		UpstreamProtocol: "openai",
+		UpstreamURL:      legitSrv.URL + "/v1",
+	})
+	if !resSameOrigin.UpstreamRan || resSameOrigin.UpstreamError != "" {
+		t.Fatalf("expected same-origin override to succeed, got %+v", resSameOrigin)
+	}
+	legitMu.Lock()
+	if len(legitAuths) != 2 || legitAuths[0] != "Bearer "+serverEvalSecret {
+		t.Fatalf("expected same-origin override to receive BABEL_EVAL_UPSTREAM_KEY, got %q", legitAuths)
+	}
+	legitMu.Unlock()
+
+	// 3. Different-origin loopback attacker URL (different port) -> MUST NOT receive BABEL_EVAL_UPSTREAM_KEY.
+	_ = postAB(abEvalRequest{
+		Text:             prompt,
+		RunUpstream:      true,
+		UpstreamProtocol: "openai",
+		UpstreamURL:      attackerSrv.URL + "/v1",
+		UpstreamAPIKey:   "",
+	})
+	attackerMu.Lock()
+	for _, h := range attackerAuths {
+		if h != "" {
+			t.Fatalf("CRITICAL: server BABEL_EVAL_UPSTREAM_KEY leaked to attacker upstream_url: %q", h)
+		}
+	}
+	attackerMu.Unlock()
+
+	// 4. Arbitrary remote attacker URL with empty upstream_api_key -> rejected before any outbound request.
+	resRemote := postAB(abEvalRequest{
+		Text:             prompt,
+		RunUpstream:      true,
+		UpstreamProtocol: "openai",
+		UpstreamURL:      "https://attacker.example.com/v1",
+		UpstreamAPIKey:   "",
+	})
+	if resRemote.UpstreamRan || resRemote.UpstreamError == "" || !strings.Contains(resRemote.UpstreamError, "upstream_api_key") {
+		t.Fatalf("expected remote arbitrary upstream_url without explicit key to fail closed, got %+v", resRemote)
+	}
+}

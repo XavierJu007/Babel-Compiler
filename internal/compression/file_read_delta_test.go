@@ -660,3 +660,30 @@ func FuzzComputeLineDiffLosslessRoundTrip(f *testing.F) {
 		assertLinesEqual(t, reconstructed, b)
 	})
 }
+
+func TestTryBuildSupersededFoldRejectsDisjointUnnumberedFullFileReads(t *testing.T) {
+	all := buildTestGoLines(200)
+	// Completely disjoint unnumbered outputs (e.g. L1-40 vs L161-200) with no gutters and no explicit bounds.
+	headRaw := strings.Join(all[:40], "\n")
+	tailRaw := strings.Join(all[160:200], "\n")
+
+	disjointTurns := []FileReadTurn{
+		{Text: headRaw, Target: FileReadTarget{Path: "babel-go/server.go"}, TurnIndex: 1, SlotGroup: 1, Mutable: true},
+		{Text: tailRaw, Target: FileReadTarget{Path: "babel-go/server.go"}, TurnIndex: 2, SlotGroup: 2, Mutable: false},
+	}
+	if res := ResolveFileReadDeltas(disjointTurns, false); len(res.Rewritten) != 0 {
+		t.Fatalf("disjoint unnumbered outputs without explicit range bounds MUST NOT collapse as superseded: %+v", res.Folds)
+	}
+
+	// Genuine unnumbered full-file re-read with >=15% line overlap still supersedes cleanly.
+	edited := append([]string(nil), all[:40]...)
+	edited[20] = "func handleRouteStep021Updated() error { return nil }"
+	overlapTurns := []FileReadTurn{
+		{Text: headRaw, Target: FileReadTarget{Path: "babel-go/server.go"}, TurnIndex: 1, SlotGroup: 1, Mutable: true},
+		{Text: strings.Join(edited, "\n"), Target: FileReadTarget{Path: "babel-go/server.go"}, TurnIndex: 2, SlotGroup: 2, Mutable: false},
+	}
+	res := ResolveFileReadDeltas(overlapTurns, false)
+	if res.FoldByTurn[0].Kind != FileReadDeltaKindSuperseded {
+		t.Fatalf("expected overlapping unnumbered full-file re-read to supersede, got %+v", res.Folds)
+	}
+}
